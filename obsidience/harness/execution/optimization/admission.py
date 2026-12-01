@@ -316,6 +316,7 @@ def prepare(specification: dict) -> dict:
     audit = res.resolve(AUDITOR)
     if agent is None or agent.kind != 'agent':
         raise ValueError('Accepted Executive identity is unavailable')
+    validate_body(agent.body, agent.body, agent.ref)
     spine = resolve_spine(agent, res)
     if spine.get('error'):
         raise ValueError(spine['error'])
@@ -344,6 +345,10 @@ def adopt_runbook_case(document: dict) -> dict:
     """Use registered specialist cases with the same upstream optimization engine."""
     _validate_suite_size(document['suite'])
     res = resolver(include_system=False)
+    subject = res.resolve(document['runbook'])
+    if subject is None:
+        raise ValueError('Accepted Runbook is unavailable')
+    validate_body(subject.body, subject.body, subject.ref)
     document = {**document, 'subject': document['runbook'], 'evaluation_mode': 'frozen',
                 'model_contract': model_contract(res.resolve(document['task']), document['agent']),
                 'optimizer_contract': model_contract(res.resolve(AUDITOR), HEIMDALL, session=True),
@@ -650,11 +655,15 @@ def publish_validated() -> None:
             subject = Resolver(cases.frozen_notes(document)).resolve(subject_ref(document))
             if subject.kind not in {'agent', 'runbook'} or note.meta.get('authored_fields') != []:
                 raise ValueError('Automatic optimization publication is restricted to instruction bodies')
-            review.approve(path.name)
+            approved = review.approve(path.name)
+            warning = approved.get('evidence_warning') if isinstance(approved, dict) else None
+            if warning:
+                print(f"[optimization] approved {path.name} with evidence warning: {warning}")
             attention(marker['case_id'], run['id'], document.get('task', EXECUTIVE), '')
             from .. import trace as action_trace
             action_trace.emit('status', 'Instruction optimizer instruction improvement applied', [subject.ref],
-                              {'task_ref': AUDITOR, 'agent_ref': HEIMDALL})
+                              {'task_ref': AUDITOR, 'agent_ref': HEIMDALL,
+                               **({'evidence_warning': warning} if warning else {})})
         except (ValueError, OSError, KeyError) as exc:
             attention(marker.get('case_id', path.stem), run['id'], AUDITOR,
                       'Validated instruction publication needs review: ' + str(exc))

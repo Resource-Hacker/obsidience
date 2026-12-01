@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import re
 import stat
-import struct
 import subprocess
 import time
 from dataclasses import dataclass
@@ -22,6 +21,13 @@ MAX_CAPTURE_BYTES = 8 * 1024 * 1024
 CAPTURE_TIMEOUT_SECONDS = 8
 LOOK_TIMEOUT_SECONDS = 6  # Added for a look: the turn itself is bounded at eight.
 AWAKE_REUSE_SECONDS = 20
+JPEG_QUALITY = 92
+_JPEG_SOF_MARKERS = frozenset({
+    0xC0, 0xC1, 0xC2, 0xC3,
+    0xC5, 0xC6, 0xC7,
+    0xC9, 0xCA, 0xCB,
+    0xCD, 0xCE, 0xCF,
+})
 _CAPTURE_LOCK = asyncio.Lock()
 _awake_verified: tuple[float, tuple[object, ...]] | None = None
 
@@ -42,6 +48,39 @@ class CameraCapture:
     recognition: dict | None = None
     hardware: dict | None = None
     view: dict | None = None
+    media_type: str = "image/jpeg"
+
+
+def _jpeg_size(image: bytes) -> tuple[int, int]:
+    if len(image) < 4 or not image.startswith(b"\xff\xd8") or not image.endswith(b"\xff\xd9"):
+        raise CameraCaptureError("Camera capture did not return a complete JPEG.")
+    index, end = 2, len(image)
+    while index < end:
+        if image[index] != 0xFF:
+            raise CameraCaptureError("Camera capture returned a malformed JPEG.")
+        while index < end and image[index] == 0xFF:
+            index += 1
+        if index >= end:
+            break
+        marker = image[index]
+        index += 1
+        if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+            continue
+        if marker == 0xDA:
+            break
+        if index + 2 > end:
+            break
+        segment_length = int.from_bytes(image[index : index + 2], "big")
+        if segment_length < 2 or index + segment_length > end:
+            raise CameraCaptureError("Camera capture returned a malformed JPEG.")
+        if marker in _JPEG_SOF_MARKERS:
+            if segment_length < 7:
+                raise CameraCaptureError("Camera capture returned a malformed JPEG.")
+            height = int.from_bytes(image[index + 3 : index + 5], "big")
+            width = int.from_bytes(image[index + 5 : index + 7], "big")
+            return width, height
+        index += segment_length
+    raise CameraCaptureError("Camera capture did not return a complete JPEG.")
 
 
 def _selected() -> tuple[str, str, tuple[object, ...]]:
@@ -276,7 +315,7 @@ async def _capture(cancel_event: Any, turn: _Look) -> CameraCapture:
             room = tracking_state.get("look_room")
             def encode() -> bytes:
                 import cv2
-                ok, encoded = cv2.imencode(".png", pixels)
+                ok, encoded = cv2.imencode(".jpg", pixels, [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_QUALITY])
                 if not ok:
                     raise CameraCaptureError("The camera frame could not be encoded.")
                 return encoded.tobytes()
@@ -302,7 +341,7 @@ async def _capture(cancel_event: Any, turn: _Look) -> CameraCapture:
             "-fflags", "+discardcorrupt", "-err_detect", "explode",
             "-f", "video4linux2", "-input_format", "mjpeg", "-video_size", "1280x720",
             "-framerate", "30", "-i", device, "-frames:v", "1", "-an",
-            "-threads", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1",
+            "-threads", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "2", "pipe:1",
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         ))
@@ -347,11 +386,7 @@ async def _capture(cancel_event: Any, turn: _Look) -> CameraCapture:
                 )
             if _selected()[2] != identity:
                 raise CameraCaptureError("The selected camera changed during capture.", code="camera_changed")
-            if (len(image) < 45 or not image.startswith(b"\x89PNG\r\n\x1a\n")
-                    or image[8:16] != b"\x00\x00\x00\rIHDR"
-                    or not image.endswith(b"\x00\x00\x00\x00IEND\xaeB`\x82")):
-                raise CameraCaptureError("Camera capture did not return a complete PNG.")
-            width, height = struct.unpack(">II", image[16:24])
+            width, height = _jpeg_size(image)
             if not (0 < width <= 1280 and 0 < height <= 720):
                 raise CameraCaptureError("Camera image dimensions exceeded their bound.")
             return CameraCapture(image, name, width, height, captured_at)

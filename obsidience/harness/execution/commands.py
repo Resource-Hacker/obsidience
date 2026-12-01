@@ -6,7 +6,7 @@ import re
 
 from hassil import Intents, recognize_all
 
-from ..capabilities.lights.set import TARGETS
+from ..capabilities.lights.set import TARGETS, fixture_names
 
 
 @lru_cache(maxsize=1)
@@ -34,23 +34,105 @@ def _clock_command(text):
         'status': 'completed', 'summary': f"It is {local_clock()['time']}."}}
 
 
+_LIGHT_DIM_LEVEL = 25
+_LIGHT_BRIGHTEN_LEVEL = 100
+_LIGHT_COLORS = (
+    ('warm white', 'warm white'),
+    ('soft white', 'warm white'),
+    ('neutral white', 'neutral white'),
+    ('white', 'neutral white'),
+    ('daylight', '5500K'),
+    ('cool white', 'cool white'),
+    ('amber', 'amber'),
+    ('red', 'red'),
+    ('orange', 'orange'),
+    ('yellow', 'yellow'),
+    ('gold', 'gold'),
+    ('green', 'green'),
+    ('cyan', 'cyan'),
+    ('teal', 'teal'),
+    ('blue', 'blue'),
+    ('indigo', 'indigo'),
+    ('purple', 'purple'),
+    ('violet', 'violet'),
+    ('magenta', 'magenta'),
+    ('pink', 'pink'),
+    ('lavender', 'lavender'),
+    ('coral', 'coral'),
+)
+
+
 @lru_cache(maxsize=1)
-def _light_intents():
-    values = []
-    for target in TARGETS:
-        aliases = ({'lights', 'all lights', 'all the lights', 'room lights', 'all room lights'}
-                   if target == 'all' else {target, target.replace('_', ' ')})
-        aliases |= {'the ' + alias for alias in aliases if not alias.startswith(('all ', 'the '))}
-        values.extend({'in': alias, 'out': target} for alias in sorted(aliases))
+def _light_intents(names):
+    values = [{'in': alias, 'out': target} for target, aliases in names for alias in aliases]
+    colors = [{'in': spoken, 'out': value} for spoken, value in _LIGHT_COLORS]
     return Intents.from_dict({
         'language': 'en',
-        'lists': {'target': {'values': values}, 'state': {'values': ['on', 'off']}},
-        'intents': {'LightPower': {'data': [{'sentences': [
-            '[please] {target} {state} [please]',
-            '[please] (turn|switch) {state} {target} [please]',
-            '[please] (turn|switch) {target} {state} [please]',
-        ]}]}},
+        'lists': {
+            'target': {'values': values},
+            'state': {'values': ['on', 'off']},
+            'brightness': {'range': {'from': 1, 'to': 100}},
+            'color': {'values': colors},
+        },
+        'intents': {
+            'LightPower': {'data': [{'sentences': [
+                '[please] {target} {state} [please]',
+                '[please] (turn|switch) {state} {target} [please]',
+                '[please] (turn|switch) {target} {state} [please]',
+            ]}]},
+            'LightBrightness': {'data': [{'sentences': [
+                '[please] (set|turn|dim|brighten) {target} [brightness] (to|at) {brightness} percent [please]',
+                '[please] set [the] brightness (of|on) {target} to {brightness} percent [please]',
+                '[please] {target} [to|at] {brightness} percent [brightness] [please]',
+            ]}]},
+            'LightDim': {'data': [{'sentences': [
+                '[please] dim {target} [please]',
+            ]}]},
+            'LightBrighten': {'data': [{'sentences': [
+                '[please] brighten {target} [please]',
+            ]}]},
+            'LightColor': {'data': [{'sentences': [
+                '[please] (set|turn|change|make) {target} [to] {color} [please]',
+                '[please] {target} [to] {color} [please]',
+            ]}]},
+        },
     })
+
+
+def _light_command(text):
+    choices = set()
+    names = tuple((target, row['aliases']) for target, row in fixture_names().items())
+    for result in recognize_all(text, _light_intents(names)):
+        target = result.entities.get('target')
+        if target is None or target.value not in TARGETS:
+            return None
+        intent = result.intent.name
+        if intent == 'LightPower':
+            state = result.entities.get('state')
+            if state is None or state.value not in ('on', 'off'):
+                return None
+            choices.add((('target', target.value), ('state', state.value)))
+        elif intent == 'LightBrightness':
+            level = result.entities.get('brightness')
+            if level is None or not 1 <= int(level.value) <= 100:
+                return None
+            choices.add((('target', target.value), ('brightness', int(level.value))))
+        elif intent == 'LightDim':
+            choices.add((('target', target.value), ('brightness', _LIGHT_DIM_LEVEL)))
+        elif intent == 'LightBrighten':
+            choices.add((('target', target.value), ('brightness', _LIGHT_BRIGHTEN_LEVEL)))
+        elif intent == 'LightColor':
+            color = result.entities.get('color')
+            if color is None or not isinstance(color.value, str):
+                return None
+            choices.add((('target', target.value), ('color', color.value)))
+        else:
+            return None
+        if len(choices) > 1:
+            return None
+    if not choices:
+        return None
+    return {'name': 'lights.set', 'args': dict(choices.pop())}
 
 
 @lru_cache(maxsize=1)
@@ -107,31 +189,60 @@ _TV_ACTIONS = {'TVPause': 'pause', 'TVPlay': 'resume', 'TVMute': 'mute', 'TVUnmu
 @lru_cache(maxsize=1)
 def _tv_intents():
     tv = '[the] (tv|television)'
+    media = '(playback|video|show|movie)'
+    audio = '(audio|sound|volume)'
     return Intents.from_dict({
         'language': 'en',
-        'lists': {'state': {'values': ['on', 'off']}, 'direction': {'values': ['up', 'down']},
-                  # Digits or words: "15", "fifteen", "twenty five".
-                  'level': {'range': {'from': 0, 'to': 100}}},
+        'lists': {
+            'state': {'values': ['on', 'off']},
+            'direction': {'values': ['up', 'down']},
+            'volume_verb': {'values': [
+                {'in': 'raise', 'out': 'up'}, {'in': 'increase', 'out': 'up'},
+                {'in': 'lower', 'out': 'down'}, {'in': 'decrease', 'out': 'down'},
+            ]},
+            'volume_adj': {'values': [
+                {'in': 'louder', 'out': 'up'},
+                {'in': 'quieter', 'out': 'down'}, {'in': 'softer', 'out': 'down'},
+            ]},
+            # Digits or words: "15", "fifteen", "twenty five".
+            'level': {'range': {'from': 0, 'to': 100}},
+        },
         'intents': {
             'TVLevel': {'data': [{'sentences': [
-                f'[please] [set|turn] {tv} volume [to] {{level}} [please]',
-                f'[please] [set|turn] [the] volume [to] {{level}} on {tv} [please]',
+                f'[please] [set|turn] {tv} volume [to] {{level}} [percent] [please]',
+                f'[please] [set|turn] [the] volume [to] {{level}} [percent] on {tv} [please]',
             ]}]},
             'TVPower': {'data': [{'sentences': [
                 '[please] [the] (tv|television) {state} [please]',
                 '[please] (turn|switch) {state} [the] (tv|television) [please]',
                 '[please] (turn|switch) [the] (tv|television) {state} [please]',
             ]}]},
-            'TVPause': {'data': [{'sentences': [f'[please] pause {tv} [please]']}]},
-            'TVPlay': {'data': [{'sentences': [f'[please] (play|resume|unpause) {tv} [please]']}]},
-            'TVMute': {'data': [{'sentences': [f'[please] mute {tv} [please]']}]},
-            'TVUnmute': {'data': [{'sentences': [f'[please] unmute {tv} [please]']}]},
+            'TVPause': {'data': [{'sentences': [
+                f'[please] pause {tv} [{media}] [please]',
+                f'[please] pause [the] {media} on {tv} [please]',
+            ]}]},
+            'TVPlay': {'data': [{'sentences': [
+                f'[please] play {tv} [please]',
+                f'[please] (resume|unpause) {tv} [{media}] [please]',
+                f'[please] (resume|unpause) [the] {media} on {tv} [please]',
+            ]}]},
+            'TVMute': {'data': [{'sentences': [
+                f'[please] mute {tv} [{audio}] [please]',
+                f'[please] mute [the] {audio} on {tv} [please]',
+            ]}]},
+            'TVUnmute': {'data': [{'sentences': [
+                f'[please] unmute {tv} [{audio}] [please]',
+                f'[please] unmute [the] {audio} on {tv} [please]',
+            ]}]},
             'TVVolume': {'data': [{'sentences': [
                 f'[please] [turn] {tv} volume {{direction}} [please]',
                 f'[please] turn {tv} {{direction}} [please]',
                 f'[please] turn {{direction}} {tv} [volume] [please]',
                 f'[please] [turn] [the] volume {{direction}} on {tv} [please]',
                 f'[please] turn {{direction}} [the] volume on {tv} [please]',
+                f'[please] {{volume_verb}} {tv} volume [please]',
+                f'[please] {{volume_verb}} [the] volume on {tv} [please]',
+                f'[please] make {tv} {{volume_adj}} [please]',
             ]}]},
         },
     })
@@ -141,10 +252,19 @@ def _tv_command(text):
     choices = set()
     for result in recognize_all(text, _tv_intents()):
         name = result.intent.name
-        choices.add((('action', result.entities['state'].value),) if name == 'TVPower' else
-                    (('action', 'volume'), ('level', int(result.entities['level'].value))) if name == 'TVLevel' else
-                    (('action', 'volume_' + result.entities['direction'].value),)
-                    if name == 'TVVolume' else (('action', _TV_ACTIONS[name]),))
+        if name == 'TVPower':
+            choices.add((('action', result.entities['state'].value),))
+        elif name == 'TVLevel':
+            choices.add((('action', 'volume'), ('level', int(result.entities['level'].value))))
+        elif name == 'TVVolume':
+            direction = (result.entities.get('direction')
+                         or result.entities.get('volume_verb')
+                         or result.entities.get('volume_adj'))
+            if direction is None:
+                return None
+            choices.add((('action', 'volume_' + direction.value),))
+        else:
+            choices.add((('action', _TV_ACTIONS[name]),))
     return {'name': 'tv.control', 'args': dict(choices.pop())} if len(choices) == 1 else None
 
 
@@ -161,8 +281,12 @@ def recognize_command(objective, allowed):
     text = ' '.join(objective.casefold().split()).rstrip('.!')
     if 'task.complete' in allowed and (clock := _clock_command(text)) is not None:
         return clock
-    # Digits and hyphens appear only in TV volume levels ("15", "twenty-five").
-    if not re.fullmatch(r'[a-z0-9_ -]+', text):
+    # Normalize numeric percentages ("50%" -> "50 percent") before the closed
+    # character check so stray percent signs still fail closed.
+    text = re.sub(r'(\d)\s*%', r'\1 percent', text)
+    # Fixture aliases may contain digits, hyphens and possessive apostrophes.
+    # Quotes, questions and additional clauses still must match the whole grammar.
+    if not re.fullmatch(r"[a-z0-9_ '-]+", text):
         return None
     if 'tv.control' in allowed and (tv := _tv_command(text)) is not None:
         return tv
@@ -170,20 +294,7 @@ def recognize_command(objective, allowed):
         return media
     if 'lights.set' not in allowed:
         return None
-    choices = set()
-    for result in recognize_all(text, _light_intents()):
-        target = result.entities.get('target')
-        state = result.entities.get('state')
-        if (result.intent.name != 'LightPower' or target is None or state is None
-                or target.value not in TARGETS or state.value not in ('on', 'off')):
-            return None
-        choices.add((target.value, state.value))
-        if len(choices) > 1:
-            return None
-    if not choices:
-        return None
-    target, state = choices.pop()
-    return {'name': 'lights.set', 'args': {'target': target, 'state': state}}
+    return _light_command(text)
 
 
 def _media_selection(selected: object) -> dict:

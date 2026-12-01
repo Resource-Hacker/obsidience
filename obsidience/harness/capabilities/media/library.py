@@ -145,8 +145,14 @@ async def execute(args: dict, context: dict) -> dict:
             return await discovery.search(args['query'], args['type'], context)
         if action == 'candidates' and not set(args) - {'action', 'metadata_id', 'season', 'episode'}:
             from ...media import discovery
-            return await discovery.candidates(args['metadata_id'], season=args.get('season'),
-                                              episode=args.get('episode'), context=context)
+            result = await discovery.candidates(args['metadata_id'], season=args.get('season'),
+                                                episode=args.get('episode'), context=context)
+            if isinstance(result, dict) and result.get('candidates'):
+                result = {
+                    **result,
+                    'next_hint': 'Pass one unique recommended candidate_id to media.acquire(action:"register", candidate_id:...) once if playback/acquisition was explicitly requested; ask on ties or ambiguity.',
+                }
+            return result
         if action == 'season' and not set(args) - {'action', 'metadata_id', 'season', 'mode'}:
             from ...media import season
             return await season.plan(args.get('metadata_id'), args.get('season'),

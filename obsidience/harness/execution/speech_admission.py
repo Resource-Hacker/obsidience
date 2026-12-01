@@ -45,21 +45,45 @@ STAGED_OPENER_MAX_CHARS = 160
 _SENTENCE_END = ('.', '!', '?', '…')
 STAGED_BODY_EFFORT = 'low'
 STAGED_CONTINUATION = (
-    'You already started your reply out loud with: "{opener}". '
-    'Continue that SAME reply in one natural flow — do not repeat it, do not '
-    're-greet, just keep going.')
+    'PRIVATE SPEECH TRANSPORT CONTROL FOR THE CURRENT RESPONSE (not owner text). '
+    'The owner turn has already been admitted as complete. Your FIRST visible output '
+    'is C on its own line, followed by the continuation of your reply or a native Tool call. '
+    'Emit C and the newline before any native Tool call. '
+    'You already said this opener out loud: {opener}. '
+    'Continue the SAME reply in one natural flow, starting after the opener.')
+
+
+_TOOL_NAMESPACES = frozenset({
+    'application', 'computer', 'harness', 'lights', 'media', 'memory',
+    'observations', 'session', 'source', 'task', 'tv', 'vault', 'voice',
+    'web', 'window',
+})
+
+
+def _sentence_end(text: str) -> bool:
+    """The text stops at the end of a real sentence, not an abbreviation, decimal, or tool prefix."""
+    stripped = text.rstrip()
+    if not stripped or stripped[-1] not in _SENTENCE_END:
+        return False
+    if stripped[-1] in {'!', '?', '…'}:
+        return True
+    words = stripped.split()
+    last = words[-1]
+    lower = last.lower()
+    # A streamed abbreviation is not a sentence boundary (e.g. Rays vs. Brewers).
+    if lower in {'vs.', 'v.', 'mr.', 'mrs.', 'ms.', 'dr.', 'prof.', 'st.', 'e.g.', 'i.e.', 'etc.', 'jr.', 'sr.'}:
+        return False
+    stem = last[:-1]
+    # Do not split on dotted tool prefixes (e.g. "application."), decimals ("3."), single initials ("A."),
+    # domains/paths containing an internal dot ("youtube.com."), or a bare single word ending in ".".
+    if not stem or stem.isdigit() or len(stem) == 1 or '.' in stem or stem.lower() in _TOOL_NAMESPACES:
+        return False
+    return len(words) >= 2
 
 
 def _opener_complete(text: str) -> bool:
     """The staged opener has reached a sentence end or its length bound."""
-    stripped = text.rstrip()
-    if len(text) >= STAGED_OPENER_MAX_CHARS:
-        return True
-    # A streamed abbreviation is not a sentence boundary (e.g. Rays vs. Brewers).
-    if stripped and stripped.split()[-1].lower() in {'vs.', 'v.', 'mr.', 'mrs.', 'ms.', 'dr.',
-                                                    'prof.', 'st.', 'e.g.', 'i.e.'}:
-        return False
-    return bool(stripped) and stripped[-1] in _SENTENCE_END
+    return len(text) >= STAGED_OPENER_MAX_CHARS or _sentence_end(text)
 
 
 def _admission_messages(messages: list[dict], text: str) -> list[dict]:
@@ -226,6 +250,9 @@ class PreparedSpeechTurn:
     memory: str = field(repr=False, default='')
     # (recall query, recall result) behind memory, for the run's public trace row.
     recall: tuple = field(repr=False, default=())
+    # Compiled activation carried from speech preparation so executor.py skips a 2nd compile
+    # when the agent's scope revision has not changed.
+    activation: dict | None = field(repr=False, default=None)
     _runtime: object = field(repr=False, default=None)
     _bound_turn: str | None = field(repr=False, default=None)
     _bound_sequence: int | None = field(repr=False, default=None)
@@ -546,9 +573,10 @@ async def _generate(runtime, text: str, response_contract: str, speculative: boo
                     wire=deepcopy(payload['messages']), context=compiled_context,
                     packet=deepcopy(activation['activity_packet']), refs=list(activation['refs']),
                     retrieval_ms=float(activation['retrieval_ms']), metrics=metrics, memory=memory,
-                    recall=(query, recalled), _runtime=runtime)
+                    recall=(query, recalled), activation=activation, _runtime=runtime)
 
             handed, said, opener_text = None, '', ''
+            broke_for_phase2 = False
             if (run := _RUN.get()) is not None:
                 run[1] = time.monotonic()  # its model request is in flight
             elif _STALE[0] is not None:
@@ -588,6 +616,7 @@ async def _generate(runtime, text: str, response_contract: str, speculative: boo
                                 # (low effort) continues it during its playback.
                                 if _opener_complete(opener_text):
                                     metrics['opener_ms'] = round((time.monotonic() - started) * 1000, 3)
+                                    broke_for_phase2 = True
                                     break
                                 continue
                             if called:
@@ -611,6 +640,7 @@ async def _generate(runtime, text: str, response_contract: str, speculative: boo
                             opener_text = said[2:]
                             if _opener_complete(opener_text):
                                 metrics['opener_ms'] = round((time.monotonic() - started) * 1000, 3)
+                                broke_for_phase2 = True
                                 break
             finally:
                 try:
@@ -619,8 +649,9 @@ async def _generate(runtime, text: str, response_contract: str, speculative: boo
                     model_route.ADMISSION.reset(token)
                     if run is not None:
                         run[2] = time.monotonic()
-                    if handed is not None and not staged:
-                        # Staged phase 2 appends to this queue before the sentinel.
+                    if handed is not None and not (staged and broke_for_phase2):
+                        # Always close the early-speech queue on natural completion,
+                        # non-staged paths, or any Phase 1 error (prevents _drain deadlock).
                         handed._events.put_nowait(None)
             metrics['generation_ms'] = round((time.monotonic() - started) * 1000, 3)
             if responses and (usage := next((r.usage_metadata for r in reversed(responses)
@@ -628,24 +659,41 @@ async def _generate(runtime, text: str, response_contract: str, speculative: boo
                 metrics.update(prompt_tokens=usage.prompt_token_count or metrics.get('prompt_tokens', 0),
                                cached_input_tokens=usage.cached_content_token_count or 0,
                                output_tokens=usage.candidates_token_count or 0)
-            if staged and handed is not None:
+            if staged and broke_for_phase2 and handed is not None:
                 # Phase 2: reason at low effort while the opener plays and
-                # continue the same reply. Its visible text (its own control
-                # line stripped) appends to the opener in the early-speech
-                # queue; the combined text becomes the admitted response so
-                # history and memory stay coherent. Closed by the sentinel.
+                # continue the same reply. Replace Phase 1's C/I/W control message
+                # rather than stacking two conflicting user control prompts, and pin
+                # Phase 2 to EXECUTIVE_THINK_LANE (or TASK_LANE) when available so
+                # enable_thinking=True never wipes Executive slot 0's hot effort='none' KV cache.
                 body_started = time.monotonic()
-                phase2_messages = [*messages, {'role': 'user',
-                                               'content': STAGED_CONTINUATION.format(opener=opener_text.strip())}]
+                opener = opener_text.strip()
+                phase2_control = STAGED_CONTINUATION.format(opener=json.dumps(opener, ensure_ascii=False))
+                phase2_messages = [*messages[:-1], {'role': 'user', 'content': phase2_control}]
                 phase2_payload = native.request_payload(phase2_messages, spec, STAGED_BODY_EFFORT, schemas)
                 phase2_request = LlmRequest(
                     contents=request_contents(phase2_payload['messages'][1:]),
                     config=types.GenerateContentConfig(
                         system_instruction=phase2_payload['messages'][0]['content'],
                         tools=request.config.tools))
-                body_route, body_owner = model_route.owned(model_route.route(spec, STAGED_BODY_EFFORT))
+                phase2_lane = (
+                    model_runtime.EXECUTIVE_THINK_LANE
+                    if model_runtime.LEASES.slots.get(model_runtime.EXECUTIVE_THINK_LANE) is not None
+                    else model_runtime.TASK_LANE
+                    if model_runtime.LEASES.slots.get(model_runtime.TASK_LANE) is not None
+                    else model_runtime.EXECUTIVE_LANE
+                )
+                metrics['body_lane'] = phase2_lane
+                raw_body_route = model_route.route(spec, STAGED_BODY_EFFORT, phase2_lane)
+                body_args = raw_body_route._additional_args
+                if (body_args.get('max_tokens') != spec.max_output_tokens
+                        or (spec.supports_input_token_limit
+                            and (body_args.get('extra_body') or {}).get('input_token_limit') != capacity)):
+                    handed._events.put_nowait(None)
+                    raise SpeechPreparationError('The cached ADK model route has outdated token settings')
+                body_route, body_owner = model_route.owned(raw_body_route)
                 phase2_responses, body, marker_done, buffered = [], '', False, ''
                 body_prefix = _ControlPrefix()
+                body_token = model_route.ADMISSION.set(metrics)
                 try:
                     async with aclosing(body_route.generate_content_async(phase2_request, stream=True)) as stream:
                         async for response in stream:
@@ -679,13 +727,27 @@ async def _generate(runtime, text: str, response_contract: str, speculative: boo
                                 visible = ' ' + visible
                             body += visible
                             handed._events.put_nowait({'type': 'text-delta', 'text': visible})
+                    metrics['body_generation_ms'] = round((time.monotonic() - body_started) * 1000, 3)
+                    if phase2_responses and (body_usage := next(
+                            (r.usage_metadata for r in reversed(phase2_responses)
+                             if r.usage_metadata is not None), None)) is not None:
+                        metrics.update(
+                            body_prompt_tokens=body_usage.prompt_token_count or 0,
+                            body_cached_input_tokens=body_usage.cached_content_token_count or 0,
+                            body_output_tokens=body_usage.candidates_token_count or 0,
+                            body_reasoning_tokens=body_usage.thoughts_token_count or 0,
+                        )
+                        metrics.setdefault('prompt_tokens', body_usage.prompt_token_count or 0)
+                        metrics.setdefault('cached_input_tokens', body_usage.cached_content_token_count or 0)
+                        metrics.setdefault('output_tokens', body_usage.candidates_token_count or 0)
                     handed.response = _staged_response(opener_text, phase2_responses)
                 finally:
                     try:
                         await body_owner.close()
                     finally:
+                        model_route.ADMISSION.reset(body_token)
                         handed._events.put_nowait(None)
-    if staged and handed is not None:
+    if staged and broke_for_phase2 and handed is not None:
         return handed
     decision, response = _sanitize(responses)
     if handed is None:

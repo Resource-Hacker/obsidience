@@ -26,7 +26,7 @@ async def completed_turn(payload: dict):
     # The external developer agent that completed the turn; Codex is the
     # historical default, so existing Codex turn identities are unchanged.
     source = payload.get("source", "codex")
-    if source not in {"codex", "claude-code"}:
+    if source not in {"codex", "claude-code", "antigravity"}:
         raise HTTPException(400, "unsupported completed-turn source")
     turn_id = hashlib.sha256(
         f"{source}\0{thread_id}\0{external_turn_id}".encode()

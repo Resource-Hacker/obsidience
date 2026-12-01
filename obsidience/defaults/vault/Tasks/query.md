@@ -4,7 +4,7 @@ title: Query
 obsidience:
   assignee: '[[Agents/Executive/Executive]]'
   model: auto
-  reasoning_effort: none
+  reasoning_effort: medium
   runbook: '[[Runbooks/answer-the-user]]'
   taxonomy_path: executive/query
 ---

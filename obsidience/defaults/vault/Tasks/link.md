@@ -5,7 +5,7 @@ obsidience:
   assignee: '[[Agents/Alexandria/Alexandria]]'
   enabled: true
   model: auto
-  reasoning_effort: xhigh
+  reasoning_effort: medium
   runbook: '[[Runbooks/link]]'
   taxonomy_path: wiki/link
   triggers:

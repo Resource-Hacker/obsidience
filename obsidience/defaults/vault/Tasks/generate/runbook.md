@@ -7,7 +7,7 @@ obsidience:
   triggers:
   - task.assigned
   - task.create
-  reasoning_effort: xhigh
+  reasoning_effort: high
   runbook: '[[Runbooks/create-a-runbook]]'
 ---
 

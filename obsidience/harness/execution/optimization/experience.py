@@ -13,9 +13,46 @@ from ...knowledge.vault import Resolver, resolver
 from . import AUDITOR, cases, store
 
 MAX_LESSONS = 6
+# Bump only on a breaking change to the evaluator contract, never on minor code edits.
+EVALUATOR_MAJOR = 2
 
 
-def scope(document):
+def failure_category(document: dict) -> str:
+    """Coarse failure family for durable lesson transfer across minor article/code edits."""
+    mode = str(document.get('evaluation_mode') or 'frozen')
+    train_cases = [c for c in (document.get('suite') or {}).get('cases', []) if c.get('split') == 'train']
+    if mode == 'contract' and train_cases:
+        sample = train_cases[0].get('sample')
+        if isinstance(sample, dict):
+            tool = str(sample.get('tool') or 'unknown')
+            allowed = set(sample.get('allowed') or ())
+            result = sample.get('result')
+            if sample.get('refused') is True:
+                if tool not in allowed:
+                    return f'contract:unavailable_boundary:{tool}'
+                return f'contract:invalid_arguments:{tool}'
+            if isinstance(result, str) and result.startswith('Tool prerequisite rejected:'):
+                return f'contract:prerequisite:{tool}'
+            if isinstance(result, str) and result.startswith('Proposal rejected:'):
+                return f'contract:proposal_rejected:{tool}'
+            if tool == 'task.complete':
+                return 'contract:completion_rejected'
+            return f'contract:rejected:{tool}'
+    return f'{mode}:{document.get("task") or "executive"}'
+
+
+def scope_key(document: dict) -> dict:
+    """Durable scope identity: (target_ref, failure_category, evaluator_major)."""
+    from .admission import subject_ref
+    return {
+        'target_ref': subject_ref(document),
+        'failure_category': failure_category(document),
+        'evaluator_major': EVALUATOR_MAJOR,
+    }
+
+
+def _legacy_scope(document: dict) -> str:
+    """v1 exact-snapshot scope hash retained for backwards-compatible reads."""
     from .admission import subject_ref
     subject = subject_ref(document)
     return store.sha256(store.canonical_json({'subject': subject,
@@ -26,20 +63,42 @@ def scope(document):
         'frozen_articles': document['articles']}).encode())
 
 
+def scope(document: dict) -> str:
+    return store.sha256(store.canonical_json(scope_key(document)).encode())
+
+
 def freeze(document):
     """Capture only compatible, already-published lessons at case preparation."""
     if document['backend_contract']['name'] != 'harness2':
         return []
     key = scope(document)
-    found = []
+    key_tuple = scope_key(document)
+    try:
+        legacy = _legacy_scope(document)
+    except (KeyError, TypeError, ValueError):
+        legacy = ''
+    found, seen_lessons = [], set()
     directory = store.root() / 'executive/experience'
+    if not directory.is_dir():
+        return []
     paths = sorted(directory.glob('*.json'), key=lambda p: p.stat().st_mtime, reverse=True)[:64]
     for path in paths:
-        row = store.load('executive/experience', path.stem)
-        if row.get('scope') == key:
-            found.extend(row['lessons'])
-        if len(found) >= MAX_LESSONS:
-            break
+        try:
+            row = store.load('executive/experience', path.stem)
+        except (ValueError, OSError, KeyError, TypeError):
+            continue
+        matched = (row.get('scope') == key
+                   or row.get('scope_key') == key_tuple
+                   or (legacy and row.get('scope') == legacy))
+        if not matched or not isinstance(row.get('lessons'), list):
+            continue
+        for item in row['lessons']:
+            text = item.get('lesson') if isinstance(item, dict) else None
+            if isinstance(text, str) and text not in seen_lessons:
+                seen_lessons.add(text)
+                found.append(item)
+            if len(found) >= MAX_LESSONS:
+                return found[:MAX_LESSONS]
     return found[:MAX_LESSONS]
 
 
@@ -71,7 +130,8 @@ def published(marker: dict | None, proposal_id: str) -> None:
             or report['case_id'] != marker['case_id'] or report['verdict'] != 'passed'
             or report.get('optimizer_failures') or document['backend_contract'] != backend.contract()
             or document['evaluator_revision'] != admission.implementation_revision()
-            or comparison(document, report['observations'], report['seed_id'], report['selected_id']) != report['comparison']
+            or comparison(document, report['observations'], report['seed_id'], report['selected_id'],
+                          report.get('search_observations')) != report['comparison']
             or report['comparison']['verdict'] != 'passed'):
         raise ValueError('Published optimizer lesson lacks its committed approval and independent result')
     receipts = INDEX.tool_run_receipts(report['audit_run_id']) or {}
@@ -90,10 +150,8 @@ def published(marker: dict | None, proposal_id: str) -> None:
                 or not isinstance(row['evidence_case_ids'], list) or not row['evidence_case_ids']
                 or not set(row['evidence_case_ids']) <= train):
             raise ValueError('Optimizer lesson is not grounded solely in training')
-    # Scope to the newly accepted instruction, so lessons transfer to the next
-    # case only while exactly those instructions/models/backend remain in force.
-    following = {**document, 'articles': {**document['articles'], subject.ref:
-        (CONFIG.vault_dir / subject.path).read_text()}}
-    store.save('executive/experience', {'schema_version': 1, 'scope': scope(following),
-        'case_id': marker['case_id'], 'report_id': marker['report_id'],
-        'proposal_id': proposal_id, 'lessons': lessons})
+    # Scope durably to (target_ref, failure_category, evaluator_major) so lessons survive
+    # unrelated article edits and minor code updates.
+    store.save('executive/experience', {'schema_version': 2, 'scope': scope(document),
+        'scope_key': scope_key(document), 'case_id': marker['case_id'],
+        'report_id': marker['report_id'], 'proposal_id': proposal_id, 'lessons': lessons})

@@ -1,10 +1,10 @@
-"""Display-only Codex/Claude Code tool receipts and repository file-change notifications.
+"""Display-only Codex/Claude Code/Antigravity tool receipts and repository file-change notifications.
 
-Observe new public tool-call records in the local Codex and Claude Code journals.
+Observe new public tool-call records in the local Codex, Claude Code, and Antigravity journals.
 Reasoning, messages, source contents and command output never enter the activity
 stream; of a call's arguments only a code lookup's tool and search terms do
 (``lookup_detail``, owner request 2026-10-19). This adapter cannot invoke a
-tool, alter either agent or write either graph.
+tool, alter any agent or write either graph.
 """
 from __future__ import annotations
 
@@ -101,12 +101,21 @@ def _cli_lookups(command):
 
 def code_lookups(name, arguments):
     """Extract explicitly bound MCP/CLI calls, including functions.exec wrappers."""
-    direct = re.fullmatch(r"(?:.*__)?obsidience_code__(\w+)", name)
-    if direct and direct[1] in TOOLS:
-        return [(direct[1], _argument_object(arguments))]
-    if name.rsplit(".", 1)[-1] == "exec_command":
+    direct = re.fullmatch(
+        r"(?:.*(?:__|:))?obsidience_code__(\w+)|(?:.*[:.])?(?:mcp_)?obsidience_code_(\w+)",
+        name,
+    )
+    if direct:
+        tool = direct[1] or direct[2]
+        if tool in TOOLS:
+            return [(tool, _argument_object(arguments))]
+    leaf = re.split(r"[.:]", name)[-1]
+    if leaf == "exec_command":
         return _cli_lookups(_argument_object(arguments).get("cmd", ""))
-    if name.rsplit(".", 1)[-1] != "exec" or not isinstance(arguments, str):
+    if leaf == "run_command":
+        args = _argument_object(arguments)
+        return _cli_lookups(args.get("CommandLine") or args.get("cmd") or "")
+    if leaf != "exec" or not isinstance(arguments, str):
         return []
     # Skip strings and comments: quoted/printed examples are not invocations.
     pattern = re.compile(r"tools\.(?:(?:mcp__)?obsidience_code__(\w+)|(exec_command))\s*\(\s*\{")
@@ -258,9 +267,12 @@ class CodeActivity(FileSystemEventHandler):
         self.sessions = Path.home() / ".codex" / "sessions"
         # Claude Code keeps one journal per session, with subagents nested below it.
         self.claude = Path.home() / ".claude" / "projects"
+        # Antigravity writes one compact transcript per conversation under brain/<id>/.
+        self.antigravity = Path.home() / ".gemini" / "antigravity-cli" / "brain"
         self.graph_id = "code:" + (project_id or str(self.project).strip("/").replace("/", "-"))
         self.offsets = {}
         self.pending = OrderedDict()
+        self.agy_queues: dict[str, list[str | None]] = {}
         self.observer = None
         self.task = None
         self.loop = None
@@ -276,10 +288,12 @@ class CodeActivity(FileSystemEventHandler):
             if self.claude.is_dir():
                 journals += self.claude.glob("*/*.jsonl")
                 journals += self.claude.glob("*/*/subagents/*.jsonl")
+            if self.antigravity.is_dir():
+                journals += self.antigravity.glob("*/.system_generated/logs/transcript.jsonl")
             return {str(p): p.stat().st_size for p in journals if p.is_file()}
         self.offsets = await asyncio.to_thread(live_edge)
         self.observer = Observer()
-        for journals in (self.sessions, self.claude):
+        for journals in (self.sessions, self.claude, self.antigravity):
             if journals.is_dir():
                 self.observer.schedule(self, str(journals), recursive=True)
         self.observer.schedule(self, str(self.project), recursive=False)
@@ -329,6 +343,9 @@ class CodeActivity(FileSystemEventHandler):
         if path.is_relative_to(self.sessions) or path.is_relative_to(self.claude):
             if path.suffix != ".jsonl":
                 return
+        elif path.is_relative_to(self.antigravity):
+            if path.name != "transcript.jsonl":
+                return
         elif path.is_relative_to(self.project):
             relative = path.relative_to(self.project)
             if any(p in IGNORED or p.startswith(".") for p in relative.parts) or path.suffix not in EXTENSIONS:
@@ -348,14 +365,16 @@ class CodeActivity(FileSystemEventHandler):
             paths, self.paths = self.paths, set()
             for path in paths:
                 try:
-                    if Path(path).is_relative_to(self.sessions) or Path(path).is_relative_to(self.claude):
+                    p = Path(path)
+                    if (p.is_relative_to(self.sessions) or p.is_relative_to(self.claude)
+                            or p.is_relative_to(self.antigravity)):
                         await asyncio.to_thread(self.consume, path)
                     else:
-                        relative = str(Path(path).relative_to(self.project))
+                        relative = str(p.relative_to(self.project))
                         if self.on_saved:
                             self.on_saved(relative)
                         emit_operation("edit", "completed", ["file:" + relative],
-                                       label="File changed · " + Path(path).name,
+                                       label="File changed · " + p.name,
                                        operation_id="file:" + relative, graph_id=self.graph_id)
                 except (OSError, ValueError, RecursionError):
                     # Observability cannot interrupt the operation being observed.
@@ -366,6 +385,7 @@ class CodeActivity(FileSystemEventHandler):
         with open(path, "rb") as stream:
             if stream.seek(0, 2) < position:
                 position = 0
+                self.agy_queues.pop(path, None)
             stream.seek(position)
             while True:
                 start = stream.tell()
@@ -382,11 +402,14 @@ class CodeActivity(FileSystemEventHandler):
                 else:
                     try:
                         record = json.loads(line)
-                        if record.get("type") == "response_item":
+                        kind = record.get("type")
+                        if kind == "response_item":
                             self.item(record.get("payload", {}), path)
-                        elif record.get("type") in {"assistant", "user"}:
+                        elif kind in {"assistant", "user"}:
                             self.claude_blocks(record.get("message", {}), path)
-                        elif record.get("type") == "event_msg" and record.get("payload", {}).get("type") in {"task_complete", "task_aborted"}:
+                        elif kind in {"PLANNER_RESPONSE", "GENERIC", "USER_INPUT"}:
+                            self.antigravity_step(record, path)
+                        elif kind == "event_msg" and record.get("payload", {}).get("type") in {"task_complete", "task_aborted"}:
                             for key in [key for key in self.pending if key[0] == path]:
                                 operation_id, action, label, detail = self.pending.pop(key)
                                 emit_operation(action, "interrupted", [], label=label, operation_id=operation_id,
@@ -394,6 +417,43 @@ class CodeActivity(FileSystemEventHandler):
                     except (ValueError, RecursionError):
                         pass
                 self.offsets[path] = stream.tell()
+
+    def antigravity_step(self, record, path):
+        """Map Antigravity PLANNER_RESPONSE tool_calls and subsequent GENERIC outputs."""
+        kind = record.get("type")
+        if kind == "PLANNER_RESPONSE":
+            calls = record.get("tool_calls")
+            if not isinstance(calls, list) or not calls:
+                self.agy_queues.pop(path, None)
+                for key in [k for k in self.pending if k[0] == path]:
+                    operation_id, action, label, detail = self.pending.pop(key)
+                    emit_operation(action, "interrupted", [], label=label, operation_id=operation_id,
+                                   graph_id=self.graph_id, detail=detail)
+                return
+            step_idx = record.get("step_index", 0)
+            queue = self.agy_queues.setdefault(path, [])
+            for pos, call in enumerate(calls[:64]):
+                if not isinstance(call, dict):
+                    queue.append(None)
+                    continue
+                call_id = f"agy:{step_idx}:{pos}"
+                before = len(self.pending)
+                self.item({"type": "function_call", "call_id": call_id,
+                           "name": str(call.get("name", "")), "arguments": call.get("args", {})},
+                          path, agent="Antigravity")
+                queue.append(call_id if (path, call_id) in self.pending else None)
+                if len(queue) > 256:
+                    del queue[:-256]
+        elif kind == "GENERIC":
+            queue = self.agy_queues.get(path)
+            if not queue:
+                return
+            call_id = queue.pop(0)
+            if call_id is not None:
+                self.item({"type": "function_call_output", "call_id": call_id,
+                           "output": record.get("content", "")}, path, agent="Antigravity")
+        elif kind == "USER_INPUT":
+            self.agy_queues.pop(path, None)
 
     def claude_blocks(self, message, path):
         """Map Claude Code tool_use/tool_result blocks onto the Codex item shape."""

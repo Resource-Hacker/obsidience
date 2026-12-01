@@ -1,0 +1,549 @@
+From 5e02facc247b736b651afeb5c1761fec037156a7 Mon Sep 17 00:00:00 2001
+From: Wissenschafter <187590550+Resource-Hacker@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 15:07:50 -0800
+Subject: [PATCH] obsidience: port server, parser, vocab, and SWA slack patches
+ onto v1.1.0
+
+Ports surviving Obsidience patches not already in upstream v1.1.0:
+- exact input_token_limit pre-enqueue admission guard + X-LLAMA-Input-Tokens headers
+- Gemma 4 tool-argument grammar primitive/enum/const constraints (extending v1.1.0 gemma4_schema_parser)
+- 0018: LLAMA_SWA_SLACK rollback cells beyond SWA window
+- 0022: optional checkpoint count cap on /slots save
+- 0024: reuse identical context checkpoint instead of re-copying SWA state
+- 0025/0026: LLAMA_PHASE_TIMING HTTP/restore/checkpoint/first-token instrumentation
+- 0028: BPE word token cache + 2-render Gemma 4 generation_prompt
+- 0029: /slots reports n_cached_tokens also when idle
+---
+ common/parsers/gemma4.cpp       | 110 +++++++++++++++++++++++++++---
+ src/llama-kv-cache-iswa.cpp     |  11 ++-
+ src/llama-vocab.cpp             |  43 ++++++++++--
+ tools/server/server-context.cpp | 115 ++++++++++++++++++++++++++++++--
+ tools/server/server-task.h      |   1 +
+ 5 files changed, 261 insertions(+), 19 deletions(-)
+
+diff --git a/common/parsers/gemma4.cpp b/common/parsers/gemma4.cpp
+index ff4dfad..e004c21 100644
+--- a/common/parsers/gemma4.cpp
++++ b/common/parsers/gemma4.cpp
+@@ -34,6 +34,13 @@ void gemma4_value_rules(common_chat_peg_builder & p) {
+ 
+     p.rule("gemma4-number", p.tag(gemma4::NUMBER, p.json_number()));
+ 
++    p.rule("gemma4-integer", [&]() {
++        auto digit1_9 = p.chars("[1-9]", 1, 1);
++        auto int_part = p.choice({p.literal("0"), p.sequence({digit1_9, p.chars("[0-9]", 0, -1)})});
++        auto not_num_cont = p.negate(p.chars("[0-9.eE+-]", 1, 1));
++        return p.tag(gemma4::NUMBER, p.sequence({p.optional(p.literal("-")), int_part, not_num_cont}));
++    });
++
+     // Keys are bare in the template, but Gemma 4 occasionally wraps them in quotes
+     p.rule("gemma4-dict-key", p.tag(gemma4::DICT_KEY, p.choice({
+         string_delim + p.tag(gemma4::DICT_KEY_NAME, p.until(string_delim)) + string_delim,
+@@ -90,13 +97,20 @@ class gemma4_schema_parser {
+     common_peg_parser visit(const common_chat_schema & node, const std::string & name) {
+         depth_guard guard(depth_);
+         switch (node.kind()) {
+-            case common_chat_schema::KIND_REF:    return visit_ref(node.as<common_chat_schema_ref>());
+-            case common_chat_schema::KIND_ANY_OF: return visit_any_of(node.as<common_chat_schema_any_of>(), name);
+-            case common_chat_schema::KIND_ALL_OF: return visit_all_of(node.as<common_chat_schema_all_of>(), name);
+-            case common_chat_schema::KIND_ARRAY:  return visit_array(node.as<common_chat_schema_array>(), name);
+-            case common_chat_schema::KIND_TUPLE:  return visit_tuple(node.as<common_chat_schema_tuple>(), name);
+-            case common_chat_schema::KIND_OBJECT: return visit_object(node.as<common_chat_schema_object>(), name);
+-            default:                              return p_.ref("gemma4-value");
++            case common_chat_schema::KIND_REF:     return visit_ref(node.as<common_chat_schema_ref>());
++            case common_chat_schema::KIND_ANY_OF:  return visit_any_of(node.as<common_chat_schema_any_of>(), name);
++            case common_chat_schema::KIND_ALL_OF:  return visit_all_of(node.as<common_chat_schema_all_of>(), name);
++            case common_chat_schema::KIND_CONST:   return visit_const(node.as<common_chat_schema_const>().value);
++            case common_chat_schema::KIND_ENUM:    return visit_enum(node.as<common_chat_schema_enum>(), name);
++            case common_chat_schema::KIND_NULL:    return p_.ref("gemma4-null");
++            case common_chat_schema::KIND_BOOLEAN: return p_.ref("gemma4-bool");
++            case common_chat_schema::KIND_NUMBER:  return p_.ref("gemma4-number");
++            case common_chat_schema::KIND_INTEGER: return p_.ref("gemma4-integer");
++            case common_chat_schema::KIND_STRING:  return p_.ref("gemma4-string");
++            case common_chat_schema::KIND_ARRAY:   return visit_array(node.as<common_chat_schema_array>(), name);
++            case common_chat_schema::KIND_TUPLE:   return visit_tuple(node.as<common_chat_schema_tuple>(), name);
++            case common_chat_schema::KIND_OBJECT:  return visit_object(node.as<common_chat_schema_object>(), name);
++            default:                               return p_.ref("gemma4-value");
+         }
+     }
+ 
+@@ -116,6 +130,13 @@ class gemma4_schema_parser {
+                 const auto & children = node.as<common_chat_schema_all_of>().children;
+                 return children.size() == 1 && shaped(*children[0]);
+             }
++            case common_chat_schema::KIND_CONST:
++            case common_chat_schema::KIND_ENUM:
++            case common_chat_schema::KIND_NULL:
++            case common_chat_schema::KIND_BOOLEAN:
++            case common_chat_schema::KIND_NUMBER:
++            case common_chat_schema::KIND_INTEGER:
++            case common_chat_schema::KIND_STRING:
+             case common_chat_schema::KIND_ARRAY:
+             case common_chat_schema::KIND_TUPLE:
+             case common_chat_schema::KIND_OBJECT:
+@@ -125,6 +146,64 @@ class gemma4_schema_parser {
+         }
+     }
+ 
++    common_peg_parser visit_const(const common_json & val) {
++        if (val.is_string()) {
++            auto d = p_.token("<|\"|>");
++            return p_.tag(gemma4::STRING, d + p_.tag(gemma4::STRING_CONTENT, p_.literal(val.get<std::string>())) + d);
++        }
++        if (val.is_boolean()) {
++            return p_.tag(gemma4::BOOL, p_.literal(val.get<bool>() ? "true" : "false"));
++        }
++        if (val.is_null()) {
++            return p_.tag(gemma4::NULL_, p_.literal("null"));
++        }
++        if (val.is_number()) {
++            return p_.tag(gemma4::NUMBER, p_.literal(val.dump()));
++        }
++        if (val.is_array()) {
++            auto ws = p_.space();
++            if (val.empty()) {
++                return p_.tag(gemma4::ARRAY, p_.literal("[") + ws + p_.literal("]"));
++            }
++            auto items = p_.sequence();
++            for (size_t i = 0; i < val.size(); ++i) {
++                if (i > 0) {
++                    items = items + p_.literal(",") + ws;
++                }
++                items = items + visit_const(val[i]);
++            }
++            return p_.tag(gemma4::ARRAY, p_.literal("[") + ws + items + ws + p_.literal("]"));
++        }
++        if (val.is_object()) {
++            auto ws = p_.space();
++            if (val.empty()) {
++                return p_.tag(gemma4::DICT, p_.literal("{") + ws + p_.literal("}"));
++            }
++            auto members = p_.sequence();
++            bool first = true;
++            for (const auto & item : val.items()) {
++                if (!first) {
++                    members = members + p_.literal(",") + ws;
++                }
++                first = false;
++                members = members + p_.tag(gemma4::DICT_KV, key(item.key()) + ws + visit_const(item.value()));
++            }
++            return p_.tag(gemma4::DICT, p_.literal("{") + ws + members + ws + p_.literal("}"));
++        }
++        return p_.ref("gemma4-value");
++    }
++
++    common_peg_parser visit_enum(const common_chat_schema_enum & node, const std::string & name) {
++        if (node.values.empty()) {
++            return p_.ref("gemma4-value");
++        }
++        auto alts = p_.choice();
++        for (const auto & v : node.values) {
++            alts |= visit_const(v);
++        }
++        return p_.rule(name, alts);
++    }
++
+     // The template writes keys bare. Models keep that for identifiers and quote anything else,
+     // with single or double quotes or the string delimiter, so those are accepted as well.
+     common_peg_parser key(const std::string & key) {
+@@ -287,7 +366,22 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &
+     common_chat_params data;
+ 
+     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+-    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
++    if (inputs.add_generation_prompt && inputs.continue_final_message == COMMON_CHAT_CONTINUATION_NONE) {
++        // Obsidience: data.prompt already is the render with the generation prompt, so one render without it
++        // gives the same suffix as common_chat_template_generation_prompt_impl, which renders both again
++        auto params = inputs;
++        params.add_generation_prompt = false;
++        const std::string no_gen_prompt = common_chat_template_direct_apply_impl(tmpl, params).str();
++        const std::string & gen_prompt  = data.prompt.str();
++        size_t prefix_len = 0;
++        const size_t min_size = std::min(no_gen_prompt.size(), gen_prompt.size());
++        while (prefix_len < min_size && no_gen_prompt[prefix_len] == gen_prompt[prefix_len]) {
++            prefix_len++;
++        }
++        data.generation_prompt = gen_prompt.substr(prefix_len);
++    } else {
++        data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
++    }
+ 
+     if (inputs.add_generation_prompt && string_ends_with(data.prompt.str(), "<turn|>\n")) {
+         // This may happen if the model generates content + tool_call, the
+diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
+index 8ce8e01..1dac337 100644
+--- a/src/llama-kv-cache-iswa.cpp
++++ b/src/llama-kv-cache-iswa.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include <algorithm>
+ #include <cassert>
++#include <cstdlib>
+ 
+ //
+ // llama_kv_cache_iswa
+@@ -68,9 +69,17 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+ 
+     const uint32_t size_base = kv_size;
+ 
++    // Obsidience: LLAMA_SWA_SLACK=N keeps at least N cells beyond the window (default: n_ubatch only).
++    // The cells past the window stay readable until reused, so a request that diverges up to about
++    // N tokens before the cached end rolls back with seq_rm instead of restoring a context checkpoint.
++    uint32_t slack = n_ubatch;
++    if (const char * env = getenv("LLAMA_SWA_SLACK")) {
++        slack = std::max<uint32_t>(slack, (uint32_t) std::max(0, atoi(env)));
++    }
++
+     // note: the SWA cache is always padded to 256 for performance
+     //       https://github.com/ggml-org/llama.cpp/issues/17037
+-    uint32_t size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + n_ubatch), 256);
++    uint32_t size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + slack), 256);
+ 
+     // when using full-size SWA cache, we set the SWA cache size to be equal to the base cache size
+     if (swa_full) {
+diff --git a/src/llama-vocab.cpp b/src/llama-vocab.cpp
+index 674daaa..1cb803c 100644
+--- a/src/llama-vocab.cpp
++++ b/src/llama-vocab.cpp
+@@ -19,6 +19,7 @@
+ #include <forward_list>
+ #include <limits>
+ #include <map>
++#include <mutex>
+ #include <queue>
+ #include <set>
+ #include <string_view>
+@@ -621,6 +622,29 @@ struct llm_tokenizer_bpe : llm_tokenizer {
+ 
+     std::vector<std::string> regex_exprs;
+     bool byte_encode = true; // GPT-2 byte encoding; false for SPM-style BPE (raw UTF-8)
++
++    // Obsidience: pre-split word -> tokens cache shared by all sessions. Each chat request re-tokenizes the
++    // whole conversation although nearly every word repeats; a word's tokens depend only on the word.
++    mutable std::mutex word_cache_mtx;
++    mutable std::unordered_map<std::string, std::vector<llama_token>> word_cache;
++
++    bool word_cache_get(const std::string & word, std::vector<llama_token> & output) const {
++        std::lock_guard<std::mutex> lock(word_cache_mtx);
++        const auto it = word_cache.find(word);
++        if (it == word_cache.end()) {
++            return false;
++        }
++        output.insert(output.end(), it->second.begin(), it->second.end());
++        return true;
++    }
++
++    void word_cache_put(const std::string & word, const llama_token * tokens, size_t n) const {
++        std::lock_guard<std::mutex> lock(word_cache_mtx);
++        if (word_cache.size() >= (1u << 17)) {
++            word_cache.clear();
++        }
++        word_cache.emplace(word, std::vector<llama_token>(tokens, tokens + n));
++    }
+ };
+ 
+ struct llm_tokenizer_bpe_session {
+@@ -703,10 +727,6 @@ struct llm_tokenizer_bpe_session {
+             word_collection = unicode_regex_split(text, tokenizer.regex_exprs, tokenizer.byte_encode);
+         }
+ 
+-        int final_prev_index = -1;
+-
+-        symbols_final.clear();
+-
+         if (vocab.get_metaspace_prepend_scheme() == LLAMA_METASPACE_PREPEND_SCHEME_ALWAYS) {
+             // Metaspace pre-tokenizer (prepend_scheme = "always"): each non-newline chunk starts with an escaped space, and each escaped space starts a new word
+             std::vector<std::string> words;
+@@ -730,6 +750,21 @@ struct llm_tokenizer_bpe_session {
+         }
+ 
+         for (const auto & word : word_collection) {
++            if (tokenizer.word_cache_get(word, output)) {
++                continue;
++            }
++            const size_t n0 = output.size();
++            tokenize_word(word, tok_pre, output);
++            tokenizer.word_cache_put(word, output.data() + n0, output.size() - n0);
++        }
++    }
++
++private:
++    // BPE-merge one pre-split word and append its tokens
++    void tokenize_word(const std::string & word, llama_vocab_pre_type tok_pre, std::vector<llama_token> & output) {
++        int final_prev_index = -1;
++        symbols_final.clear();
++        {
+             work_queue = llm_bigram_bpe::queue();
+             symbols.clear();
+ 
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index a904026..de95d0f 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -149,6 +149,12 @@ enum slot_state {
+ 
+ struct server_slot; // forward declaration
+ 
++// Obsidience (measurement): LLAMA_PHASE_TIMING logs per-request restore, checkpoint and first-token phases
++static bool vs_timing() {
++    static const bool v = getenv("LLAMA_PHASE_TIMING") != nullptr;
++    return v;
++}
++
+ struct server_batch {
+     common_batch view; // the rendered sub-batch [off, off + n_tokens), see render()
+ 
+@@ -832,6 +838,8 @@ struct server_slot {
+             {"n_ctx",         n_ctx},
+             {"speculative",   can_speculate()},
+             {"is_processing", is_processing()},
++            // Obsidience: tokens held by the slot, also when idle (0 = empty, e.g. a fresh server before a restore)
++            {"n_cached_tokens", (int32_t) prompt.tokens.size()},
+         };
+ 
+         const auto & ptask = task ? task : task_prev;
+@@ -2696,6 +2704,30 @@ private:
+     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
+         const int id_task = slot.task->id;
+ 
++        // Obsidience: when the tokens before this batch were reused from the cache (nothing recomputed), an
++        // existing checkpoint at the same n_tokens already holds this state - keep it instead of copying the
++        // SWA state again. It moves to the end, like a new one.
++        {
++            const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
++            if (n_tokens_new <= (int64_t) slot.stats.n_prompt_cached && getenv("LLAMA_CKPT_NO_REUSE") == nullptr) {
++                auto & ckpts = slot.prompt.checkpoints;
++                for (auto it = ckpts.begin(); it != ckpts.end(); ++it) {
++                    const auto & existing = **it;
++                    if (existing.n_tokens == n_tokens_new && existing.pos_max <= pos_max && !existing.data_tgt.empty()) {
++                        if (existing.id_task != -1 && it->use_count() == 1) {
++                            std::const_pointer_cast<common_prompt_checkpoint>(*it)->id_task = id_task;
++                        }
++                        ckpts.splice(ckpts.end(), ckpts, it);
++                        SLT_TRC(slot, "reusing context checkpoint at n_tokens = %" PRId64 "\n", n_tokens_new);
++                        if (vs_timing()) {
++                            SLT_INF(slot, "VS ckpt reuse n_tokens=%" PRId64 "\n", n_tokens_new);
++                        }
++                        return;
++                    }
++                }
++            }
++        }
++
+         // evict checkpoints within min-step of a previous checkpoint, unless they were
+         // created by the current task
+         // only when the list is full, otherwise short prompts keep just the oldest checkpoint
+@@ -2801,9 +2833,19 @@ private:
+     }
+ 
+     // returns false if the appendix could not be written completely
+-    bool save_slot_checkpoints(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
++    bool save_slot_checkpoints(const std::string & filepath, const server_slot & slot, size_t & n_written, int n_keep = -1) const {
+         n_written = 0;
+-        if (slot.prompt.checkpoints.empty()) {
++        // Obsidience: a slot holds up to --ctx-checkpoints SWA snapshots (~200 MiB each for Gemma 4);
++        // n_keep >= 0 appends only the n_keep with the most tokens, nearest the saved end
++        std::vector<const common_prompt_checkpoint *> kept;
++        for (const auto & ckpt : slot.prompt.checkpoints) {
++            kept.push_back(ckpt.get());
++        }
++        if (n_keep >= 0 && kept.size() > (size_t) n_keep) {
++            std::stable_sort(kept.begin(), kept.end(), [](const auto * a, const auto * b) { return a->n_tokens < b->n_tokens; });
++            kept.erase(kept.begin(), kept.end() - n_keep);
++        }
++        if (kept.empty()) {
+             return true;
+         }
+         std::ofstream ofs(filepath, std::ios::binary | std::ios::app);
+@@ -2813,12 +2855,12 @@ private:
+         }
+         const uint32_t magic   = SLOT_CKPT_MAGIC;
+         const uint32_t version = SLOT_CKPT_VERSION;
+-        const uint32_t count   = (uint32_t) slot.prompt.checkpoints.size();
++        const uint32_t count   = (uint32_t) kept.size();
+         ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
+         ckpt_write(ofs, &version, sizeof(version), n_written);
+         ckpt_write(ofs, &count,   sizeof(count),   n_written);
+-        for (const auto & ckpt : slot.prompt.checkpoints) {
+-            const auto & cur = *ckpt;
++        for (const auto * pcur : kept) {
++            const auto & cur = *pcur;
+             ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
+             ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
+             ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
+@@ -3224,7 +3266,7 @@ private:
+                     }
+ 
+                     size_t nwrite_ckpt = 0;
+-                    if (!save_slot_checkpoints(filepath, *slot, nwrite_ckpt)) {
++                    if (!save_slot_checkpoints(filepath, *slot, nwrite_ckpt, task.slot_action.n_checkpoints)) {
+                         send_error(task, "Unable to save slot: incomplete context checkpoints", ERROR_TYPE_SERVER);
+                         break;
+                     }
+@@ -3996,6 +4038,8 @@ private:
+                     // TODO: maybe move branch to outside of this loop in the future
+                     if (slot.state == SLOT_STATE_STARTED) {
+                         slot.stats.update_prompt_start();
++                        int64_t vs_restored   = -1;  // LLAMA_PHASE_TIMING: n_tokens of a restored checkpoint
++                        double  vs_restore_ms = 0.0;
+ 
+                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
+ 
+@@ -4228,6 +4272,7 @@ private:
+ 
+                                 if (reuse.ckpt) {
+                                     const auto & cur = *reuse.ckpt;
++                                    const int64_t vs_tr = ggml_time_us();
+ 
+                                     // restore the context checkpoint
+                                     if (!cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
+@@ -4241,6 +4286,8 @@ private:
+                                     } else {
+                                         // restore the draft's speculative state
+                                         common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
++                                        vs_restore_ms = (ggml_time_us() - vs_tr) / 1000.0;
++                                        vs_restored   = cur.n_tokens;
+ 
+                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
+                                     }
+@@ -4278,6 +4325,11 @@ private:
+ 
+                         slot.stats.n_prompt_cached    = n_past;
+                         slot.stats.n_prompt_processed = 0;
++                        if (vs_timing()) {
++                            SLT_INF(slot, "VS start n_tokens=%d n_past=%d restored=%" PRId64 " restore=%.2fms ckpts=%zu setup=%.2fms\n",
++                                    slot.task->n_tokens(), n_past, vs_restored, vs_restore_ms, slot.prompt.checkpoints.size(),
++                                    slot.stats.t_elapsed_us() / 1000.0);
++                        }
+ 
+                         metrics.add_prompt_cached(n_past);
+ 
+@@ -4857,6 +4909,9 @@ private:
+ 
+             if (slot.stats.n_gen == 1) {
+                 slot.stats.update_prompt_last();
++                if (vs_timing()) {
++                    SLT_INF(slot, "VS first token prompt=%.2fms\n", slot.stats.t_prompt_ms());
++                }
+                 slot.t_print_last = t_now;
+                 slot.n_gen_last = 0;
+             }
+@@ -5286,6 +5341,10 @@ void server_context::set_video_decoder(const mtmd_helper_video_decoder * decoder
+ // server_routes
+ //
+ 
++// Obsidience (measurement, LLAMA_PHASE_TIMING): HTTP-thread phase timestamps of a chat request
++static thread_local int64_t vs_http_t0 = 0; // request handler entry
++static thread_local int64_t vs_http_t1 = 0; // template applied (oaicompat params parsed)
++
+ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+             const server_http_req & req,
+             server_task_type type,
+@@ -5329,6 +5388,19 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+         // process prompt
+         std::vector<server_tokens> inputs;
+ 
++        // Optional application-owned input ceiling; never increase the slot capacity.
++        int64_t input_token_limit = 0;
++        if (data.contains("input_token_limit")) {
++            const auto & value = data.at("input_token_limit");
++            if (!value.is_number_integer()) {
++                throw std::invalid_argument("input_token_limit must be a positive integer");
++            }
++            input_token_limit = value.get<int64_t>();
++            if (input_token_limit <= 0 || input_token_limit > meta->slot_n_ctx) {
++                throw std::invalid_argument("input_token_limit must be within the slot context capacity");
++            }
++        }
++
+         if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
+             // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
+             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
+@@ -5337,6 +5409,26 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+             inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
+         }
+ 
++        if (input_token_limit > 0) {
++            if (inputs.size() != 1) {
++                throw std::invalid_argument("input_token_limit requires exactly one input prompt");
++            }
++            const int64_t input_tokens = inputs[0].size();
++            if (input_tokens > input_token_limit) {
++                auto error = format_error_response("input prompt exceeds input_token_limit",
++                                                   ERROR_TYPE_EXCEED_CONTEXT_SIZE);
++                error["reason"] = "input_token_limit_exceeded";
++                error["pre_enqueue"] = true;
++                error["input_tokens"] = input_tokens;
++                error["input_token_limit"] = input_token_limit;
++                res->error(error);
++                return res;
++            }
++            // Positive acknowledgement of this exact request's enforced ceiling.
++            res->headers["X-LLAMA-Input-Tokens"] = std::to_string(input_tokens);
++            res->headers["X-LLAMA-Input-Token-Limit"] = std::to_string(input_token_limit);
++        }
++
+         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
+ 
+         for (size_t i = 0; i < inputs.size(); i++) {
+@@ -5372,6 +5464,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+             tasks.push_back(std::move(task));
+         }
+ 
++        if (vs_timing() && vs_http_t0 > 0) {
++            const int64_t t2 = ggml_time_us();
++            SRV_INF("VS http template=%.2fms tokenize+schema=%.2fms total=%.2fms n_tokens=%zu\n",
++                    (vs_http_t1 - vs_http_t0) / 1000.0, (t2 - vs_http_t1) / 1000.0, (t2 - vs_http_t0) / 1000.0,
++                    tasks.empty() ? (size_t) 0 : tasks[0].tokens.size());
++            vs_http_t0 = 0;
++        }
+         rd.post_tasks(std::move(tasks), chat_session);
+     } catch (const std::exception & e) {
+         res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
+@@ -5660,6 +5759,7 @@ static json get_res_props(const server_context_meta & meta, const common_params
+     json props = {
+         { "default_generation_settings", default_generation_settings_for_props },
+         { "total_slots",                 params.n_parallel },
++        { "supports_input_token_limit",  true },
+         { "model_alias",                 meta.model_name },
+         { "model_ftype",                 meta.model_ftype },
+         { "model_path",                  meta.model_path },
+@@ -6005,6 +6105,7 @@ void server_routes::init_routes() {
+     this->post_chat_completions = [this](const server_http_req & req) {
+         auto res = create_response();
+         std::vector<raw_buffer> files;
++        vs_http_t0 = ggml_time_us();
+         json body = json::parse(req.body);
+         common_chat_session session;
+         json body_parsed = oaicompat_chat_params_parse(
+@@ -6013,6 +6114,7 @@ void server_routes::init_routes() {
+             meta->chat_params,
+             files,
+             session);
++        vs_http_t1 = ggml_time_us();
+         return handle_completions_impl(
+             req,
+             SERVER_TASK_TYPE_COMPLETION,
+@@ -6675,6 +6777,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_save(const ser
+         task.slot_action.id_slot  = id_slot;
+         task.slot_action.filename = filename;
+         task.slot_action.filepath = filepath;
++        task.slot_action.n_checkpoints = json_value(request_data, "checkpoints", -1);
+         rd.post_task(std::move(task));
+     }
+ 
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index 234cd36..664289a 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -198,6 +198,7 @@ struct server_task {
+         int id_slot;
+         std::string filename;
+         std::string filepath;
++        int n_checkpoints = -1; // slot save: keep only the N checkpoints nearest the end (-1 = all)
+     };
+     slot_action slot_action;
+ 
+-- 
+2.56.0
+

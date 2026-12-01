@@ -118,7 +118,7 @@ async def camera_owner_frame():
         frame = await capture_selected_camera()
     except CameraCaptureError as error:
         raise HTTPException(503, str(error)) from error
-    return Response(frame.image_png, media_type="image/png", headers={
+    return Response(frame.image_png, media_type=getattr(frame, "media_type", "image/jpeg"), headers={
         "Cache-Control": "no-store", "X-Captured-At-Ns": str(frame.captured_at_unix_ns),
         "X-Camera-Recognition": json.dumps(frame.recognition, separators=(",", ":")),
     })

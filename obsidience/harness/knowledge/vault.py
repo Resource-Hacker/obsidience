@@ -192,6 +192,15 @@ def _article_files(include_system: bool) -> list[tuple[tuple[str, ...], os.stat_
     return found
 
 
+def _copy_meta(value):
+    """Fast private copy of parsed YAML metadata (plain dicts/lists/scalars)."""
+    if isinstance(value, dict):
+        return {k: _copy_meta(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_copy_meta(v) for v in value]
+    return value
+
+
 def iter_notes(include_system: bool = False) -> list[Note]:
     with NOTE_WRITE_LOCK:
         root = CONFIG.vault_dir
@@ -200,6 +209,7 @@ def iter_notes(include_system: bool = False) -> list[Note]:
             previous = {}
         current: dict[str, tuple] = {}
         notes = []
+        runtimes: dict[str, dict] | None = None
         for parts, stat in _article_files(include_system):
             rel = "/".join(parts)
             identity = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino)
@@ -213,10 +223,12 @@ def iter_notes(include_system: bool = False) -> list[Note]:
                 entry = (identity, *parse(text, rel))
             current[rel] = entry
             _identity, authored, body, links = entry
-            meta = deepcopy(authored)
+            meta = _copy_meta(authored)
             if meta.get("kind") == "task" and not rel.startswith(("_", ".")):
                 from .index import INDEX
-                meta = INDEX.project_task_runtime(rel[:-3], meta)
+                if runtimes is None:
+                    runtimes = INDEX.all_task_runtime()
+                meta = INDEX.project_task_runtime(rel[:-3], meta, runtimes=runtimes)
             notes.append(Note(
                 path=rel, title=str(meta.get("title") or parts[-1][:-3]), meta=meta, body=body,
                 mtime=stat.st_mtime, links=list(links),

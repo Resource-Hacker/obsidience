@@ -23,14 +23,14 @@ FAST_CONTEXT_DIRECT_FLOOR = 3
 FAST_CONTEXT_GRAPH_LIMIT = 2
 FAST_CONTEXT_ACCOUNTING_LIMIT = 32
 # RRF is rank-only, so it nominates Articles even when nothing is relevant.
-# Interactive fast context admits a direct hit only with strong dense cosine.
-# Lexical-only evidence and folder-index Articles (hubs that resemble most
-# requests) are not admitted directly. Recalibrated 2026-10-09 for
-# EmbeddingGemma 2 (768-d, task prefixes, best 1,600-char chunk) on 684 owner
-# utterances and 39 labeled knowledge questions: 0.75 attaches to 5.8% of
-# utterances and admits 77% of labeled targets, matching bge-small's 0.70
-# (5.6% and 72%). Retune if the embedder or chunk size changes.
+# Interactive fast context applies the cosine floor strictly to dense hits,
+# keeps strong non-folder-index BM25 hits (including lexical-only degradation
+# when the embeddings service is unavailable), and drops folder-index hubs.
+# Recalibrated 2026-10-09 for EmbeddingGemma 2 (768-d, task prefixes, best
+# 1,600-char chunk) on 684 owner utterances and 39 labeled knowledge questions.
 FAST_CONTEXT_MIN_SIMILARITY = 0.75
+FAST_CONTEXT_MIN_BM25 = 0.1
+FAST_CONTEXT_LEXICAL_RATIO = 0.5
 PREWARM_QUERY = "Obsidience activation knowledge"
 
 # ---------- fusion ----------
@@ -60,10 +60,15 @@ def _lanes_for(
     best_chunks: dict[str, int] = {}
     dense = INDEX.vector(query, k, kind, **filters, best_chunks=best_chunks)
     if relevant_only:
-        keep = {ref for ref, score in dense
-                if score >= FAST_CONTEXT_MIN_SIMILARITY and not _folder_index(ref)}
-        lexical = [hit for hit in lexical if hit[0] in keep]
-        dense = [hit for hit in dense if hit[0] in keep]
+        dense = [hit for hit in dense
+                 if hit[1] >= FAST_CONTEXT_MIN_SIMILARITY and not _folder_index(hit[0])]
+        dense_refs = {ref for ref, _score in dense}
+        lexical = [hit for hit in lexical
+                   if hit[1] >= FAST_CONTEXT_MIN_BM25 and not _folder_index(hit[0])]
+        if lexical:
+            lexical_floor = max(FAST_CONTEXT_MIN_BM25, lexical[0][1] * FAST_CONTEXT_LEXICAL_RATIO)
+            lexical = [hit for hit in lexical
+                       if hit[0] in dense_refs or hit[1] >= lexical_floor]
     dense = [(ref, score, best_chunks[ref]) if ref in best_chunks else (ref, score)
              for ref, score in dense]
     return [(weight, lexical), (weight, dense)]
@@ -329,15 +334,17 @@ def fast_context_with_refs(
     included: list[str] = []
     packed: dict[str, tuple[str, int]] = {}
     budget_stop_ref: str | None = None
-    passages = {ref: hit_passage(accepted_by_ref[ref].body, query, best_chunks.get(ref))
-                for ref in dict.fromkeys([*ordered, *ranked, *graph_origins])}
+    # Compute hit_passage lazily only for the top-K refs actually evaluated for packing.
+    passages: dict[str, tuple[int, int]] = {}
     used = 0
     for ref in ordered:
         note = accepted_by_ref.get(ref)
         if not note:
             continue
+        span = hit_passage(note.body, query, best_chunks.get(ref))
+        passages[ref] = span
         origin = "graph neighbor" if ref in graph_refs else "direct match"
-        chunk = f"### [[{ref}]] — {note.title} ({origin})\n{note.body[slice(*passages[ref])]}\n"
+        chunk = f"### [[{ref}]] — {note.title} ({origin})\n{note.body[slice(*span)]}\n"
         cost = _tokens(chunk)
         if used + cost > budget:
             if used > 0:
@@ -384,8 +391,15 @@ def _record_fast_context(diagnostics: dict, notes: dict[str, Note], ranked: list
         note = notes[ref]
         graph = ref in graph_origins
         header = f"### [[{ref}]] — {note.title} ({'graph neighbor' if graph else 'direct match'})\n"
-        body_start, body_stop = (passages or {}).get(ref, passage_range(note.body, ""))
-        excerpt = note.body[body_start:body_stop]
+        span = (passages or {}).get(ref)
+        if span is not None:
+            body_start, body_stop = span
+            excerpt = note.body[body_start:body_stop]
+            estimated_tokens = _tokens(header + excerpt + "\n")
+        else:
+            body_start, body_stop = 0, 0
+            excerpt = ""
+            estimated_tokens = _tokens(header + note.body[:1200] + "\n")
         selected, charged = packed.get(ref, ("", 0))
         body_length = min(len(excerpt), max(0, len(selected) - len(header)))
         if ref in packed:
@@ -406,7 +420,7 @@ def _record_fast_context(diagnostics: dict, notes: dict[str, Note], ranked: list
             "body_start": body_start if body_length else None,
             "body_end": body_start + body_length if body_length else None,
             "omitted_chars": len(note.body) - body_length,
-            "estimated_tokens": _tokens(header + excerpt + "\n"),
+            "estimated_tokens": estimated_tokens,
             "included_estimated_tokens": charged,
         })
 

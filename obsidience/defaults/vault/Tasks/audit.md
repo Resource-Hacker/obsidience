@@ -4,7 +4,7 @@ title: Audit
 obsidience:
   assignee: '[[Agents/Heimdall/Heimdall]]'
   model: auto
-  reasoning_effort: xhigh
+  reasoning_effort: high
   runbook: '[[Runbooks/audit]]'
   triggers:
   - executive.optimize

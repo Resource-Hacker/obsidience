@@ -98,7 +98,7 @@ CPU ONNX embeddings and FlashRank consume no CUDA model allocation.
 Conversation requests and Harness Task objectives have distinct provenance
 labels. A scheduled or triggered Task objective does not establish a direct
 owner request; its accepted public report remains an unverified agent report.
-New external Codex and Claude Code deliveries identify their reporting assistant
+New external Codex, Claude Code, and Antigravity deliveries identify their reporting assistant
 in retain context, separately from the bank owner. Content/metadata hashes and
 existing delivery payloads stay unchanged, so an acknowledged retry is not
 re-extracted and queued deliveries keep their original context.
@@ -380,7 +380,10 @@ Completed-turn dates use the original conversation timestamp or Task completion
 time, including recovery. The Codex notifier sends only the latest owner input
 and uses the native UUIDv7 turn creation time. The Claude Code `Stop` hook sends
 the turn's human prompt (matched by `prompt_id`), its final reply and the
-prompt's transcript timestamp with `source: claude-code`. Historical input lists must not be
+prompt's transcript timestamp with `source: claude-code`. The Antigravity `Stop`
+hook detaches delivery (emitting `{"decision":""}` immediately so it never blocks)
+and sends the completed root `USER_EXPLICIT` prompt, final public `PLANNER_RESPONSE`
+reply, and step timestamp with `source: antigravity`. Historical input lists must not be
 re-retained as though they happened at every subsequent completion. The provider
 retains explicit event dates extracted from the content. Correct misdated facts
 through Hindsight’s native memory edit API; it rebuilds temporal links and derived

@@ -1055,15 +1055,27 @@ async def foreground_admission(reason: str):
     """Yield running autonomous work at a safe executor boundary for live input."""
     global _foreground_admissions
     _foreground_admissions += 1
+    # When Executive and Task lanes hold distinct dedicated llama.cpp slots, ordinary
+    # conversation turns run concurrently on Slot 0 without killing autonomous Tasks on Slot 1.
+    exec_slot = model_runtime.LEASES.slots.get(model_runtime.EXECUTIVE_LANE)
+    task_slot = model_runtime.LEASES.slots.get(model_runtime.TASK_LANE)
+    dedicated_slots = (
+        exec_slot is not None and task_slot is not None and exec_slot != task_slot
+        and reason in {"conversation", "conversation.continuation"}
+    )
     try:
-        for interruption in tuple(_autonomous_interruptions.values()):
-            interruption.set()
+        signaled = 0
+        if not dedicated_slots:
+            for interruption in tuple(_autonomous_interruptions.values()):
+                interruption.set()
+            signaled = len(_autonomous_interruptions)
         action_trace.emit("status", "Foreground admission requested", [json.dumps({
             "reason": reason if reason in {
                 "conversation", "conversation.continuation", "realtime.start",
             } else "foreground",
             "active_admissions": _foreground_admissions,
-            "autonomous_runs_signaled": len(_autonomous_interruptions),
+            "autonomous_runs_signaled": signaled,
+            "dedicated_slots": dedicated_slots,
         }, sort_keys=True)])
         yield
     finally:
@@ -2279,8 +2291,8 @@ async def shutdown() -> None:
         await asyncio.gather(*active, return_exceptions=True)
 
 
-def _launch_due_tasks() -> None:
-    """Admit only free executor capacity; overdue work stays in its Task."""
+def _collect_due_tasks() -> list[Note]:
+    """Reconcile Vault/Task health and gather due Tasks off the asyncio event loop."""
     notes = iter_notes()
     from .optimization.admission import publish_validated, reconcile_rejections
     publish_validated()
@@ -2293,6 +2305,7 @@ def _launch_due_tasks() -> None:
     active = _running | {note.ref for note in notes
                          if note.kind == "task" and str(note.meta.get("status", "")) == "running"}
     available = 0 if _continuations_running else max(0, CONFIG.concurrency - len(active))
+    ready: list[Note] = []
     # Reconcile evidenced FIFO heads even while execution is occupied. No
     # semaphore waiter or Task claim is created until a slot actually exists.
     for note in due_tasks(notes):
@@ -2300,8 +2313,15 @@ def _launch_due_tasks() -> None:
             break
         if not prepare_task(note):
             continue
-        launch(note)
+        ready.append(note)
         available -= 1
+    return ready
+
+
+def _launch_due_tasks() -> None:
+    """Admit only free executor capacity; overdue work stays in its Task."""
+    for note in _collect_due_tasks():
+        launch(note)
 
 
 async def loop() -> None:
@@ -2312,8 +2332,9 @@ async def loop() -> None:
             _wake_event.clear()
             try:
                 from ..knowledge.source import dispatch_pending_source_events
-                _source_delivery_issues = dispatch_pending_source_events()["issues"]
-                INDEX.sync()
+                dispatched = await asyncio.to_thread(dispatch_pending_source_events)
+                _source_delivery_issues = dispatched["issues"]
+                await asyncio.to_thread(INDEX.sync)
                 await _refresh_source_health()
                 from ..memory.hindsight import MEMORY
                 await MEMORY.check_health()
@@ -2324,7 +2345,8 @@ async def loop() -> None:
                     task.add_done_callback(_background_finished)
                 else:
                     await model_runtime.RUNTIME.refresh_memory_plans()
-                    _launch_due_tasks()
+                    for note in await asyncio.to_thread(_collect_due_tasks):
+                        launch(note)
             except Exception as exc:  # A failed tick must not lose queued work.
                 print(f"[scheduler] tick error: {exc}")
             try:

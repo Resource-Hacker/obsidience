@@ -19,6 +19,7 @@ import time
 import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from pathlib import Path
 
 from . import activity as knowledge_activity
 from . import trace as action_trace
@@ -286,12 +287,28 @@ def _conversation_messages(text: str) -> list[dict[str, str]]:
     return messages
 
 
+_WARNED_ORPHAN_SECTIONS: set[tuple[str, str]] = set()
+_TOOL_HASH_CACHE: dict[str, tuple[int, int, str]] = {}
+
+
+def _cached_file_sha256(path: Path) -> str:
+    stat = path.stat()
+    key = str(path)
+    cached = _TOOL_HASH_CACHE.get(key)
+    if cached is not None and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
+        return cached[2]
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    _TOOL_HASH_CACHE[key] = (stat.st_mtime_ns, stat.st_size, digest)
+    return digest
+
+
 def _instruction_ranges(note: Note, operation: str = "") -> list[tuple[int, int]]:
     """Select authored Runtime/operation sections, preserving exact source spans."""
     import re
     headings = list(re.finditer(r"^## ([^\n]+)\n", note.body, re.M))
+    runtime_sections = note.meta.get("runtime_sections") or {}
     wanted = ["Runtime"]
-    selected = note.meta.get("runtime_sections", {}).get(operation)
+    selected = runtime_sections.get(operation)
     if selected:
         wanted.append(selected)
     spans = []
@@ -302,6 +319,13 @@ def _instruction_ranges(note: Note, operation: str = "") -> list[tuple[int, int]
         if matching:
             index = matching[0]
             spans.append((headings[index].end(), headings[index+1].start() if index+1 < len(headings) else len(note.body)))
+    if spans and note.kind == "agent":
+        mapped = {"Runtime", "Reference", *(str(v).strip() for v in runtime_sections.values())}
+        for heading in headings:
+            title = heading.group(1).strip()
+            if title not in mapped and (note.ref, title) not in _WARNED_ORPHAN_SECTIONS:
+                _WARNED_ORPHAN_SECTIONS.add((note.ref, title))
+                print(f"[executor] warning: {note.ref} section '## {title}' sits outside ## Runtime and is not loaded into prompts")
     return spans or [(0, len(note.body))]
 
 
@@ -435,14 +459,10 @@ def _activation_packet(task: Note, agent: Note | None, spine: dict,
         "knowledge": "## Relevant Knowledge\n" + (brief or "None."),
         "conversation": _conversation_section(conversation),
         "begin": (
-            "Begin. Follow the supplied instructions and use only the packet's exact capabilities. "
-            "Current Bindings identify available targets; Tool descriptions define capability. "
-            "Neither establishes current screen contents, which require a fresh computer.observe. "
-            "Historical dialogue records earlier utterances, not proof of execution, state or capability. "
-            "Broad permission does not create an implemented Tool. The assigned Task catalog is "
-            "informational: another Task's Tools require that Task and are not added to this one. "
-            "When older Knowledge or assistant claims conflict with current evidence, use the current "
-            "evidence and state any remaining limitation without inventing an interface."
+            "Begin. Follow instructions using only granted Tools. Bindings list targets, not live screen "
+            "state (call computer.observe first). Dialogue history is not proof of execution or state; "
+            "other Tasks' Tools are unavailable here. Prefer current evidence over older Knowledge and "
+            "never invent an interface."
         ),
     }
     if provider_sections is not None:
@@ -1139,18 +1159,31 @@ async def _run_execution(task: Note, depth: int = 0, reasoning_effort: str | Non
             f"model: {model_spec.label}; reasoning: {effort}",
             model=model_spec.id, reasoning_effort=effort,
         )
+        from ..knowledge.scope import revision as scope_revision
         activation_started = time.monotonic()
-        activation = await compile_activation(
-            task,
-            spine=spine,
-            agent=agent,
-            params=params,
-            conversation_context=conversation_context,
-            conversation_evidence=conversation_evidence,
-            accepted_resolver=res,
-            interactive=interactive,
-            activation_id=activation_id, run_id=run_id, emit_activity=prepared_speech is None,
+        reused_activation = (
+            prepared_speech is not None
+            and getattr(prepared_speech, "activation", None) is not None
+            and _is_agent_identity(agent)
+            and scope_revision(agent) == prepared_speech.scope
         )
+        if reused_activation:
+            activation = dict(prepared_speech.activation)
+            activation["spine"] = spine
+            activation["params"] = params
+            activation["objective"] = objective
+        else:
+            activation = await compile_activation(
+                task,
+                spine=spine,
+                agent=agent,
+                params=params,
+                conversation_context=conversation_context,
+                conversation_evidence=conversation_evidence,
+                accepted_resolver=res,
+                interactive=interactive,
+                activation_id=activation_id, run_id=run_id, emit_activity=prepared_speech is None,
+            )
         action_trace.latency("activation", duration_ms=(time.monotonic() - activation_started) * 1000)
         allowed = list(activation["spine"]["tools"])
         if params.get("event") == "task.continue":
@@ -1219,7 +1252,7 @@ async def _run_execution(task: Note, depth: int = 0, reasoning_effort: str | Non
         # Only this compiler can mark a leaf execution fully receipt-covered.
         # Tool identities come from the accepted dependency spine.
         ctx["_tool_receipt_articles"] = {
-            tool.title: (tool.ref, hashlib.sha256((CONFIG.vault_dir / tool.path).read_bytes()).hexdigest())
+            tool.title: (tool.ref, _cached_file_sha256(CONFIG.vault_dir / tool.path))
             for tool in spine.get("tool_articles", []) if not tool.children
         }
         INDEX.begin_tool_run(run_id=run_id, task_ref=task.ref, params=params, started=started)
@@ -1322,7 +1355,7 @@ async def _run_execution(task: Note, depth: int = 0, reasoning_effort: str | Non
             elif status in {"failed", "blocked"}:
                 INDEX.resolve_research_failure(caller_id, run_id)
         if not runtime_only_reply or status != "completed":
-            INDEX.sync()
+            await asyncio.to_thread(INDEX.sync)
         emit_state(
             "status",
             f"{task.title} turn {status}" if task.kind == "agent" else f"{task.title} ended {status}",

@@ -5,7 +5,7 @@ obsidience:
   assignee: '[[Agents/Heimdall/Heimdall]]'
   enabled: true
   model: auto
-  reasoning_effort: xhigh
+  reasoning_effort: high
   runbook: '[[Runbooks/research/model]]'
   taxonomy_path: harness/model
   triggers:

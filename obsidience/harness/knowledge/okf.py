@@ -1,8 +1,8 @@
 # Portions Copyright 2026 Google LLC
 # SPDX-License-Identifier: Apache-2.0
 # Adapted for Obsidience: functional codec with CRLF/body preservation, strict
-# mapping check for falsy frontmatter, and conformance findings from SPEC.md.
-"""Open Knowledge Format v0.2: the portable document contract.
+# mapping check for falsy frontmatter, and OKF v0.3 conformance findings from SPEC.md.
+"""Open Knowledge Format v0.3: the portable document contract.
 
 This module is the one owner of OKF document framing and conformance. It
 parses and serializes YAML-frontmatter Markdown, names the reserved
@@ -12,9 +12,9 @@ meets the specification. It knows nothing about Article types, the
 Obsidience Article profile in ``format`` is layered on top.
 
 The framing and timestamp-preserving loader follow the Apache-2.0 reference
-codec; the conformance rules follow SPEC.md at the same revision:
-https://github.com/GoogleCloudPlatform/open-knowledge-format/blob/
-ad30107c31c06aec8a7d5636e0d1058118604e6f/src/reference_agent/bundle/document.py
+codec; the conformance rules follow OKF v0.3 SPEC.md:
+https://github.com/open-knowledge-format/open-knowledge-format/blob/
+527e81aff55992be21507e97004286789126f88c/SPEC.md
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ import posixpath
 import re
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -32,16 +32,20 @@ import yaml
 from markdown_it import MarkdownIt
 
 
+OKF_VERSION = "0.3"
 RESERVED_FILENAMES = frozenset({"index.md", "log.md"})
 LIFECYCLE_STATUSES = ("draft", "stable", "deprecated")
 # Root keys the specification defines; producers may add any others (SPEC 4.1).
 SPEC_FIELDS = frozenset({
     "type", "title", "description", "resource", "tags", "sources", "usage_window",
-    "generated", "verified", "status", "stale_after", "runtime", "parameters",
-    "computation", "executor", "attester",
+    "generated", "verified", "status", "superseded_by", "stale_after", "runtime",
+    "parameters", "computation", "executor", "attester",
 })
+BUNDLE_INDEX_FIELDS = frozenset({"okf_version", "title", "description", "license"})
 
-_ACTOR = re.compile(r"(?:human|process):\S+|[A-Za-z0-9_.-]+/\S+")
+# SPEC 7: <scheme>:<id> (human:, team:, process:, or producer schemes) or <producer>/<version>.
+_ACTOR = re.compile(r"[a-z][a-z0-9+.-]*:\S+|[A-Za-z0-9_.-]+/\S+")
+_DATE_ONLY = re.compile(r"\d{4}-\d{2}-\d{2}")
 _LOG_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _FOOTNOTE = re.compile(r"\[\^([^\]\s]+)\](?!:)")
 _WIKILINK = re.compile(r"\[\[[^\]\n]+\]\]")
@@ -113,31 +117,75 @@ def resolve(href: str, path: str) -> str | None:
 
 
 def is_timestamp(value: Any) -> bool:
-    """An ISO 8601 datetime with an explicit UTC offset (SPEC 5)."""
-    if not isinstance(value, str) or "T" not in value:
+    """An RFC 3339 date-time with explicit offset, or a YYYY-MM-DD full-date (SPEC 5)."""
+    if isinstance(value, datetime):
+        return value.utcoffset() is not None
+    if isinstance(value, date):
+        return True
+    if not isinstance(value, str):
+        return False
+    if _DATE_ONLY.fullmatch(value):
+        try:
+            date.fromisoformat(value)
+            return True
+        except ValueError:
+            return False
+    if "T" not in value and "t" not in value:
         return False
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).utcoffset() is not None
+        return datetime.fromisoformat(value.replace("Z", "+00:00").replace("z", "+00:00")).utcoffset() is not None
     except ValueError:
         return False
 
 
-def timestamp(value: str) -> datetime:
-    """Parse a value already accepted by ``is_timestamp``."""
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+def timestamp(value: str | date | datetime) -> datetime:
+    """Parse a value already accepted by ``is_timestamp`` into an aware UTC/offset datetime."""
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day, tzinfo=timezone.utc)
+    if _DATE_ONLY.fullmatch(value):
+        parsed = date.fromisoformat(value)
+        return datetime(parsed.year, parsed.month, parsed.day, tzinfo=timezone.utc)
+    return datetime.fromisoformat(value.replace("Z", "+00:00").replace("z", "+00:00"))
 
 
 def is_actor(value: Any) -> bool:
-    """``<producer>/<version>``, ``human:<id>`` or ``process:<id>`` (SPEC 7)."""
+    """``<producer>/<version>`` or ``<scheme>:<id>`` (SPEC 7)."""
     return isinstance(value, str) and _ACTOR.fullmatch(value) is not None
 
 
 def normalize_verified(raw: Mapping[str, Any]) -> list[Any]:
-    """A bare ``verified`` mapping is a one-element list (SPEC 5.2 MUST)."""
+    """A bare ``verified`` mapping is a one-element list (SPEC 5.2 / 11.2 MUST)."""
     verified = raw.get("verified")
     if isinstance(verified, Mapping):
         return [verified]
     return verified if isinstance(verified, list) else []
+
+
+def trust_tier(raw: Mapping[str, Any]) -> str:
+    """Compute OKF v0.3 advisory trust tier from current verification events only (SPEC 5.3).
+
+    Advisory signal only — never access control or Article admission authority.
+    """
+    generated = raw.get("generated")
+    gen_at = (timestamp(generated["at"])
+              if isinstance(generated, Mapping) and is_timestamp(generated.get("at"))
+              else None)
+    current_actors: list[str] = []
+    for event in normalize_verified(raw):
+        if not isinstance(event, Mapping):
+            continue
+        actor, at_raw = event.get("by"), event.get("at")
+        if not is_actor(actor) or not is_timestamp(at_raw):
+            continue
+        if gen_at is None or timestamp(at_raw) >= gen_at:
+            current_actors.append(actor)
+    if not current_actors:
+        return "unverified"
+    if any(actor.startswith("human:") for actor in current_actors):
+        return "human-reviewed"
+    return "machine-confirmed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,8 +193,8 @@ class Finding:
     """One conformance observation.
 
     ``error`` breaks SPEC 11 conformance; ``warning`` departs from SHOULD
-    guidance in SPEC 4-10; ``info`` is a condition consumers must tolerate,
-    such as a broken link.
+    guidance in SPEC 3-10; ``info`` is a condition consumers must tolerate,
+    such as a broken link or historical verification event.
     """
 
     path: str
@@ -174,7 +222,7 @@ def check_text(text: str, path: str, *, exists: Callable[[str], bool] | None = N
 def check_document(raw: Mapping[str, Any], body: str, path: str, *,
                    exists: Callable[[str], bool] | None = None, framed: bool = True,
                    bundle_root: bool = False) -> list[Finding]:
-    """Check a parsed document against SPEC 3-11.
+    """Check a parsed document against OKF v0.3 SPEC 3-11.
 
     ``exists`` answers whether a bundle-relative file exists, enabling the
     tolerated broken-link and unresolved-path observations.
@@ -183,38 +231,49 @@ def check_document(raw: Mapping[str, Any], body: str, path: str, *,
     if name == "index.md":
         return _check_index(raw, body, path, framed, bundle_root)
     if name == "log.md":
-        return _check_log(body, path)
+        return _check_log(body, path, framed)
     findings: list[Finding] = []
 
     def add(level: str, rule: str, message: str) -> None:
         findings.append(Finding(path, level, rule, message))
 
+    # SPEC 3.2 / 11.1: a .md file without frontmatter or without type is not a concept.
+    # Consumers skip it; validators SHOULD warn about it without marking the bundle non-conformant.
     if not framed:
-        add("error", "11", "concept document has no YAML frontmatter block")
+        add("warning", "3.2", "markdown file has no YAML frontmatter block and is not an OKF concept")
         return findings
     kind = raw.get("type")
     if not isinstance(kind, str) or not kind.strip():
-        add("error", "11", "frontmatter needs a non-empty string type")
+        add("warning", "3.2", "frontmatter has no non-empty string type and is not an OKF concept")
+        return findings
     for key in ("title", "description", "resource"):
-        if key in raw and not isinstance(raw[key], str):
+        if key in raw and raw[key] is not None and not isinstance(raw[key], str):
             add("warning", "4.1", f"{key} should be a string")
-    if "tags" in raw and (not isinstance(raw["tags"], list)
-                          or any(not isinstance(tag, str) for tag in raw["tags"])):
-        add("warning", "4.1", "tags should be a YAML list of strings")
-    if "status" in raw and raw["status"] not in LIFECYCLE_STATUSES:
+    if "tags" in raw and raw["tags"] is not None:
+        tags = raw["tags"]
+        if isinstance(tags, str):
+            add("warning", "4.1", "tags should be a YAML list of strings (scalar treated as one tag)")
+        elif not isinstance(tags, list) or any(not isinstance(tag, str) for tag in tags):
+            add("warning", "4.1", "tags should be a YAML list of strings")
+    if "status" in raw and raw["status"] is not None and raw["status"] != "" and raw["status"] not in LIFECYCLE_STATUSES:
         add("warning", "5.4", "status should be draft, stable or deprecated")
-    if "stale_after" in raw and not is_timestamp(raw["stale_after"]):
-        add("warning", "5.5", "stale_after should be an ISO 8601 datetime with an offset")
-    if "generated" in raw:
+    if "stale_after" in raw and raw["stale_after"] is not None and raw["stale_after"] != "":
+        if not is_timestamp(raw["stale_after"]):
+            add("warning", "5.5", "stale_after should be an RFC 3339 date-time with offset or YYYY-MM-DD date")
+    gen_at: datetime | None = None
+    if "generated" in raw and raw["generated"] is not None:
         generated = raw["generated"]
         if not isinstance(generated, Mapping) or "by" not in generated:
             add("warning", "5.2", "generated should be a mapping with by")
         else:
             if not is_actor(generated["by"]):
                 add("warning", "7", f"generated.by is not an actor: {generated['by']!r}")
-            if "at" in generated and not is_timestamp(generated["at"]):
-                add("warning", "5", "generated.at should be an ISO 8601 datetime with an offset")
-    if "verified" in raw and not isinstance(raw["verified"], (Mapping, list)):
+            if "at" in generated and generated["at"] is not None:
+                if not is_timestamp(generated["at"]):
+                    add("warning", "5", "generated.at should be an RFC 3339 timestamp")
+                else:
+                    gen_at = timestamp(generated["at"])
+    if "verified" in raw and raw["verified"] is not None and not isinstance(raw["verified"], (Mapping, list)):
         add("warning", "5.2", "verified should be a mapping or a list of mappings")
     else:
         for i, event in enumerate(normalize_verified(raw)):
@@ -224,7 +283,9 @@ def check_document(raw: Mapping[str, Any], body: str, path: str, *,
             if not is_actor(event.get("by")):
                 add("warning", "7", f"verified[{i}].by is not an actor: {event.get('by')!r}")
             if not is_timestamp(event.get("at")):
-                add("warning", "5", f"verified[{i}].at should be an ISO 8601 datetime with an offset")
+                add("warning", "5", f"verified[{i}].at should be an RFC 3339 timestamp")
+            elif gen_at is not None and timestamp(event["at"]) < gen_at:
+                add("info", "5.3", f"verified[{i}].at predates generated.at (historical verification)")
     findings.extend(Finding(path, *item) for item in _check_window(raw.get("usage_window"), "usage_window"))
 
     def path_value(value: Any, label: str, *, scope: bool = False) -> None:
@@ -238,12 +299,16 @@ def check_document(raw: Mapping[str, Any], body: str, path: str, *,
             kind_text = "an unresolvable relative path or a scope descriptor" if scope else "an unresolvable relative path"
             add("info", "6.2", f"{label} {value!r} is not a file in this bundle; consumers read it as {kind_text}")
 
-    if "resource" in raw and isinstance(raw["resource"], str):
+    if "resource" in raw and isinstance(raw["resource"], str) and raw["resource"].strip():
         path_value(raw["resource"], "resource")
-    if "computation" in raw:
+    if "superseded_by" in raw and raw["superseded_by"] is not None and raw["superseded_by"] != "":
+        if raw.get("status") != "deprecated":
+            add("warning", "5.4", "superseded_by has meaning only when status is deprecated")
+        path_value(raw["superseded_by"], "superseded_by")
+    if "computation" in raw and raw["computation"] is not None and raw["computation"] != "":
         path_value(raw["computation"], "computation")
     for key in ("executor", "attester"):
-        if key in raw:
+        if key in raw and raw[key] is not None:
             if not isinstance(raw[key], Mapping) or "resource" not in raw[key]:
                 add("warning", "10.2", f"{key} should be a mapping with resource")
             else:
@@ -252,9 +317,11 @@ def check_document(raw: Mapping[str, Any], body: str, path: str, *,
         add("warning", "10.2", "an Attested Computation requires runtime")
 
     source_ids: set[str] = set()
-    if "sources" in raw:
+    if "sources" in raw and raw["sources"] is not None:
         sources = raw["sources"]
-        if not isinstance(sources, list):
+        if isinstance(sources, Mapping):
+            sources = [sources]
+        elif not isinstance(sources, list):
             add("warning", "5.1", "sources should be a list of mappings")
             sources = []
         for i, source in enumerate(sources):
@@ -273,12 +340,14 @@ def check_document(raw: Mapping[str, Any], body: str, path: str, *,
                     add("warning", "5.1", f"{label}.id {source['id']!r} repeats; ids are attribution keys")
                 else:
                     source_ids.add(source["id"])
+            if "author" in source and source["author"] is not None and not is_actor(source["author"]):
+                add("warning", "7", f"{label}.author is not an actor: {source['author']!r}")
             if "usage_count" in source and (not isinstance(source["usage_count"], int)
                                             or isinstance(source["usage_count"], bool)
                                             or source["usage_count"] < 0):
                 add("warning", "5.1", f"{label}.usage_count should be a non-negative integer")
-            if "last_modified" in source and not is_timestamp(source["last_modified"]):
-                add("warning", "5", f"{label}.last_modified should be an ISO 8601 datetime with an offset")
+            if "last_modified" in source and source["last_modified"] is not None and not is_timestamp(source["last_modified"]):
+                add("warning", "5", f"{label}.last_modified should be an RFC 3339 timestamp")
             findings.extend(Finding(path, *item)
                             for item in _check_window(source.get("usage_window"), f"{label}.usage_window"))
     findings.extend(_check_body(body, path, source_ids, exists))
@@ -312,7 +381,7 @@ def check_bundle(root: Path, *, exclude: Collection[str] = ()) -> list[Finding]:
         findings.extend(check_text(text, relative, exists=files.__contains__,
                                    bundle_root="/" not in relative))
     if "index.md" not in files:
-        findings.append(Finding("index.md", "info", "12", "no bundle-root index.md declares okf_version"))
+        findings.append(Finding("index.md", "info", "8.1", "no bundle-root index.md declares okf_version"))
     return findings
 
 
@@ -321,7 +390,7 @@ def _check_window(window: Any, label: str) -> list[tuple[str, str, str]]:
         return []
     if not isinstance(window, Mapping):
         return [("warning", "5.1", f"{label} should be a mapping with from and to")]
-    return [("warning", "5", f"{label}.{key} should be an ISO 8601 datetime with an offset")
+    return [("warning", "5", f"{label}.{key} should be an RFC 3339 timestamp")
             for key in ("from", "to") if not is_timestamp(window.get(key))]
 
 
@@ -363,9 +432,18 @@ def _check_body(body: str, path: str, source_ids: set[str],
 def _check_index(raw: Mapping[str, Any], body: str, path: str, framed: bool,
                  bundle_root: bool) -> list[Finding]:
     findings = []
-    if framed and (not bundle_root or set(raw) - {"okf_version"}):
-        findings.append(Finding(path, "error", "8",
-            "index.md carries no frontmatter except okf_version at the bundle root"))
+    if framed:
+        if not bundle_root:
+            findings.append(Finding(path, "error", "8",
+                "subdirectory index.md must not carry frontmatter"))
+        else:
+            for key in ("okf_version", "title", "description", "license"):
+                if key in raw and raw[key] is not None and not isinstance(raw[key], str):
+                    findings.append(Finding(path, "warning", "8.1", f"index.md {key} should be a string"))
+            # SPEC 8.1: bundle-root index.md allows okf_version, title, description, license, and extension keys.
+            if "type" in raw:
+                findings.append(Finding(path, "warning", "3.1",
+                    "index.md is a reserved document and is never treated as a concept"))
     for number, line in enumerate(body.splitlines(), 1):
         text = line.strip()
         if text and not text.startswith(("#", "* ", "- ")):
@@ -375,8 +453,10 @@ def _check_index(raw: Mapping[str, Any], body: str, path: str, framed: bool,
     return findings
 
 
-def _check_log(body: str, path: str) -> list[Finding]:
+def _check_log(body: str, path: str, framed: bool = False) -> list[Finding]:
     findings = []
+    if framed:
+        findings.append(Finding(path, "error", "9", "log.md must not carry frontmatter"))
     dates = []
     for number, line in enumerate(body.splitlines(), 1):
         if line.startswith("## "):

@@ -5,7 +5,7 @@ obsidience:
   assignee: '[[Agents/Alexandria/Alexandria]]'
   auto_done: true
   model: auto
-  reasoning_effort: low
+  reasoning_effort: medium
   runbook: '[[Runbooks/ingest-sources]]'
   triggers:
   - source.inbox

@@ -1,9 +1,10 @@
-"""Codex and Claude Code as cloud session models, through their unmodified CLIs.
+"""Codex, Claude Code, and Antigravity as cloud session models, through their unmodified CLIs.
 
 The model catalog (``runtime``) owns model identity; this module discovers what
 each installed CLI offers and runs one structured, tool-less session. Each CLI
 keeps its own sign-in: the shared ChatGPT login for Codex, the owner's Claude
-account for Claude Code. Nothing here reads, copies or forwards credentials.
+account for Claude Code, and the owner's Google AI Ultra login for Antigravity.
+Nothing here reads, copies or forwards credentials.
 
 A session answers one whole request with JSON matching a schema. The CLIs return
 no client-side function calls, so they cannot drive Obsidience's native Tool
@@ -28,9 +29,14 @@ from pathlib import Path
 
 from ..config import CONFIG
 
-CODEX, CLAUDE = "codex", "claude"
-PROVIDERS = (CODEX, CLAUDE)
-CLI = {CODEX: Path.home() / ".local/bin/codex", CLAUDE: Path.home() / ".local/bin/claude"}
+CODEX, CLAUDE, ANTIGRAVITY = "codex", "claude", "antigravity"
+PROVIDERS = (CODEX, CLAUDE, ANTIGRAVITY)
+PROVIDER_LABELS = {CODEX: "Codex", CLAUDE: "Claude Code", ANTIGRAVITY: "Antigravity"}
+CLI = {
+    CODEX: Path.home() / ".local/bin/codex",
+    CLAUDE: Path.home() / ".local/bin/claude",
+    ANTIGRAVITY: Path.home() / ".local/bin/agy",
+}
 CODEX_CONFIG = Path.home() / ".codex/config.toml"
 # Codex reads global instructions from CODEX_HOME/AGENTS.md, so sessions run in a
 # dedicated home and the owner's ~/.codex/AGENTS.md never reaches them. Its auth.json
@@ -39,7 +45,18 @@ CODEX_CONFIG = Path.home() / ".codex/config.toml"
 CODEX_HOME = CONFIG.runtime_dir / "codex-home"
 OWNER_CODEX_AUTH = Path.home() / ".codex/auth.json"
 # `codex:default` follows the model the owner set for Codex itself.
+# `antigravity:default` resolves to the effort-adjusted default Gemini family.
 DEFAULT = "default"
+ANTIGRAVITY_DEFAULT_FAMILY = "gemini-4-neon"
+ANTIGRAVITY_EFFORT = {"none": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh"}
+ANTIGRAVITY_EFFORT_SUFFIXES = ("-low", "-medium", "-high", "-xhigh")
+_ANTIGRAVITY_EFFORT_LABELS = {"low": "Low", "medium": "Medium", "high": "High", "xhigh": "XHigh"}
+ANTIGRAVITY_SETTINGS = {
+    "permissions": {"deny": ["*"]},
+    "disableSlashCommands": True,
+    "allowNonWorkspaceAccess": False,
+}
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 MODEL_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 # Claude Code resolves these aliases to the newest model of each family at run time.
 CLAUDE_ALIASES = {
@@ -53,7 +70,7 @@ CLAUDE_ALIASES = {
 # sub-agent delegation, which a tool-less session cannot use.
 EFFORT = {"none": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "max"}
 # Context the session's own ModelSpec records (identity only; never a wire cap).
-CONTEXT_TOKENS = {CODEX: 272_000, CLAUDE: 1_000_000}
+CONTEXT_TOKENS = {CODEX: 272_000, CLAUDE: 1_000_000, ANTIGRAVITY: 1_000_000}
 # A cloud session at the deepest reasoning can take minutes; the caller's job budget
 # still bounds the whole optimization.
 SESSION_SECONDS = 600
@@ -69,7 +86,7 @@ CODEX_DISABLED = ("shell_tool", "unified_exec", "multi_agent", "memories", "apps
 DROP_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL",
             "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
             "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "OPENAI_API_KEY", "OPENAI_BASE_URL",
-            "CODEX_API_KEY")
+            "CODEX_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY")
 # JSONL items that would mean the session acted instead of answering.
 EFFECT_ITEMS = {"command_execution", "file_change", "mcp_tool_call", "web_search"}
 
@@ -88,7 +105,7 @@ class CloudReply:
 
 
 def split_id(model_id: str) -> tuple[str, str] | None:
-    """``codex:<model>`` or ``claude:<alias>``; None for anything else."""
+    """``codex:<model>``, ``claude:<alias>`` or ``antigravity:<model>``; None for anything else."""
     provider, _, name = str(model_id).partition(":")
     if provider in PROVIDERS and MODEL_NAME.match(name):
         if provider == CLAUDE and name not in CLAUDE_ALIASES and not name.startswith("claude-"):
@@ -106,9 +123,26 @@ def codex_default_model() -> str:
     return value if isinstance(value, str) and MODEL_NAME.match(value) else ""
 
 
+def _antigravity_model(cli_model: str, effort: str) -> str:
+    """Resolve `default` or a family alias like `gemini-4-neon` to an effort-suffixed `agy` slug."""
+    target = ANTIGRAVITY_EFFORT[effort]
+    name = (cli_model or DEFAULT).strip()
+    if name == DEFAULT:
+        return f"{ANTIGRAVITY_DEFAULT_FAMILY}-{target}"
+    if name.endswith(ANTIGRAVITY_EFFORT_SUFFIXES):
+        return name
+    return f"{name}-{target}"
+
+
 def _label(provider: str, name: str) -> str:
     if provider == CLAUDE:
         return CLAUDE_ALIASES.get(name, (name, ""))[0]
+    if provider == ANTIGRAVITY:
+        parts = name.split("-")
+        if len(parts) >= 2 and parts[-1] in _ANTIGRAVITY_EFFORT_LABELS:
+            base = " ".join(p.upper() if p in {"gpt", "oss"} else p.capitalize() for p in parts[:-1])
+            return f"{base} ({_ANTIGRAVITY_EFFORT_LABELS[parts[-1]]})"
+        return " ".join(p.upper() if p in {"gpt", "oss"} else p.capitalize() for p in parts)
     return "-".join(part.upper() if index == 0 else part.capitalize()
                     for index, part in enumerate(name.split("-")))
 
@@ -119,10 +153,15 @@ def describe(model_id: str) -> dict:
     if parsed is None:
         raise ValueError(f"unknown cloud model: {model_id}")
     provider, name = parsed
-    cli_model = codex_default_model() if provider == CODEX and name == DEFAULT else name
+    if provider == CODEX and name == DEFAULT:
+        cli_model = codex_default_model()
+    elif provider == ANTIGRAVITY and name == DEFAULT:
+        cli_model = ANTIGRAVITY_DEFAULT_FAMILY
+    else:
+        cli_model = name
     label = _label(provider, cli_model) if cli_model else "Codex default"
     return {"provider": provider, "cli_model": cli_model,
-            "label": label + (" · Codex" if provider == CODEX else " · Claude Code"),
+            "label": f"{label} · {PROVIDER_LABELS[provider]}",
             "context_tokens": CONTEXT_TOKENS[provider]}
 
 
@@ -150,6 +189,48 @@ def _run(argv: list[str], timeout: float, env: dict[str, str]) -> subprocess.Com
                           stdin=subprocess.DEVNULL, env=env, cwd=tempfile.gettempdir())
 
 
+def _parse_antigravity_models(stdout: str) -> list[dict]:
+    """Parse `agy models` output, stripping ANSI escapes and spinner carriage returns."""
+    raw_entries: list[dict] = []
+    seen: set[str] = set()
+    families: dict[str, list[str]] = {}
+    for raw_line in stdout.splitlines():
+        line = _ANSI_ESCAPE.sub("", raw_line.split("\r")[-1]).strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        slug = parts[0]
+        if "-" not in slug or not MODEL_NAME.match(slug) or slug in seen:
+            continue
+        seen.add(slug)
+        label = parts[1].strip() if len(parts) > 1 and parts[1].strip() else _label(ANTIGRAVITY, slug)
+        effort_level = slug.rsplit("-", 1)[-1] if slug.endswith(ANTIGRAVITY_EFFORT_SUFFIXES) else ""
+        if effort_level:
+            family = slug[:-(len(effort_level) + 1)]
+            families.setdefault(family, []).append(effort_level)
+        raw_entries.append({
+            "name": slug,
+            "label": label,
+            "description": "",
+            "context_tokens": CONTEXT_TOKENS[ANTIGRAVITY],
+            **({"reasoning_levels": [effort_level]} if effort_level else {}),
+        })
+    effort_order = ("low", "medium", "high", "xhigh")
+    family_entries = []
+    for family, levels in families.items():
+        if family.startswith("gemini-") and len(levels) >= 2 and family not in seen:
+            family_entries.append({
+                "name": family,
+                "label": _label(ANTIGRAVITY, family),
+                "description": "Google AI Ultra family (follows Task reasoning effort)",
+                "context_tokens": CONTEXT_TOKENS[ANTIGRAVITY],
+                "reasoning_levels": [lvl for lvl in effort_order if lvl in levels],
+            })
+    gemini_entries = [entry for entry in raw_entries if entry["name"].startswith("gemini-")]
+    other_entries = [entry for entry in raw_entries if not entry["name"].startswith("gemini-")]
+    return family_entries + gemini_entries + other_entries
+
+
 def _discover(provider: str) -> dict:
     cli = CLI[provider]
     if not cli.exists():
@@ -161,6 +242,15 @@ def _discover(provider: str) -> dict:
                    "context_tokens": CONTEXT_TOKENS[CLAUDE]}
                   for name, (label, description) in CLAUDE_ALIASES.items()]
         return {"available": True, "error": "", "version": version, "models": models}
+    if provider == ANTIGRAVITY:
+        result = _run([str(cli), "models"], 30, env)
+        if result.returncode != 0:
+            detail = result.stderr.strip()[-500:]
+            return {"available": False, "error": f"agy models failed (exit {result.returncode}): {detail}",
+                    "version": version, "models": []}
+        models = _parse_antigravity_models(result.stdout)
+        return {"available": bool(models), "error": "" if models else "no listed Antigravity models",
+                "version": version, "models": models, "default": ANTIGRAVITY_DEFAULT_FAMILY}
     # The account's refreshed catalog (the CLI falls back to its cached copy).
     result = _run([str(cli), "debug", "models", "-c", 'cli_auth_credentials_store="file"'], 30, env)
     try:
@@ -201,16 +291,45 @@ def _env(provider: str) -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if key not in DROP_ENV}
     if provider == CODEX:
         env["CODEX_HOME"] = str(_codex_home())
+    elif provider == ANTIGRAVITY:
+        # Keep HOME intact so `agy` reads its signed-in Google AI Ultra session under
+        # ~/.gemini/antigravity-cli/, while suppressing the completed-turn Hindsight bridge.
+        env["OBSIDIENCE_SKIP_TURN_BRIDGE"] = "1"
     return env
 
 
+def _resolved_effort(provider: str, cli_model: str, effort: str) -> str:
+    """Map Obsidience effort to the provider CLI's highest supported level."""
+    if provider == ANTIGRAVITY:
+        name = (cli_model or DEFAULT).strip()
+        if name.endswith(ANTIGRAVITY_EFFORT_SUFFIXES):
+            return name.rsplit("-", 1)[-1]
+        return ANTIGRAVITY_EFFORT[effort]
+    target = EFFORT[effort]
+    if provider != CODEX:
+        return target
+    found = discover(CODEX)
+    name = cli_model or found.get("default") or ""
+    entry = next((m for m in found.get("models", []) if m.get("name") == name), None)
+    levels = entry.get("reasoning_levels") if isinstance(entry, dict) else None
+    if not levels or target in levels:
+        return target
+    order = ("max", "xhigh", "high", "medium", "low")
+    start = order.index(target) if target in order else 0
+    for candidate in order[start:]:
+        if candidate in levels:
+            return candidate
+    return levels[-1]
+
+
 def _codex_argv(cli_model: str, effort: str, system: str, workdir: Path) -> list[str]:
+    resolved_effort = _resolved_effort(CODEX, cli_model, effort)
     argv = [str(CLI[CODEX]), "exec", "--ignore-user-config", "--ignore-rules", "--ephemeral",
             "--skip-git-repo-check", "--sandbox", "read-only", "--cd", str(workdir),
             "--json", "--color", "never",
             "--output-schema", str(workdir / "schema.json"),
             "--output-last-message", str(workdir / "last-message.json"),
-            "-c", f'model_reasoning_effort="{EFFORT[effort]}"',
+            "-c", f'model_reasoning_effort="{resolved_effort}"',
             # auth.json in CODEX_HOME (the link), never a keyring entry keyed by this home.
             "-c", 'cli_auth_credentials_store="file"',
             # Standard tier only: never fast, priority or ultrafast.
@@ -230,6 +349,19 @@ def _claude_argv(cli_model: str, effort: str, system: str, schema: dict) -> list
             # No tools, hooks, MCP servers, CLAUDE.md or saved session; the login still works.
             "--tools=", "--safe-mode", "--no-session-persistence",
             f"--max-budget-usd={CLAUDE_SESSION_BUDGET_USD}", "--system-prompt=" + system]
+
+
+def _antigravity_argv(cli_model: str, effort: str, workdir: Path) -> list[str]:
+    resolved_model = _antigravity_model(cli_model, effort)
+    return [
+        str(CLI[ANTIGRAVITY]),
+        "--input-format", "stream-json",
+        "--output-format", "stream-json",
+        "--model", resolved_model,
+        "--json-schema", str(workdir / "schema.json"),
+        "--disable-slash-commands",
+        "--settings", str(workdir / "settings.json"),
+    ]
 
 
 async def _communicate(argv: list[str], stdin: bytes, workdir: Path,
@@ -311,6 +443,68 @@ def _claude_reply(code: int, stdout: bytes, stderr: bytes) -> CloudReply:
                                         "resolved_models": sorted(models)})
 
 
+def _antigravity_reply(code: int, stdout: bytes, stderr: bytes) -> CloudReply:
+    result_payload: dict | None = None
+    errors: list[str] = []
+    tools: list[str] = []
+    for line in stdout.decode(errors="replace").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("event")
+        if kind == "step_update":
+            step = event.get("step") if isinstance(event.get("step"), dict) else {}
+            step_type = event.get("step_type") or step.get("step_type")
+            if step_type == "tool":
+                tools.append(str(event.get("tool") or event.get("name") or step.get("tool") or "tool"))
+        elif kind == "error":
+            detail = event.get("error") if isinstance(event.get("error"), dict) else event
+            errors.append(str(detail.get("message") or detail)[:500])
+        elif kind == "result" and isinstance(event.get("result"), dict):
+            result_payload = event["result"]
+    if tools:
+        raise CloudSessionError(f"Antigravity session failed: unexpected tool steps {tools}")
+    if errors:
+        raise CloudSessionError("Antigravity session failed: " + "; ".join(errors))
+    if result_payload is None:
+        raise CloudSessionError(f"Antigravity returned no result event (exit {code}): {_tail(stderr)}")
+    if code != 0 or result_payload.get("status") != "SUCCESS":
+        detail = (result_payload.get("error") or result_payload.get("message")
+                  or result_payload.get("status") or f"exit {code}")
+        raise CloudSessionError(f"Antigravity session failed: {str(detail)[:300]}")
+    structured = result_payload.get("structured_output")
+    if not isinstance(structured, dict):
+        raise CloudSessionError("Antigravity returned no structured output")
+    usage = result_payload.get("usage") if isinstance(result_payload.get("usage"), dict) else {}
+    input_tokens = usage.get("input_tokens")
+    output_tokens = usage.get("output_tokens")
+    thinking_tokens = int(usage.get("thinking_tokens") or 0)
+    cache_read_tokens = int(usage.get("cache_read_tokens") or 0)
+    total_tokens = usage.get("total_tokens")
+    metrics: dict = {
+        "input_tokens": int(input_tokens or 0),
+        "output_tokens": int(output_tokens or 0),
+        "thinking_tokens": thinking_tokens,
+        "reasoning_tokens": thinking_tokens,
+        "cache_read_tokens": cache_read_tokens,
+        "cached_input_tokens": cache_read_tokens,
+    }
+    if total_tokens is not None:
+        metrics["total_tokens"] = int(total_tokens)
+    if result_payload.get("conversation_id"):
+        metrics["conversation_id"] = str(result_payload["conversation_id"])
+    return CloudReply(
+        content=json.dumps(structured),
+        finish_reason="stop",
+        completion_tokens=int(output_tokens) if output_tokens is not None else None,
+        prompt_tokens=int(input_tokens) if input_tokens is not None else None,
+        provider_metrics=metrics,
+    )
+
+
 async def complete(provider: str, cli_model: str, system: str, prompt: str, schema: dict,
                    effort: str) -> CloudReply:
     """One structured session; the caller owns the deadline and cancellation."""
@@ -318,7 +512,9 @@ async def complete(provider: str, cli_model: str, system: str, prompt: str, sche
         raise ValueError(f"reasoning effort must be one of: {', '.join(EFFORT)}")
     if provider == CLAUDE and not cli_model:
         raise ValueError("a Claude session needs a model alias")
-    if len(system.encode()) > SYSTEM_ARG_MAX:
+    if provider not in PROVIDERS:
+        raise ValueError(f"unknown cloud provider: {provider}")
+    if provider != ANTIGRAVITY and len(system.encode()) > SYSTEM_ARG_MAX:
         prompt = f"# SYSTEM INSTRUCTIONS\n\n{system}\n\n# END\n\n{prompt}"
         system = "Follow the SYSTEM INSTRUCTIONS block at the top of the message."
     started = time.monotonic()
@@ -328,11 +524,26 @@ async def complete(provider: str, cli_model: str, system: str, prompt: str, sche
         if provider == CODEX:
             (workdir / "schema.json").write_text(json.dumps(schema))
             argv = _codex_argv(cli_model, effort, system, workdir)
+            stdin_bytes = prompt.encode()
+        elif provider == ANTIGRAVITY:
+            (workdir / "schema.json").write_text(json.dumps(schema))
+            (workdir / "settings.json").write_text(json.dumps(ANTIGRAVITY_SETTINGS))
+            argv = _antigravity_argv(cli_model, effort, workdir)
+            full_prompt = f"# SYSTEM INSTRUCTIONS\n\n{system}\n\n# REQUEST\n\n{prompt}" if system else prompt
+            stdin_bytes = (json.dumps({"event": "user", "message": {"content": full_prompt}}) + "\n").encode()
         else:
             argv = _claude_argv(cli_model, effort, system, schema)
-        code, stdout, stderr = await _communicate(argv, prompt.encode(), workdir, _env(provider))
-        reply = (_codex_reply(code, stdout, stderr, workdir) if provider == CODEX
-                 else _claude_reply(code, stdout, stderr))
-    reply.provider_metrics.update(provider=provider, cli_model=cli_model or DEFAULT,
-                                  effort=EFFORT[effort], generation_ms=round((time.monotonic() - started) * 1000))
+            stdin_bytes = prompt.encode()
+        code, stdout, stderr = await _communicate(argv, stdin_bytes, workdir, _env(provider))
+        if provider == CODEX:
+            reply = _codex_reply(code, stdout, stderr, workdir)
+        elif provider == ANTIGRAVITY:
+            reply = _antigravity_reply(code, stdout, stderr)
+        else:
+            reply = _claude_reply(code, stdout, stderr)
+    resolved_model = (_antigravity_model(cli_model, effort) if provider == ANTIGRAVITY
+                      else (cli_model or DEFAULT))
+    reply.provider_metrics.update(provider=provider, cli_model=resolved_model,
+                                  effort=_resolved_effort(provider, cli_model, effort),
+                                  generation_ms=round((time.monotonic() - started) * 1000))
     return reply

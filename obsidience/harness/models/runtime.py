@@ -19,6 +19,7 @@ import subprocess
 import tempfile
 import time
 import threading
+from collections import deque
 from contextlib import asynccontextmanager
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
@@ -128,7 +129,7 @@ class ModelSpec:
     family: str = ""
     supports_json_schema: bool = False
     supports_input_token_limit: bool = False
-    # "local", or the cloud CLI (cloud.CODEX / cloud.CLAUDE) that answers whole sessions.
+    # "local", or the cloud CLI (cloud.CODEX / cloud.CLAUDE / cloud.ANTIGRAVITY) that answers whole sessions.
     provider: str = "local"
     cli_model: str = ""
 
@@ -205,7 +206,7 @@ MODELS = {
         max_context_tokens=98_304,
         quantization="UDmerge-Q4_K_XXL",
         hardware="Both RTX 4000 Ada GPUs",
-        runtime="llama.cpp b11509 · MTP2",
+        runtime="llama.cpp v1.1.0 · MTP2",
         capabilities=("text", "vision", "reasoning", "tools"),
         reasoning_budgets={"none": 0, "low": 256, "medium": 768, "high": 1_536, "xhigh": 2_560},
         supported_devices=(RTX_4000_DEVICE, RTX_4000B_DEVICE),
@@ -380,8 +381,14 @@ def _write_launch(spec: ModelSpec, devices: tuple[str, ...], profile: dict) -> N
 
 
 # The Executive conversation and background Tasks keep independent leased prompt caches.
-EXECUTIVE_LANE, TASK_LANE = "executive", "task"
-BASE_LANES = (EXECUTIVE_LANE, TASK_LANE)
+# When voice_staged_reasoning is enabled, executive_think keeps its own warm slot for Phase 2
+# (enable_thinking=True) so Phase 2 never cold-prefills on or evicts TASK_LANE.
+EXECUTIVE_LANE, EXECUTIVE_THINK_LANE, TASK_LANE = "executive", "executive_think", "task"
+BASE_LANES = (
+    (EXECUTIVE_LANE, EXECUTIVE_THINK_LANE, TASK_LANE)
+    if CONFIG.extras.get("voice_staged_reasoning", False)
+    else (EXECUTIVE_LANE, TASK_LANE)
+)
 MODEL_SLOT_LEASES = MODEL_SLOT_DIR / "leases.json"
 # Without --kv-unified every slot gets the full context: 65536 tokens cost 840 MiB per slot on
 # each RTX 4000 under tensor split (5 full-attention layers x 2 KV heads x 1024 dims x f16 =
@@ -394,9 +401,9 @@ MAX_SLOTS = 9
 def _saved_lane(lane: str) -> bool:
     """Lanes whose prompt cache is saved with the engine and restored into a fresh one.
 
-    The Executive conversation is saved; background Task caches are disposable.
+    The Executive conversation lanes are saved; background Task caches are disposable.
     """
-    return lane == EXECUTIVE_LANE
+    return lane in (EXECUTIVE_LANE, EXECUTIVE_THINK_LANE)
 
 
 def _served_slots(spec: ModelSpec) -> int:
@@ -512,13 +519,31 @@ def _read_launch(model_id: str) -> tuple[str, ...]:
     return tuple(device for device in devices if device in GPU_DEVICES)
 
 
+def _launch_matches(model_id: str, devices: tuple[str, ...], profile: dict) -> bool:
+    """True only when the launched process matches both devices and core serving profile."""
+    try:
+        raw = json.loads(_launch_path(model_id).read_text())
+        launched_devices = tuple(d for d in (str(item) for item in raw.get("devices", [])) if d in GPU_DEVICES)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    return (launched_devices == devices
+            and raw.get("context_tokens") == profile.get("context_tokens")
+            and raw.get("max_output_tokens") == profile.get("max_output_tokens")
+            and raw.get("split_mode") == profile.get("split_mode"))
+
+
 def is_cloud(model_id: object) -> bool:
     return cloud.split_id(str(model_id)) is not None
 
 
 def _cloud_spec(model_id: str) -> ModelSpec:
-    """A Codex or Claude Code session model; identity only, no local resources."""
+    """A Codex, Claude Code or Antigravity session model; identity only, no local resources."""
     found = cloud.describe(model_id)
+    runtime_label = (
+        "Codex CLI · ChatGPT login" if found["provider"] == cloud.CODEX
+        else "Antigravity CLI · Google AI Ultra login" if found["provider"] == cloud.ANTIGRAVITY
+        else "Claude Code CLI · Claude account login"
+    )
     return ModelSpec(
         id=model_id, label=found["label"], base_url="", provider=found["provider"],
         cli_model=found["cli_model"],
@@ -526,8 +551,7 @@ def _cloud_spec(model_id: str) -> ModelSpec:
         context_tokens=found["context_tokens"], max_output_tokens=32_768,
         max_context_tokens=found["context_tokens"], quantization="Cloud",
         hardware="Cloud (no local GPU)",
-        runtime="Codex CLI · ChatGPT login" if found["provider"] == cloud.CODEX
-        else "Claude Code CLI · Claude account login",
+        runtime=runtime_label,
         # No client-side function calls: these cannot run the native Tool loop.
         capabilities=("text", "reasoning", "structured_output"),
         reasoning_budgets={}, supported_devices=(), default_allowed_devices=(), min_gpu_count=0,
@@ -556,7 +580,9 @@ def normalize_model(value: object, *, allow_auto: bool = True) -> str:
     if allow_auto:
         allowed.add(AUTO_MODEL)
     if model not in allowed:
-        raise ValueError(f"model must be one of: {', '.join(sorted(allowed))}, codex:<model> or claude:<alias>")
+        raise ValueError(
+            f"model must be one of: {', '.join(sorted(allowed))}, codex:<model>, claude:<alias> or antigravity:<model>"
+        )
     return model
 
 
@@ -628,9 +654,30 @@ def _healthy(spec: ModelSpec, timeout: float = 0.35) -> bool:
         return False
 
 
-async def _probe(spec: ModelSpec, timeout: float = 0.75) -> bool:
-    """Run the synchronous health probe off the event loop."""
-    return await asyncio.to_thread(_healthy, spec, timeout)
+_PROBE_TTL_SECONDS = 3.0
+_PROBE_CACHE: dict[str, tuple[float, bool]] = {}
+
+
+def invalidate_probe(spec_id: str | None = None) -> None:
+    """Drop cached positive health checks after lifecycle mutations or transport errors."""
+    if spec_id is None:
+        _PROBE_CACHE.clear()
+    else:
+        _PROBE_CACHE.pop(spec_id, None)
+
+
+async def _probe(spec: ModelSpec, timeout: float = 0.75, *, fresh: bool = False) -> bool:
+    """Run the synchronous health probe off the event loop, with short positive caching."""
+    if not fresh:
+        cached = _PROBE_CACHE.get(spec.id)
+        if cached is not None and cached[1] and (time.monotonic() - cached[0]) < _PROBE_TTL_SECONDS:
+            return True
+    ok = await asyncio.to_thread(_healthy, spec, timeout)
+    if ok:
+        _PROBE_CACHE[spec.id] = (time.monotonic(), True)
+    else:
+        _PROBE_CACHE.pop(spec.id, None)
+    return ok
 
 
 def _slot_file(spec: ModelSpec, lane: str = EXECUTIVE_LANE) -> str | None:
@@ -994,7 +1041,7 @@ def catalog(include_cloud: bool = True) -> list[dict]:
 
 
 def cloud_catalog() -> list[dict]:
-    """Codex and Claude Code session models the installed CLIs currently offer."""
+    """Codex, Claude Code and Antigravity session models the installed CLIs currently offer."""
     rows = []
     for provider in cloud.PROVIDERS:
         found = cloud.discover(provider)
@@ -1005,6 +1052,20 @@ def cloud_catalog() -> list[dict]:
                                "label": f"Codex default ({default or 'CLI default'})",
                                "description": "Follows the model set in ~/.codex/config.toml",
                                "context_tokens": cloud.CONTEXT_TOKENS[cloud.CODEX]})
+        elif provider == cloud.ANTIGRAVITY and found["available"]:
+            entries.insert(0, {"name": cloud.DEFAULT,
+                               "label": f"Antigravity default ({cloud.ANTIGRAVITY_DEFAULT_FAMILY})",
+                               "description": "Google AI Ultra Gemini 4 Neon via signed-in Antigravity CLI",
+                               "context_tokens": cloud.CONTEXT_TOKENS[cloud.ANTIGRAVITY],
+                               "reasoning_levels": ["low", "medium", "high", "xhigh"]})
+        quant_label = (
+            "Codex CLI" if provider == cloud.CODEX
+            else "Antigravity CLI" if provider == cloud.ANTIGRAVITY
+            else "Claude Code"
+        )
+        effort_map = dict(
+            cloud.ANTIGRAVITY_EFFORT if provider == cloud.ANTIGRAVITY else cloud.EFFORT
+        )
         for entry in entries:
             spec = _cloud_spec(f"{provider}:{entry['name']}")
             rows.append({
@@ -1012,7 +1073,7 @@ def cloud_catalog() -> list[dict]:
                 "purpose": entry["description"] or spec.purpose,
                 "base_url": "", "context_tokens": entry["context_tokens"],
                 "max_output_tokens": spec.max_output_tokens, "max_context_tokens": entry["context_tokens"],
-                "quantization": "Codex CLI" if provider == cloud.CODEX else "Claude Code",
+                "quantization": quant_label,
                 "hardware": spec.hardware,
                 "runtime": f"{spec.runtime} · {found['version'] or 'version unknown'}",
                 "capabilities": list(spec.capabilities),
@@ -1026,7 +1087,7 @@ def cloud_catalog() -> list[dict]:
                 "last_benchmark": None, "task_capable": True, "category": "cloud_session",
                 "benchmark_kind": "none", "hardware_assignable": False, "source_manifest": None,
                 "provider": provider, "cli_model": spec.cli_model,
-                "reasoning_map": dict(cloud.EFFORT),
+                "reasoning_map": effort_map,
                 "reasoning_levels": entry.get("reasoning_levels", []),
             })
     return rows
@@ -1181,11 +1242,122 @@ async def _benchmark_text_model(active: ModelSpec) -> dict:
     )
 
 
+class _ResidencyRWLock:
+    """Writer-preferring asyncio RWLock: concurrent resident inference vs exclusive lifecycle mutations."""
+
+    def __init__(self) -> None:
+        self._readers = 0
+        self._writer = False
+        self._reader_waiters: deque[asyncio.Future] = deque()
+        self._writer_waiters: deque[asyncio.Future] = deque()
+
+    def locked(self) -> bool:
+        return self._writer or self._readers > 0
+
+    def writer_locked(self) -> bool:
+        while self._writer_waiters and self._writer_waiters[0].done():
+            self._writer_waiters.popleft()
+        return self._writer or bool(self._writer_waiters)
+
+    def try_acquire_reader(self) -> bool:
+        if self.writer_locked():
+            return False
+        self._readers += 1
+        return True
+
+    def try_acquire_writer(self) -> bool:
+        if self._writer or self._readers > 0 or self.writer_locked():
+            return False
+        self._writer = True
+        return True
+
+    async def acquire_reader(self) -> None:
+        if not self.writer_locked():
+            self._readers += 1
+            return
+        fut = asyncio.get_running_loop().create_future()
+        self._reader_waiters.append(fut)
+        try:
+            await fut
+        except BaseException:
+            if fut.done() and not fut.cancelled():
+                self.release_reader()
+            else:
+                self._wake()
+            raise
+
+    def release_reader(self) -> None:
+        self._readers = max(0, self._readers - 1)
+        if self._readers == 0:
+            self._wake()
+
+    async def acquire_writer(self) -> None:
+        if not self._writer and self._readers == 0 and not self.writer_locked():
+            self._writer = True
+            return
+        fut = asyncio.get_running_loop().create_future()
+        self._writer_waiters.append(fut)
+        try:
+            await fut
+        except BaseException:
+            if fut.done() and not fut.cancelled():
+                self.release_writer()
+            else:
+                self._wake()
+            raise
+
+    def release_writer(self) -> None:
+        self._writer = False
+        self._wake()
+
+    def _wake(self) -> None:
+        while self._writer_waiters and self._writer_waiters[0].done():
+            self._writer_waiters.popleft()
+        if self._writer_waiters:
+            if not self._writer and self._readers == 0:
+                fut = self._writer_waiters.popleft()
+                self._writer = True
+                fut.set_result(True)
+            return
+        if self._writer:
+            return
+        while self._reader_waiters:
+            fut = self._reader_waiters.popleft()
+            if not fut.done():
+                self._readers += 1
+                fut.set_result(True)
+
+
+class _WriterLockProxy:
+    """Drop-in exclusive writer view over ``_ResidencyRWLock`` for lifecycle mutations."""
+
+    def __init__(self, rwlock: _ResidencyRWLock) -> None:
+        self._rwlock = rwlock
+
+    def locked(self) -> bool:
+        return self._rwlock.locked()
+
+    async def acquire(self) -> None:
+        await self._rwlock.acquire_writer()
+
+    def release(self) -> None:
+        self._rwlock.release_writer()
+
+    async def __aenter__(self) -> None:
+        await self._rwlock.acquire_writer()
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        self._rwlock.release_writer()
+
+
 class _HardwareModelRuntime:
     def __init__(self) -> None:
-        self.lock = asyncio.Lock()
+        self._rwlock = _ResidencyRWLock()
+        # Exclusive writer proxy preserves every lifecycle mutation lock (start/stop/resize/settings).
+        self.lock = _WriterLockProxy(self._rwlock)
+        self._lane_locks: dict[str, asyncio.Lock] = {}
         self.health_client: httpx.Client | None = None
-        self.running_model: str | None = None
+        self._active_leases: dict[str, int] = {}
         self.prefill_task: asyncio.Task | None = None
         self.switching = False
         self.reconciliation_pending = False
@@ -1218,6 +1390,28 @@ class _HardwareModelRuntime:
         self.resizing: int | None = None
         self._relaunch_quiet: set[str] = set()  # Background callers already logged this relaunch.
         self._relaunch_notifier: Callable[[str, int, int], Awaitable[None]] | None = None
+
+    @property
+    def running_model(self) -> str | None:
+        for model_id, count in self._active_leases.items():
+            if count > 0:
+                return model_id
+        return None
+
+    @running_model.setter
+    def running_model(self, value: str | None) -> None:
+        if value is None:
+            self._active_leases.clear()
+        else:
+            self._active_leases[value] = max(1, self._active_leases.get(value, 0))
+
+    def lane_lock(self, lane: str) -> asyncio.Lock:
+        """Per-slot lock serializing concurrent HTTP requests targeting the same llama.cpp slot."""
+        lock = self._lane_locks.get(lane)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._lane_locks[lane] = lock
+        return lock
 
     @property
     def work_requested(self) -> bool:
@@ -1521,36 +1715,41 @@ class _HardwareModelRuntime:
         self._slot_save_task = asyncio.create_task(save_when_idle())
 
     async def _stop(self, spec: ModelSpec) -> None:
-        if spec.service and (await _active(spec.service) or await _probe(spec)):
+        invalidate_probe(spec.id)
+        if spec.service and (await _active(spec.service) or await _probe(spec, fresh=True)):
             self.residency_generation += 1
             with contextlib.suppress(Exception):
                 for lane in LEASES.saved_lanes():
                     await self._save_slot(spec, lane, force=True)
             await _systemctl("stop", spec.service, timeout=120)
+            invalidate_probe(spec.id)
             self._slot_checked = {key for key in self._slot_checked if key[0] != spec.id}
-        if await _probe(spec):
+        if await _probe(spec, fresh=True):
             raise RuntimeError(f"unmanaged {spec.id} process remained after stopping {spec.service}")
 
     async def _start(self, spec: ModelSpec, devices: tuple[str, ...]) -> None:
         self._verify_install(spec)
-        current = _read_launch(spec.id)
-        if current == devices and await _probe(spec):
+        profile = _read_settings()["models"][spec.id]
+        if _launch_matches(spec.id, devices, profile) and await _probe(spec, fresh=True):
             if spec.service and not await _active(spec.service):
                 raise RuntimeError(f"{spec.id} is running outside {spec.service}")
             # A model started outside this Harness (e.g. after the WoW lease) starts cold.
-            await self._restore_slot(spec)
+            for lane in LEASES.saved_lanes():
+                await self._restore_slot(spec, lane)
             return
         # Settings/default residency can start a model without a Task lease.
         # Refresh the exact profile before stopping or loading its service.
         self.residency_generation += 1
+        invalidate_probe(spec.id)
         await self.refresh_memory_plans([spec])
-        if await _probe(spec) or (spec.service and await _active(spec.service)):
+        if await _probe(spec, fresh=True) or (spec.service and await _active(spec.service)):
             await self._stop(spec)
         profile = _read_settings()["models"][spec.id]
         await self._prepare_memory(spec, devices, managed=False)
         _write_launch(spec, devices, profile)
         await _systemctl("start", spec.service, timeout=60)
         await self._wait_ready(spec, devices)
+        invalidate_probe(spec.id)
         self._slot_checked = {key for key in self._slot_checked if key[0] != spec.id}
         for lane in LEASES.saved_lanes():
             await self._restore_slot(spec, lane)
@@ -1586,7 +1785,8 @@ class _HardwareModelRuntime:
             service_active = bool(base_spec.service and await _active(base_spec.service))
             if not service_active and not await _probe(base_spec):
                 continue
-            if model_id not in desired or _read_launch(model_id) != desired[model_id]:
+            if (model_id not in desired
+                    or not _launch_matches(model_id, desired[model_id], settings["models"][model_id])):
                 await self._stop(base_spec)
         for model_id, devices in desired.items():
             spec = configured_spec(model_id)
@@ -1694,16 +1894,15 @@ class _HardwareModelRuntime:
 
     @asynccontextmanager
     async def resident_prefill(self, spec: ModelSpec, *, load_if_idle: bool = False):
-        """Borrow idle capacity; only explicit standby may restore its model."""
-        if self.lock.locked() or self.work_requested or self.resizing is not None:
+        """Borrow resident capacity via shared reader; upgrade to writer only for idle cold load."""
+        if self._rwlock.writer_locked() or self.resizing is not None:
             yield False
             return
-        try:
-            # Also skip an unlocked lock with a foreground waiter already
-            # scheduled to acquire it. Speculation must never join that queue.
-            async with asyncio.timeout(0):
-                await self.lock.acquire()
-        except TimeoutError:
+        if load_if_idle and self.work_requested:
+            yield False
+            return
+        held_writer = False
+        if not self._rwlock.try_acquire_reader():
             yield False
             return
         self.prefill_task = asyncio.current_task()
@@ -1714,8 +1913,13 @@ class _HardwareModelRuntime:
                             and not self._reserved_devices().intersection(layout))
             except (ValueError, ModelResourceUnavailable):
                 resident = False
-            healthy = resident and await asyncio.to_thread(_healthy, spec)
+            healthy = resident and await _probe(spec)
             if not healthy and load_if_idle:
+                self._rwlock.release_reader()
+                if not self._rwlock.try_acquire_writer():
+                    yield False
+                    return
+                held_writer = True
                 try:
                     selected = await asyncio.to_thread(self._pick_devices, spec)
                     self.switching = True
@@ -1733,7 +1937,10 @@ class _HardwareModelRuntime:
                 self._schedule_slot_save(spec)
         finally:
             self.prefill_task = None
-            self.lock.release()
+            if held_writer:
+                self._rwlock.release_writer()
+            else:
+                self._rwlock.release_reader()
 
     async def cancel_prefill(self) -> None:
         task = self.prefill_task
@@ -1752,30 +1959,49 @@ class _HardwareModelRuntime:
             self._schedule_lanes()
             await asyncio.shield(self._lane_task)
             if self._lanes_dirty:
+                if self._lanes_error:
+                    raise RuntimeError(f"Model slot reconciliation failed ({self._lanes_error})")
                 raise ModelSlotsResizing(spec, min(len(self._lanes), MAX_SLOTS))
         if self.resizing is not None and spec.id == EXECUTIVE_MODEL:
             raise ModelSlotsResizing(spec, self.resizing)
         # Steady state: the reconciled default model already serves this lease.
-        # One off-loop health probe replaces memory admission, device selection
-        # and the per-model service scan; any change takes the complete path.
+        # One cached off-loop health probe replaces memory admission, device selection
+        # and the per-model service scan; settled resident turns take a shared reader
+        # so independent llama.cpp slots run concurrently without blocking across Tool I/O.
         resident = self._resident_layout(spec, devices)
         if resident is not None and not await _probe(spec):
             resident = None
         await self._begin_work(spec, devices, resident=resident)
+        held_writer = False
         try:
-            await self.lock.acquire()
-            if resident is not None and self._resident_layout(spec, devices) != resident:
-                # Residency changed while this lease waited. Complete ordinary
-                # admission outside the model lock, keeping this work request.
-                self.lock.release()
-                resident = None
-                await self._yield_reservations(spec, await self._admit_memory(spec, devices))
-                await self.lock.acquire()
+            wants_reader = (resident is not None
+                            and (spec.id != EXECUTIVE_MODEL or not self._lanes_dirty))
+            if wants_reader:
+                await self._rwlock.acquire_reader()
+                if (self._resident_layout(spec, devices) != resident
+                        or (spec.id == EXECUTIVE_MODEL and self._lanes_dirty)):
+                    # Residency or lane topology changed while waiting; upgrade to exclusive writer.
+                    self._rwlock.release_reader()
+                    resident = None
+                    await self._yield_reservations(spec, await self._admit_memory(spec, devices))
+                    await self._rwlock.acquire_writer()
+                    held_writer = True
+            else:
+                await self._rwlock.acquire_writer()
+                held_writer = True
+                if resident is not None and self._resident_layout(spec, devices) != resident:
+                    self._rwlock.release_writer()
+                    held_writer = False
+                    resident = None
+                    await self._yield_reservations(spec, await self._admit_memory(spec, devices))
+                    await self._rwlock.acquire_writer()
+                    held_writer = True
         except BaseException:
             self._end_work()
             raise
         activation_attempted = False
         cancelled = False
+        counted = False
         try:
             if resident is None:
                 selected = await asyncio.to_thread(self._pick_devices, spec, devices)
@@ -1785,10 +2011,10 @@ class _HardwareModelRuntime:
                 await self._activate_task_model(spec, selected)
             else:
                 activation_attempted = True
-            if spec.id == EXECUTIVE_MODEL and self._lanes_dirty:
+            if held_writer and spec.id == EXECUTIVE_MODEL and self._lanes_dirty:
                 # An explicitly selected Task may load a deliberately nonresident
                 # model. Publish its deferred lane demand only after activation.
-                healthy = await _probe(spec)
+                healthy = await _probe(spec, fresh=True)
                 wanted = dict(self._lanes)
                 count = min(len(wanted), MAX_SLOTS)
                 if _served_slots(spec) != count or not healthy:
@@ -1799,23 +2025,27 @@ class _HardwareModelRuntime:
                     await self._restore_slot(spec, lane)
                 self._lanes_dirty = self._lanes != wanted
                 self._lanes_error = None
-            self.running_model = spec.id
-            self.switching = False
+            self._active_leases[spec.id] = self._active_leases.get(spec.id, 0) + 1
+            counted = True
+            if held_writer:
+                self.switching = False
             yield configured_spec(spec.id)
         except asyncio.CancelledError:
             cancelled = True
             raise
         finally:
-            self.running_model = None
+            if counted:
+                rem = self._active_leases.get(spec.id, 0) - 1
+                if rem <= 0:
+                    self._active_leases.pop(spec.id, None)
+                else:
+                    self._active_leases[spec.id] = rem
             try:
-                # STOP must not begin another long model load. The next ordinary
-                # lease activates its own exact layout and restores defaults on
-                # normal exit; initialize/settings operations also reconcile.
-                if (activation_attempted and not cancelled
+                # STOP must not begin another long model load. Shared reader leases
+                # served the settled resident default unchanged and need no reconciliation.
+                if (held_writer and activation_attempted and not cancelled
                         and not asyncio.current_task().cancelling()):
                     if self._settled_since_reconciliation():
-                        # The resident default served this lease unchanged;
-                        # reconciling again would only repeat its probes.
                         self.reconciliation_pending = False
                     else:
                         self.switching = True
@@ -1823,8 +2053,11 @@ class _HardwareModelRuntime:
                             await self._reconcile_defaults()
                             self.reconciliation_pending = False
             finally:
-                self.switching = False
-                self.lock.release()
+                if held_writer:
+                    self.switching = False
+                    self._rwlock.release_writer()
+                else:
+                    self._rwlock.release_reader()
                 self._end_work()
 
     async def initialize(self) -> list[dict]:
@@ -1929,7 +2162,6 @@ class _HardwareModelRuntime:
 
     async def _apply_lanes(self) -> bool:
         spec = MODELS[EXECUTIVE_MODEL]
-        self.resizing = min(len(self._lanes), MAX_SLOTS)
         self._relaunch_quiet.clear()
         started = time.monotonic()
         relaunched = False
@@ -2291,6 +2523,11 @@ def invalidate_residency() -> None:
 async def resident_prefill(spec: ModelSpec, *, load_if_idle: bool = False):
     async with RUNTIME.resident_prefill(spec, load_if_idle=load_if_idle) as available:
         yield available
+
+
+def lane_lock(lane: str) -> asyncio.Lock:
+    """Per-lane lock serializing concurrent generation calls targeting one llama.cpp slot."""
+    return RUNTIME.lane_lock(lane)
 
 
 @asynccontextmanager

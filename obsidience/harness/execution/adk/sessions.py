@@ -29,10 +29,11 @@ STORE = 'adk-sessions.sqlite3'
 REQUEST_STATE = 'obsidience_request'
 _TURN_KINDS = {'user', 'plugin:obsidience.continuation', 'plugin:obsidience.command'}
 _LIVE_KINDS = {'plugin:obsidience.context', 'plugin:obsidience.memory'}
+DEFAULT_UNANCHORED_EVENTS = 200
 
 _service = None
-# (conversation, window anchor) -> timestamp of the anchor's first log event.
-_floors: dict[tuple[str, str], float] = {}
+# (conversation, user_id, window anchor) -> timestamp of the anchor's first log event.
+_floors: dict[tuple[str, str, str], float] = {}
 
 def user_id(conversation_id):
     return USER
@@ -51,24 +52,40 @@ def service():
     return _service
 
 
-async def window_floor(conversation_id: str) -> float | None:
+async def window_floor(conversation_id: str, *, uid: str | None = None) -> float | None:
     """When the conversation's provider window begins in its log, if it has an anchor there."""
     anchor = window_anchor(conversation_id)
     if not anchor:
         return None
-    key = (conversation_id, anchor)
+    owner = uid if uid is not None else user_id(conversation_id)
+    key = (conversation_id, owner, anchor)
     if key not in _floors:
         from ...config import CONFIG
 
         def find():
             with sqlite3.connect(f'file:{CONFIG.runtime_dir / STORE}?mode=ro', uri=True) as db:
+                # Check the recent tail first for the unescaped turn-id metadata so
+                # active anchored logs avoid scanning thousands of historical blobs.
+                recent = db.execute(
+                    'SELECT MIN(timestamp) FROM ('
+                    'SELECT timestamp, event_data FROM events '
+                    'WHERE app_name=? AND user_id=? AND session_id=? '
+                    'ORDER BY timestamp DESC LIMIT ?'
+                    ') WHERE instr(event_data, ?) > 0',
+                    (APP, owner, conversation_id, DEFAULT_UNANCHORED_EVENTS, f'"id":"{anchor}"'),
+                ).fetchone()[0]
+                if recent is not None:
+                    return recent
                 return db.execute(
                     'SELECT MIN(timestamp) FROM events WHERE app_name=? AND user_id=? AND session_id=? '
-                    'AND instr(event_data, ?) > 0', (APP, user_id(conversation_id), conversation_id, anchor)).fetchone()[0]
+                    'AND instr(event_data, ?) > 0', (APP, owner, conversation_id, anchor)).fetchone()[0]
         floor = await asyncio.to_thread(find)
         if floor is None:
-            return None  # The anchor is not in this log yet: load it whole.
-        _floors.clear()
+            return None  # The anchor is not in this log yet: load a bounded recent tail.
+        for existing in [k for k in _floors if k[0] == conversation_id]:
+            del _floors[existing]
+        if len(_floors) >= 64:
+            _floors.pop(next(iter(_floors)))
         _floors[key] = floor
     return _floors[key]
 
@@ -81,18 +98,75 @@ def _windowed_store(path: str):
         """The conversation log, loaded from its provider window's anchor onward.
 
         ADK reloads the session and rebuilds model input from every loaded event on
-        each invocation (measured 180-560 ms at 1,817 events against 11-20 ms at
-        100-300), yet only the window after the anchor reaches the model. Earlier
-        events stay in the log; a conversation without an anchor loads whole.
+        each invocation (measured 180-560 ms at 1,817-5,800 events against 11-20 ms
+        at 100-200), yet only the window after the anchor reaches the model. Earlier
+        events stay in the log; a conversation without an explicit anchor loads a
+        bounded recent tail (DEFAULT_UNANCHORED_EVENTS) trimmed to a turn boundary.
         """
 
         async def get_session(self, *, app_name, user_id, session_id, config=None):
-            if config is None and (floor := await window_floor(session_id)) is not None:
-                config = GetSessionConfig(after_timestamp=floor)
-            return await super().get_session(
+            bounded = False
+            if config is None:
+                floor = await window_floor(session_id, uid=user_id)
+                if floor is not None:
+                    config = GetSessionConfig(after_timestamp=floor)
+                else:
+                    config = GetSessionConfig(num_recent_events=DEFAULT_UNANCHORED_EVENTS)
+                    bounded = True
+            session = await super().get_session(
                 app_name=app_name, user_id=user_id, session_id=session_id, config=config)
+            if bounded and session is not None and len(session.events) >= DEFAULT_UNANCHORED_EVENTS:
+                start = next(
+                    (i for i, event in enumerate(session.events)
+                     if event.author == 'user' and event.content and event.content.parts
+                     and any(_meta(p).get('source') in _TURN_KINDS for p in event.content.parts)),
+                    0,
+                )
+                if start:
+                    session.events = session.events[start:]
+            return session
+
+        async def append_event(self, session, event):
+            result = await super().append_event(session, event)
+            _invalidate_view(session.id)
+            return result
+
+        async def create_session(self, *args, **kwargs):
+            session = await super().create_session(*args, **kwargs)
+            _invalidate_view(session.id)
+            return session
+
+        async def delete_session(self, *, app_name, user_id, session_id):
+            await super().delete_session(app_name=app_name, user_id=user_id, session_id=session_id)
+            _invalidate_view(session_id)
 
     return WindowedStore(path)
+
+
+_view_stamps: dict[str, tuple] = {}
+_write_gen: int = 0
+
+
+def _invalidate_view(conversation_id: str | None = None) -> None:
+    global _write_gen
+    _write_gen += 1
+    if conversation_id is None:
+        _view_stamps.clear()
+    else:
+        _view_stamps.pop(conversation_id, None)
+
+
+def _store_stamp(conversation_id: str) -> tuple:
+    from ...config import CONFIG
+    base = CONFIG.runtime_dir / STORE
+    stats = []
+    for candidate in (base, base.with_name(base.name + '-wal')):
+        try:
+            st = candidate.stat()
+            stats.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            stats.append(None)
+    return (tuple(stats), window_anchor(conversation_id), _write_gen)
 
 
 async def start() -> None:
@@ -101,7 +175,20 @@ async def start() -> None:
     if _service is not None:
         return
     from ...config import CONFIG
-    _service = _windowed_store(str(CONFIG.runtime_dir / STORE))
+    store_path = CONFIG.runtime_dir / STORE
+    if store_path.exists():
+        def ensure_index():
+            with sqlite3.connect(str(store_path)) as db:
+                has_events = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'"
+                ).fetchone()
+                if has_events:
+                    db.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_events_session_ts "
+                        "ON events(app_name, user_id, session_id, timestamp)"
+                    )
+        await asyncio.to_thread(ensure_index)
+    _service = _windowed_store(str(store_path))
 
 
 async def stop() -> None:
@@ -109,11 +196,13 @@ async def stop() -> None:
     _service = None
     _floors.clear()
     _views.clear()
+    _view_stamps.clear()
 
 
 async def close(conversation_id: str) -> None:
     """New Conversation: drop the cached view; the store keeps the rotated log."""
     _views.pop(conversation_id, None)
+    _view_stamps.pop(conversation_id, None)
 
 
 def part(text: str, source: str, **meta) -> types.Part:
@@ -207,11 +296,17 @@ def publish(session) -> dict:
 
 
 async def refresh(conversation_id: str) -> dict | None:
+    stamp = _store_stamp(conversation_id)
+    if _view_stamps.get(conversation_id) == stamp and conversation_id in _views:
+        return _views[conversation_id]
     session = await service().get_session(app_name=APP, user_id=user_id(conversation_id), session_id=conversation_id)
     if session is None:
         _views.pop(conversation_id, None)
+        _view_stamps.pop(conversation_id, None)
         return None
-    return publish(session)
+    published = publish(session)
+    _view_stamps[conversation_id] = _store_stamp(conversation_id)
+    return published
 
 
 async def reconcile(conversation) -> None:
@@ -270,6 +365,13 @@ async def open_session(conversation_id: str, turn_id: str | None):
                           else current['sequence'])
         turns = [turn for turn in turns if turn['sequence'] >= floor_sequence]
     known = known_turns(session)
+    if known and await window_floor(conversation_id) is None:
+        # When an unanchored log loaded only its bounded recent tail, earlier
+        # ledger turns already exist before the cutoff and must not be re-seeded.
+        first_known = next((i for i, turn in enumerate(turns)
+                            if turn['role'] == 'user' and turn['id'] in known), None)
+        if first_known:
+            turns = turns[first_known:]
     replies = {turn['reply_to']: turn for turn in turns if turn['role'] == 'assistant'}
     for turn in turns:
         if turn['role'] != 'user' or turn['id'] in known:

@@ -4,7 +4,7 @@ title: Archive
 obsidience:
   assignee: '[[Agents/Alexandria/Alexandria]]'
   model: auto
-  reasoning_effort: xhigh
+  reasoning_effort: medium
   runbook: '[[Runbooks/archive]]'
   enabled: true
   triggers:

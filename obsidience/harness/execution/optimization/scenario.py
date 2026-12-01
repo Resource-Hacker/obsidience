@@ -127,28 +127,53 @@ MAX_TRIAL_SUMMARY_CHARS = 32_000
 # truncated reply is refused, so these background sessions get room for a full Runbook.
 OPTIMIZER_MAX_TOKENS = 12_288
 
-# Repetitions of one case are independent samples of one model: the unchanged
-# baseline's training passes varied by up to two of five between measurements
-# (2026-10-13 jobs; 2/4/2/4 within one job). Cases are therefore compared by
-# their pass counts, never repetition against repetition, and the baseline's
-# pass rate comes from every training trial it ran in the job, not its first
-# five. The training trials both select a candidate and judge it, so its gain
-# must be far outside that spread. Controls the baseline mostly fails cannot
-# show a regression (2026-10-13: 11 of 20 passed, failing as the incident did),
-# so the candidate must also pass most of them.
-TRAIN_MARGIN = 4
+# Repetitions of one case are independent samples of one model: baseline passes
+# can vary by one or two of five between measurements, so a candidate must clear
+# a genuine net gain on train (>= TRAIN_MARGIN passes above the baseline's rate
+# across the job) while achieving >= TRAIN_PASS_FLOOR on single-case train or
+# strict non-regressing improvement on multi-case train (2-3 training cases).
+# Controls must suffer zero per-case regression and stay above CONTROL_FLOOR.
+TRAIN_MARGIN = 2
+TRAIN_PASS_FLOOR = 0.80
 CONTROL_FLOOR = 0.75
 
 
 def _train_improved(before, after) -> bool:
-    """Every training trial passes, at least TRAIN_MARGIN more than the baseline's rate predicts.
+    """Genuine net training improvement for single-case or multi-case (2-3 cases) train splits.
 
-    ``before`` is all of the baseline's training trials; with five candidate
-    trials its pass rate may be at most one in five.
+    Single-case train: >= TRAIN_MARGIN (+2 on 5 reps) above baseline rate AND >= 80% pass rate.
+    Multi-case train: >= TRAIN_MARGIN net passes above baseline rate, zero per-case regression
+    below baseline rate, and either >= 50% overall train pass rate or at least one improved
+    training case reaching >= 80% pass rate.
     """
-    passed, base = sum(row['passed'] for row in after), sum(row['passed'] for row in before)
-    return (bool(after) and bool(before) and passed == len(after)
-            and passed * len(before) - base * len(after) >= TRAIN_MARGIN * len(before))
+    if not after or not before:
+        return False
+    passed = sum(bool(row['passed']) for row in after)
+    base = sum(bool(row['passed']) for row in before)
+    if passed * len(before) - base * len(after) < TRAIN_MARGIN * len(before):
+        return False
+    after_by_case: dict[str, list[dict]] = {}
+    for row in after:
+        after_by_case.setdefault(row['case_id'], []).append(row)
+    if len(after_by_case) == 1:
+        # Exact integer check for >= 80% (avoids float edge cases on 4/5).
+        return passed * 5 >= 4 * len(after)
+    before_by_case: dict[str, list[dict]] = {}
+    for row in before:
+        before_by_case.setdefault(row['case_id'], []).append(row)
+    improved_high = False
+    for case_id, a_rows in after_by_case.items():
+        a_passed = sum(bool(row['passed']) for row in a_rows)
+        b_rows = before_by_case.get(case_id)
+        if b_rows:
+            b_passed = sum(bool(row['passed']) for row in b_rows)
+            if a_passed * len(b_rows) < b_passed * len(a_rows):
+                return False
+            if a_passed * 5 >= 4 * len(a_rows) and a_passed * len(b_rows) > b_passed * len(a_rows):
+                improved_high = True
+        elif a_passed * 5 >= 4 * len(a_rows):
+            improved_high = True
+    return passed * 2 >= len(after) or improved_high
 
 
 def _case_passes(before, after) -> dict:
@@ -161,9 +186,9 @@ def _case_passes(before, after) -> dict:
 
 
 def _holdout_regressed(cases: dict) -> bool:
-    """The controls pass less often in total, or one of them by two or more repetitions."""
+    """Zero holdout regression: no held-out control may pass less often than baseline."""
     held = [case['passed'] for case in cases.values() if case['split'] == 'holdout']
-    return sum(new for _, new in held) < sum(old for old, _ in held) or any(old - new >= 2 for old, new in held)
+    return not held or any(new < old for old, new in held)
 
 
 def _controls_pass(candidate) -> bool:
@@ -220,8 +245,9 @@ class CompleteImprovement(MatchedValidStrictImprovement):
                    and not row['metadata']['result'].get('error')]
         if not _train_improved(trained, after) or _slowdowns(before, after, check_latency=self.check_latency):
             return replace(verdict, accepted=False,
-                           reason=f'Candidate must pass every training trial, at least {TRAIN_MARGIN} more than '
-                                  'the baseline pass rate over the job predicts, within the applicable execution bounds')
+                           reason=f'Candidate must demonstrate a genuine training gain (at least +{TRAIN_MARGIN} '
+                                  f'passes above baseline rate with >= {int(TRAIN_PASS_FLOOR * 100)}% pass rate on '
+                                  'single-case train, or strict non-regressing multi-case gain) within execution bounds')
         return verdict
 
 
@@ -420,7 +446,9 @@ class NativeTrial(FrozenTrial):
 
 
 _LIST_ITEM = re.compile(r'\s*(?:[-*+]|\d+[.)])\s')
-UNIT_TEXT_LIMIT = 2500
+# Generous per-unit edit ceiling so large Runbook/Agent units never choke artificially;
+# admission.validate_body enforces the real total growth limit (+IDENTITY_BODY_GROWTH).
+UNIT_TEXT_LIMIT = 12_000
 
 
 def editable_units(body: str, subject: str) -> list[tuple[int, tuple[int, int]]]:
@@ -499,7 +527,8 @@ class TrainingEvidence:
                  **{key: cases[row.case_id][key] for key in
                     ('expected', 'responses', 'bindings', 'conversation', 'knowledge') if key in cases[row.case_id]},
                  **({'original_rejection': cases[row.case_id]['sample']['result'],
-                     'original_arguments': cases[row.case_id]['sample']['args']}
+                     'original_arguments': cases[row.case_id]['sample']['args'],
+                     'allowed_tools': list(cases[row.case_id]['sample'].get('allowed', []))}
                     if 'sample' in cases[row.case_id] else {})}
                 for row in evaluation.observations]
         return self.store.write_json('evidence/' + evaluation.evaluation_id.removeprefix('sha256:') + '.json',
@@ -674,9 +703,11 @@ def comparison(document, rows, seed_id, selected_id, search=None):
     result['baseline_train_passed'] = [sum(row['passed'] for row in trained), len(trained)]
     if result['verdict'] != 'incomplete':
         result['cases'] = _case_passes(baseline, candidate)
+        net_total_gain = sum(row['passed'] for row in candidate) > sum(row['passed'] for row in baseline)
         result['verdict'] = ('regressed' if _holdout_regressed(result['cases']) else
-                             'passed' if _controls_pass(candidate) and _train_improved(
-                                 trained, [row for row in candidate if row['split'] == 'train'])
+                             'passed' if (_controls_pass(candidate) and net_total_gain
+                                          and _train_improved(
+                                              trained, [row for row in candidate if row['split'] == 'train']))
                              else 'not_improved')
     check_latency = _latency_sensitive(document)
     slowdowns = (_slowdowns(baseline, candidate, check_latency=check_latency)

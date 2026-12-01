@@ -66,14 +66,58 @@ MENTAL_MODEL_TRIGGER = {"mode": "full", "refresh_after_consolidation": True,
                         "min_refresh_interval_seconds": 6 * 3600}
 
 
+def _parse_iso(stamp) -> float | None:
+    if not stamp:
+        return None
+    try:
+        return datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _max_iso(values) -> str | None:
+    best_ts, best_raw = None, None
+    for value in values:
+        ts = _parse_iso(value)
+        if ts is not None and (best_ts is None or ts > best_ts):
+            best_ts, best_raw = ts, str(value)
+    return best_raw
+
+
+_FOLLOWUP_WORDS = frozenset({
+    "it", "its", "that", "this", "these", "those", "them", "they", "their", "theirs",
+    "he", "him", "his", "she", "her", "hers", "one", "ones",
+    "again", "also", "more", "else", "why", "same", "there", "then",
+    "too", "either", "neither", "instead", "still", "another",
+})
+_FOLLOWUP_PHRASES = (
+    "how about", "what about", "and what", "what if", "go on", "tell me more",
+)
+_CONTEXTUAL_RECALL_SHORT_WORDS = 8
+_CONTEXTUAL_RECALL_RECENT_SECONDS = 120.0
+
+
+def _needs_contextual_recall(query: str, previous: str,
+                             previous_age_seconds: float | None = None) -> bool:
+    """Whether to issue a 2nd contextual (query + previous) recall request."""
+    if not previous or not previous.strip():
+        return False
+    if previous_age_seconds is not None and previous_age_seconds <= _CONTEXTUAL_RECALL_RECENT_SECONDS:
+        return True
+    tokens = re.findall(r"[a-z0-9']+", query.casefold())
+    if len(tokens) <= _CONTEXTUAL_RECALL_SHORT_WORDS:
+        return True
+    stems = {tok.split("'", 1)[0] for tok in tokens}
+    if stems & _FOLLOWUP_WORDS:
+        return True
+    normalized = " ".join(tokens)
+    return any(phrase in normalized for phrase in _FOLLOWUP_PHRASES)
+
+
 def _recent(stamp, seconds=86400):
     """Whether an ISO-8601 failure time lies within the last day (unknown counts as recent)."""
-    if not stamp:
-        return True
-    try:
-        return time.time() - datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp() < seconds
-    except ValueError:
-        return True
+    ts = _parse_iso(stamp)
+    return True if ts is None else time.time() - ts < seconds
 
 
 def model_source_ref(bank, identifier, version):
@@ -190,6 +234,7 @@ class Hindsight:
         # Scoped banks (bank -> scope); self.banks still maps them to their owning Agent.
         self.scopes = {}
         self.records = {}
+        self.record_watermarks = {}
         self.error = ""
         self.updated_at = None
         self.dirty = set()
@@ -221,6 +266,11 @@ class Hindsight:
     @property
     def enabled(self):
         return bool(CONFIG.extras.get("memory", {}).get("hindsight_url"))
+
+    @property
+    def memory_summary_enabled(self):
+        return (getattr(CONFIG, "memory_summary", True) is not False
+                and CONFIG.extras.get("memory_summary", True) is not False)
 
     @property
     def processing_paused(self):
@@ -375,7 +425,7 @@ class Hindsight:
         # Context is outside the stable content/metadata identity. Add attribution
         # only for new deliveries; acknowledged and queued retries returned above.
         context = NOTICE
-        speaker = {"codex": "Codex", "claude-code": "Claude Code"}.get(source)
+        speaker = {"codex": "Codex", "claude-code": "Claude Code", "antigravity": "Antigravity"}.get(source)
         if speaker:
             context += (f" This is a completed turn from the external {speaker} coding assistant. "
                         "The 'Owner request' is the owner's speech; the 'Agent's accepted public report' "
@@ -613,13 +663,14 @@ class Hindsight:
                     self.dirty.discard(bank)
                 if self.models_due:
                     self.models_due = False
-                    try:
-                        await self._mental_models()
-                        self.model_error = ""
-                    except Exception as exc:
-                        # Delivery, recall and the memory graph do not depend on pages.
-                        self.model_error = f"Hindsight mental models unavailable ({type(exc).__name__})"
-                        LOG.warning(self.model_error)
+                    if self.memory_summary_enabled:
+                        try:
+                            await self._mental_models()
+                            self.model_error = ""
+                        except Exception as exc:
+                            # Delivery, recall and the memory graph do not depend on pages.
+                            self.model_error = f"Hindsight mental models unavailable ({type(exc).__name__})"
+                            LOG.warning(self.model_error)
                 recovered = bool(self.error)
                 self.error = ""
                 if recovered:
@@ -647,19 +698,50 @@ class Hindsight:
         self.dirty.add(bank)
         self.wake.set()
 
-    async def refresh(self, bank):
+    async def _list_memories(self, bank, **params):
         records = []
         while True:
-            page = await self.api("GET", bank + "/memories/list", params={"limit": 1000, "offset": len(records)})
+            page = await self.api("GET", bank + "/memories/list", params={
+                "limit": 1000, "offset": len(records), **params})
             records.extend(page["items"])
             if len(records) >= page["total"]:
                 break
             if not page["items"]:
                 raise RuntimeError("Hindsight memory pagination did not advance")
+        return records
+
+    async def refresh(self, bank):
         initialized = bank in self.records
         previous = self.records.get(bank, {})
-        self.records[bank] = {str(row["id"]): row for row in records}
-        await self._failed_operations(bank)
+        watermark = self.record_watermarks.get(bank)
+        stats = await self.api("GET", bank + "/stats")
+        total_nodes = stats.get("total_nodes")
+        last_write = stats.get("last_memory_write_at")
+        if initialized and watermark is not None:
+            # Incremental delta on Hindsight's (bank_id, updated_at) index instead
+            # of paginating the whole bank on every retain/consolidation webhook.
+            delta = await self._list_memories(bank, time_field="updated_at", start_date=watermark)
+            updated = dict(previous)
+            for row in delta:
+                updated[str(row["id"])] = row
+            if isinstance(total_nodes, int) and total_nodes < len(previous):
+                # Live count shrank (retire/delete): reconcile the full bank once.
+                records = await self._list_memories(bank)
+                self.records[bank] = {str(row["id"]): row for row in records}
+                delta = records
+            else:
+                self.records[bank] = updated
+            self.record_watermarks[bank] = _max_iso(
+                (watermark, last_write, *(row.get("updated_at") for row in delta))
+            )
+        else:
+            records = await self._list_memories(bank)
+            self.records[bank] = {str(row["id"]): row for row in records}
+            self.record_watermarks[bank] = _max_iso(
+                (last_write, *(row.get("updated_at") for row in records))
+            )
+            delta = records
+        await self._failed_operations(bank, stats=stats)
         from ..execution.scheduler import wake_scheduler
         wake_scheduler()
         self.updated_at = datetime.now(timezone.utc).isoformat()
@@ -667,7 +749,7 @@ class Hindsight:
         if initialized:
             for kind, label, types in (("consolidate", "Observations consolidated", {"observation"}),
                                        ("retain", "Memories retained", {"world", "experience"})):
-                changed = [memory_ref(bank, r["id"]) for r in records if r.get("fact_type") in types
+                changed = [memory_ref(bank, r["id"]) for r in delta if r.get("fact_type") in types
                            and any(r.get(k) != previous.get(str(r["id"]), {}).get(k) for k in ("text", "tags", "state"))]
                 if changed:
                     activity.emit_operation(kind, "completed", changed, label=label,
@@ -677,7 +759,7 @@ class Hindsight:
                 activity.emit_operation("retire", "completed", removed, label="Memory records retired",
                                         refresh=True, graph_id="memory:" + bank)
 
-    async def _failed_operations(self, bank):
+    async def _failed_operations(self, bank, *, stats=None):
         rows = []
         while True:
             page = await self.api("GET", bank + "/operations", params={
@@ -695,7 +777,8 @@ class Hindsight:
             if not items:
                 raise RuntimeError("Hindsight operation pagination did not advance")
         self.failures[bank] = rows
-        stats = await self.api("GET", bank + "/stats")
+        if stats is None:
+            stats = await self.api("GET", bank + "/stats")
         self.bank_status[bank] = {key: stats.get(key) for key in
                                  ("operations_by_status", "pending_consolidation", "failed_consolidation")}
         failed = []
@@ -732,9 +815,12 @@ class Hindsight:
                     raise RuntimeError("Hindsight backend is unhealthy")
                 await asyncio.gather(*(self._failed_operations(b) for b in tuple(self.banks)))
             # Mental-model refreshes have no webhook. The same rate-limited tick
-            # lets the delivery task notice a new page version.
-            self.models_due = True
-            self.wake.set()
+            # lets the delivery task notice a new page version when enabled.
+            if self.memory_summary_enabled:
+                self.models_due = True
+                self.wake.set()
+            elif self.extraction_checks:
+                self.wake.set()
             if self.error:
                 self.dirty.update(self.banks)
                 self.wake.set()
@@ -759,8 +845,10 @@ class Hindsight:
             "SELECT 1 FROM task_activations WHERE task_ref=? AND json_extract(state,'$.status')='review' "
             "AND json_extract(state,'$.params.event')=? LIMIT 1", (CURATE, EVENT)))
 
-    async def _mental_models(self):
+    async def _mental_models(self, *, force: bool = False):
         """Provision the Executive mental models; hand each new page version to Curate once."""
+        if not force and not self.memory_summary_enabled:
+            return
         bank = next((b for b, ref in self.banks.items() if ref == EXECUTIVE), None)
         if bank is None or self.curation_paused:
             return
@@ -800,13 +888,15 @@ class Hindsight:
                 return  # Scheduler rejection never acknowledges a page version.
             self.model_seen[(bank, identifier)] = model.get("last_refreshed_at")
 
-    async def _digest_missing_pages(self, bank):
+    async def _digest_missing_pages(self, bank, *, force: bool = False):
         """Build a recall digest for each page that has no content (no LLM call).
 
         Free models can fail reflect's tool protocol; consolidated observations
         still exist. A digest is rebuilt at most hourly and replaced only when its
         text changes, so the cached prompt section stays stable.
         """
+        if not force and not self.memory_summary_enabled:
+            return
         now = time.time()
         for identifier, name, query in MENTAL_MODELS:
             page = self.model_pages.get((bank, identifier))
@@ -895,10 +985,12 @@ class Hindsight:
         return True
 
     async def recall(self, agent_ref, query, previous="", *, timeout=0.75, budget="low", speculative=False,
-                     scope=""):
-        """previous: the owner request this one follows. It is recalled joined
-        with the query in a second, concurrent request, so a follow-up finds its
-        subject without the earlier topic displacing the query's own memories.
+                     scope="", previous_age_seconds: float | None = None):
+        """previous: the owner request this one follows. When the utterance is short,
+        carries follow-up/anaphoric cues, or follows a recent turn, it is recalled
+        joined with the query in a second concurrent request so a follow-up finds its
+        subject without displacing the query's own memories. Standalone requests fire
+        a single recall.
         speculative: a provisional speech-preparation recall. Its result is
         never supplied to a model turn, so it lights no graph activity and stays
         out of the recall health statistics.
@@ -924,7 +1016,8 @@ class Hindsight:
         body = {"budget": budget, "max_tokens": max_tokens,
                 "query_timestamp": datetime.now().astimezone().isoformat(),
                 "include": {"entities": None, "source_facts": {"max_tokens": 0}}}
-        queries = [query[:3000]] + ([f"{query}\n{previous}"[:3000]] if previous else [])
+        contextual = _needs_contextual_recall(query, previous, previous_age_seconds)
+        queries = [query[:3000]] + ([f"{query}\n{previous}"[:3000]] if contextual else [])
         try:
             requests = [asyncio.create_task(self.api(
                 "POST", bank + "/memories/recall", json={**body, "query": text})) for text in queries]

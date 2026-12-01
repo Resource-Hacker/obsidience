@@ -4,7 +4,7 @@ title: Repair
 obsidience:
   assignee: '[[Agents/Heimdall/Heimdall]]'
   model: auto
-  reasoning_effort: xhigh
+  reasoning_effort: medium
   runbook: '[[Runbooks/repair]]'
   taxonomy_path: harness/repair
   triggers:

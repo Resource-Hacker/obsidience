@@ -24,9 +24,11 @@ ARTICLE_TYPES = frozenset({"knowledge", "task", "runbook", "skill", "tool", "age
 TASK_RUNTIME_FIELDS = frozenset({
     "status", "params", "event_queue", "status_updated", "triggered_at", "activation_id",
     "last_run", "summary", "blocked_reason", "generated_runbook",
+    "publication_disposition", "_queue_ids",
 })
 # Only known application fields move between the flat runtime view and the
 # namespace. Unknown fields retain their original root/namespace placement.
+# Note: ``superseded_by`` is a standard OKF v0.3 root lifecycle field (SPEC 5.4).
 OBSIDIENCE_FIELDS = frozenset({
     "knowledge", "exclude_knowledge", "required_context", "relations", "context_role",
     "operation_tools", "runtime_sections", "requires",
@@ -43,7 +45,7 @@ OBSIDIENCE_FIELDS = frozenset({
     "schedule", "skills", "source", "source_archive", "source_archive_sha256",
     "source_archived_at", "source_article_sha256", "source_conversation_id",
     "source_trees", "source_turn_id", "subrunbooks", "subskills", "subtasks",
-    "subtools", "superseded_by", "target", "task", "tasks", "taxonomy_path",
+    "subtools", "target", "task", "tasks", "taxonomy_path",
     "temporary", "through_sequence", "tool", "tools", "transient", "triggers", "trust",
 }) | TASK_RUNTIME_FIELDS
 
@@ -75,6 +77,12 @@ def decode_metadata(raw: Mapping[str, Any]) -> dict[str, Any]:
             if "article_status" in meta and meta["article_status"] != status:
                 raise ValueError("Conflicting status and article_status")
             meta["article_status"] = status
+    # Legacy v0.2 archived notes may carry obsidience.superseded_by; accept on read.
+    if "superseded_by" in namespace:
+        value = namespace.pop("superseded_by")
+        if "superseded_by" in meta and meta["superseded_by"] != value:
+            raise ValueError("Conflicting root and obsidience.superseded_by")
+        meta["superseded_by"] = value
     for key in list(namespace):
         if key not in OBSIDIENCE_FIELDS:
             continue
@@ -168,8 +176,8 @@ def validate_profile(raw: Mapping[str, Any], path: str | Path | None = None) -> 
     for key in ("kind", "article_status"):
         if key in raw:
             errors.append(f"{key} is an internal alias, not canonical OKF metadata")
-    for key in ("title", "description", "resource"):
-        if key in raw and not isinstance(raw[key], str):
+    for key in ("title", "description", "resource", "superseded_by"):
+        if key in raw and raw[key] is not None and not isinstance(raw[key], str):
             errors.append(f"{key} must be a string")
     if "tags" in raw and (not isinstance(raw["tags"], list)
                           or any(not isinstance(tag, str) for tag in raw["tags"])):
@@ -221,6 +229,9 @@ def validate_profile(raw: Mapping[str, Any], path: str | Path | None = None) -> 
         if kind == "task":
             for key in sorted(TASK_RUNTIME_FIELDS & namespace.keys()):
                 errors.append(f"obsidience.{key} is Task execution state, not Article metadata")
+    if kind == "task":
+        for key in sorted((TASK_RUNTIME_FIELDS - {"status"}) & raw.keys()):
+            errors.append(f"{key} is Task execution state, not Article metadata")
         if kind == "agent":
             for key in ("tools", "runbook", "runbooks"):
                 if key in namespace:

@@ -40,6 +40,17 @@ MODEL_HASHES = {
 }
 PERSON_HASH = "a77dd863933f184a19e84361c64b788228a7c7dacc2c78939239a96ad3efca3b"
 WIDTH, HEIGHT = 1280, 720
+DETECT_WIDTH, DETECT_HEIGHT = 640, 360
+DETECT_SCALE = 2.0
+MOTION_WIDTH, MOTION_HEIGHT = 160, 90
+MOTION_MEAN_THRESHOLD = 1.8
+MOTION_PIXEL_DIFF = 14
+MOTION_CHANGED_FRACTION = 0.008
+IDLE_INFER_INTERVAL_S = 0.95
+SFACE_REVERIFY_INTERVAL_S = 0.95
+PERSON_ACTIVE_INTERVAL_S = 0.65
+PERSON_IDLE_INTERVAL_S = 1.0
+MOTOR_PARKED_HEARTBEAT_S = 1.5
 VISION_KEYS = ("detector_model", "recognizer_model", "person_model", "person_module",
                "template_path", "frame_max_age_s", "native_capture_timestamps")
 VISION_FAILURES = {"camera_capture_ended", "camera_capture_error",
@@ -74,6 +85,7 @@ class Tracker:
         self._send_lock = threading.Lock()
         self._frame_lock = threading.Lock()
         self._frame_ready = threading.Condition(self._lock)
+        self._motor_wake = threading.Condition(self._lock)
         self._stop = threading.Event()
         self._stop.set()
         self._threads = []
@@ -85,6 +97,7 @@ class Tracker:
         self._observed_mono = None
         self._enroll_requests = self._enroll_ack = 0
         self._child_enrolling = False
+        self._child_active = False
         self._generation = 0
         self._look = None
         self._measurement_hold = None
@@ -116,6 +129,7 @@ class Tracker:
             self._frame_reply = None
             self._enroll_requests = self._enroll_ack = 0
             self._child_enrolling = False
+            self._child_active = False
             self._lost_since = time.monotonic()
             self._last_message = self._lost_since
             self._home_verified = False
@@ -135,15 +149,18 @@ class Tracker:
         # Optional measurement metadata only; receipt/freshness clocks below
         # remain authoritative for the existing camera lifecycle and steering.
         # Opt-in: camera-owner/settings.json -> native_capture_timestamps: true.
+        # Keep V4L2 MJPG input at 15 fps (lowest camera rate) and decimate to 5 fps
+        # with framestep=3 so original V4L2 PTS values stay intact for showinfo.
         native_timestamps = config.get("native_capture_timestamps") is True
+        vf = ("framestep=3,scale=1280:720,showinfo=checksum=0"
+              if native_timestamps else "framestep=3,scale=1280:720")
         command = [str(config.get("ffmpeg_path", "ffmpeg")), "-nostdin", "-hide_banner",
                    "-loglevel", "info" if native_timestamps else "error",
                    *(["-nostats"] if native_timestamps else []), "-fflags", "+discardcorrupt", "-err_detect", "explode", "-f", "v4l2",
                    "-input_format", "mjpeg", "-video_size", "1280x720", "-framerate", "15",
                    "-threads", "1", *(["-copyts", "-timestamps", "default"] if native_timestamps else []),
-                   "-i", str(device), "-an", "-sn", "-vf",
-                   "scale=1280:720,showinfo=checksum=0" if native_timestamps else "scale=1280:720",
-                   *(["-fps_mode", "passthrough"] if native_timestamps else []),
+                   "-i", str(device), "-an", "-sn", "-vf", vf,
+                   "-fps_mode", "passthrough",
                    "-threads", "1", "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"]
         try:
             with self._lock:
@@ -197,6 +214,17 @@ class Tracker:
         with self._send_lock:
             self._connection.send_bytes(json.dumps(message, separators=(",", ":")).encode())
 
+    def _notify_child_active(self, active):
+        active = bool(active)
+        with self._lock:
+            if self._stop.is_set() or self._connection is None or self._child_active == active:
+                return
+            self._child_active = active
+        try:
+            self._send({"op": "active", "active": active})
+        except (OSError, ValueError):
+            pass
+
     def _reply(self, generation, expected, timeout):
         """One startup reply before the result reader owns the connection."""
         try:
@@ -238,6 +266,7 @@ class Tracker:
             self._desired_motion = None
             self._clear_look()
             self._frame_ready.notify_all()
+            self._motor_wake.notify_all()
             if self._helper is not None and self._helper.poll() is None:
                 try:
                     self._helper.terminate()
@@ -329,6 +358,8 @@ class Tracker:
             else:
                 self._desired_motion = None
             self._status["motion_reason"] = "holding" if self._desired_motion is None else self._desired_motion["reason"]
+            if self._desired_motion is not None or self._look is not None:
+                self._motor_wake.notify_all()
 
     def frame(self, *, latest=False):
         """Fetch one bounded frame from the child on demand."""
@@ -388,6 +419,7 @@ class Tracker:
             self._clear_look()
             self._status["enrollment"] = {"state": "sampling", "samples": 0, "required": 20,
                                           "deadline_s": 40, "last_rejection": None}
+            self._motor_wake.notify_all()
         try:
             self._send({"op": "enroll"})
         except (OSError, ValueError) as error:
@@ -404,6 +436,7 @@ class Tracker:
             token = next(_LOOK_IDS)
             self._measurement_hold = (token, time.monotonic() + 155)
             self._desired_motion = None
+            self._motor_wake.notify_all()
             return token
 
     def end_measurement_hold(self, token):
@@ -411,6 +444,7 @@ class Tracker:
             if self._measurement_hold is not None and self._measurement_hold[0] == token:
                 self._measurement_hold = None
                 self._desired_motion = None  # Await a fresh ordinary tracking decision.
+                self._motor_wake.notify_all()
 
     def begin_look(self, direction):
         """Turn one step toward a picture direction; the motor loop settles,
@@ -442,15 +476,23 @@ class Tracker:
                 "deadline": time.monotonic()+8, "settled_mono": None, "still": 0, "pose": None}
             self._home_verified = False
             self._steer_look()
-            return self._look["id"]
+            self._motor_wake.notify_all()
+            look_id = self._look["id"]
+        self._notify_child_active(True)
+        return look_id
 
     def end_look(self, look_id):
         """Start that look's return now; its own deadlines do so otherwise."""
+        woke = False
         with self._lock:
             look = self._look
             if look is not None and look["id"] == look_id and look["phase"] != "returning":
                 look.update(phase="returning", deadline=time.monotonic()+8)
                 self._steer_look()
+                self._motor_wake.notify_all()
+                woke = True
+        if woke:
+            self._notify_child_active(True)
 
     def _steer_look(self):
         """Publish the look and make it the desired motion; lock held."""
@@ -666,6 +708,8 @@ class Tracker:
                             with self._lock:
                                 if self._desired_motion is motion:
                                     self._home_verified = True
+                                    self._desired_motion = None
+                                    self._status["motion_reason"] = "holding"
                             wanted = (0.,0.)
                     elif fresh and motion["reason"] == "look":
                         # The return_home law, toward the look's goal or origin.
@@ -683,12 +727,33 @@ class Tracker:
                         velocity = (0.,0.)
                     with self._lock:
                         self._status["motor_state"] = reason
-                    if self._gimbal(generation,velocity=velocity,motion=motion if fresh else None) is None:
-                        # A target replaced between compute and dispatch is cancelled;
-                        # stop it explicitly instead of letting the previous speed persist.
-                        if self._current(generation):
-                            self._gimbal(generation,velocity=(0.,0.))
-                self._stop.wait(max(0,.2-(time.monotonic()-tick)))
+                        need_speed = any(velocity) or any(self._velocity)
+                    if need_speed:
+                        if self._gimbal(generation,velocity=velocity,motion=motion if fresh else None) is None:
+                            # A target replaced between compute and dispatch is cancelled;
+                            # stop it explicitly instead of letting the previous speed persist.
+                            if self._current(generation):
+                                self._gimbal(generation,velocity=(0.,0.))
+                with self._lock:
+                    want_child_active = (
+                        self._look is not None
+                        or (self._desired_motion is not None
+                            and self._desired_motion["reason"] in ("return_home", "look"))
+                    )
+                self._notify_child_active(want_child_active)
+                with self._lock:
+                    parked = (
+                        self._home_verified
+                        and self._desired_motion is None
+                        and self._look is None
+                        and self._measurement_hold is None
+                        and not any(self._velocity)
+                        and not any(self._motion_watch)
+                        and not self._enrolling()
+                    )
+                    timeout = MOTOR_PARKED_HEARTBEAT_S if parked else max(0.0, .2-(time.monotonic()-tick))
+                    if self._current(generation) and timeout > 0:
+                        self._motor_wake.wait(timeout)
         except Exception:
             logging.exception("Camera velocity control failed")
             self._fail(generation,"camera_motor_control_error")
@@ -710,6 +775,7 @@ class Tracker:
                 self._child_enrolling = False
                 self._enroll_ack = self._enroll_requests
             self._frame_ready.notify_all()
+            self._motor_wake.notify_all()
             if helper is not None and helper.poll() is None:
                 try:
                     helper.terminate()
@@ -752,6 +818,7 @@ class _Vision:
         self._capture = None
         self._threads = []
         self._timestamp_condition = threading.Condition(self._lock)
+        self._frame_cond = threading.Condition(self._lock)
         self._timestamp_pts = {}
         self._timestamp_base = None
         self._timestamp_next = self._timestamp_floor = 0
@@ -763,7 +830,7 @@ class _Vision:
                 raise ValueError("camera_model_checksum_mismatch")
         cv2.setNumThreads(1)
         self._detector = cv2.FaceDetectorYN.create(
-            str(config["detector_model"]), "", (WIDTH, HEIGHT), .9, .3, 5000,
+            str(config["detector_model"]), "", (DETECT_WIDTH, DETECT_HEIGHT), .9, .3, 5000,
             cv2.dnn.DNN_BACKEND_OPENCV, cv2.dnn.DNN_TARGET_CPU)
         self._recognizer = cv2.FaceRecognizerSF.create(
             str(config["recognizer_model"]), "", cv2.dnn.DNN_BACKEND_OPENCV,
@@ -795,6 +862,19 @@ class _Vision:
         self._framing_anchor = None
         self._started_mono = time.monotonic()
         self._last_sequence = 0
+        self._last_inferred_sequence = 0
+        self._external_active = False
+        self._motion_ref_gray = None
+        self._last_full_infer = 0.0
+        self._settled = False
+        self._centered_streak = 0
+        self._absent_since = None
+        self._last_sface_mono = None
+        self._last_sface_face = None
+        self._last_verified_face = None
+        self._last_owner_score = None
+        self._last_person_infer = 0.0
+        self._cached_bodies = []
         self._running = False
         self._status = {"enrolled": bool(self._templates), "frames": 0, "inferences": 0,
                         "face_count": 0, "owner_score": None, "target_center": None,
@@ -849,6 +929,7 @@ class _Vision:
             self._stop.set()
             self._latest = None
             self._observed = None
+            self._frame_cond.notify_all()
             if self._capture is not None and self._capture.poll() is None:
                 try:
                     self._capture.terminate()
@@ -860,7 +941,7 @@ class _Vision:
             pass
 
     def _timestamp_line(self, line):
-        # Our graph has one scale followed by one showinfo filter. Never parse
+        # Our graph has framestep -> scale -> showinfo. Never parse
         # paths, SEI payloads or unrelated stderr as timing metadata.
         match = re.match(rb"^\[Parsed_showinfo_[0-9]+ @ [^\]]{1,64}\] (.*)$", line)
         if not match:
@@ -948,13 +1029,15 @@ class _Vision:
         index = 0
         try:
             while self._current():
-                payload = bytearray()
-                while len(payload) < size:
-                    chunk = process.stdout.read(size - len(payload))
-                    if not chunk:
+                payload = bytearray(size)
+                view = memoryview(payload)
+                got = 0
+                while got < size:
+                    read = process.stdout.readinto(view[got:])
+                    if not read:
                         self._fail("camera_capture_ended")
                         return
-                    payload.extend(chunk)
+                    got += read
                 image = np.frombuffer(payload, dtype=np.uint8).reshape(HEIGHT, WIDTH, 3)
                 now, unix_ns = time.monotonic(), time.time_ns()
                 capture_metadata = self._capture_metadata(index, time.monotonic_ns())
@@ -966,6 +1049,7 @@ class _Vision:
                     sequence = self._status["frames"]
                     self._latest = (image, unix_ns, now, sequence, capture_metadata)
                     self._running = True
+                    self._frame_cond.notify_all()
         except (OSError, ValueError):
             self._fail("camera_capture_error")
 
@@ -997,6 +1081,14 @@ class _Vision:
             message["decision"] = decision
         return message
 
+    def set_external_active(self, active):
+        with self._lock:
+            self._external_active = bool(active)
+            if self._external_active:
+                self._settled = False
+                self._centered_streak = 0
+            self._frame_cond.notify_all()
+
     def begin_enrollment(self):
         with self._lock:
             self._enroll_ack += 1
@@ -1009,8 +1101,18 @@ class _Vision:
                 self._body_id = None
                 self._framing_anchor = None
                 self._observed = None
+                self._settled = False
+                self._centered_streak = 0
+                self._absent_since = None
+                self._motion_ref_gray = None
+                self._last_sface_mono = None
+                self._last_sface_face = None
+                self._last_verified_face = None
+                self._last_owner_score = None
+                self._cached_bodies = []
                 self._status["enrollment"] = {"state": "sampling", "samples": 0, "required": 20,
                                               "deadline_s": 40, "last_rejection": None}
+                self._frame_cond.notify_all()
             message = self._message()
         self._send(message)
 
@@ -1088,14 +1190,58 @@ class _Vision:
                 if temporary is not None:
                     Path(temporary).unlink(missing_ok=True)
 
-    def _bodies(self, image, now):
+    @staticmethod
+    def _scale_faces(detected):
+        """Scale 640x360 YuNet boxes and 5 landmarks back to 1280x720; leave score unchanged."""
+        if detected is None or len(detected) == 0:
+            return []
+        scaled = np.asarray(detected, dtype=np.float32).copy()
+        scaled[:, :14] *= DETECT_SCALE
+        return list(scaled)
+
+    @staticmethod
+    def _motion_detected(gray, ref_gray):
+        if ref_gray is None or gray.shape != ref_gray.shape:
+            return True
+        if "cv2" in globals():
+            diff = cv2.absdiff(gray, ref_gray)
+        else:
+            diff = np.abs(gray.astype(np.int16) - ref_gray.astype(np.int16))
+        if float(diff.mean()) >= MOTION_MEAN_THRESHOLD:
+            return True
+        return float(np.count_nonzero(diff > MOTION_PIXEL_DIFF)) / diff.size >= MOTION_CHANGED_FRACTION
+
+    @staticmethod
+    def _face_box_small_movement(face, prev_box, sface_box):
+        if prev_box is None or sface_box is None or not np.isfinite(face).all():
+            return False
+        x, y, width, height = (float(face[0]), float(face[1]), float(face[2]), float(face[3]))
+        if min(width, height) < 48 or x < 2 or y < 2 or x + width > WIDTH - 2 or y + height > HEIGHT - 2:
+            return False
+        cx, cy = x + width / 2.0, y + height / 2.0
+        for ref_box, rel_limit, px_limit, ratio_low, ratio_high in (
+            (prev_box, 0.35, 60.0, 0.75, 1.33),
+            (sface_box, 0.60, 100.0, 0.70, 1.43),
+        ):
+            rx, ry, rw, rh = (float(ref_box[0]), float(ref_box[1]), float(ref_box[2]), float(ref_box[3]))
+            ref_size = max(rw, rh, 1.0)
+            dx = abs(cx - (rx + rw / 2.0))
+            dy = abs(cy - (ry + rh / 2.0))
+            if dx > rel_limit * ref_size or dy > rel_limit * ref_size or math.hypot(dx, dy) > px_limit:
+                return False
+            w_ratio = width / max(rw, 1.0)
+            h_ratio = height / max(rh, 1.0)
+            if not (ratio_low <= w_ratio <= ratio_high and ratio_low <= h_ratio <= ratio_high):
+                return False
+        return True
+
+    def _bodies(self, small_bgr, now):
         if self._person_detector is None:
             return []
         from PIL import Image
-        # Existing detector uses 640x480. Letterbox wide frame into y=60..420.
-        small = cv2.resize(image, (640, 360))
+        # Existing detector uses 640x480. Letterbox wide 640x360 frame into y=60..420.
         padded = np.zeros((480, 640, 3), dtype=np.uint8)
-        padded[60:420] = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+        padded[60:420] = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2RGB)
         detections, _ = self._person_detector.detect(Image.fromarray(padded))
         tracks = self._person_tracker.update(detections, now)
         return [{**track, "box": [track["box"][0]*2, (track["box"][1]-60)*2,
@@ -1128,41 +1274,145 @@ class _Vision:
     def _infer(self):
         try:
             while self._current():
-                tick = time.monotonic()
                 with self._lock:
+                    def _ready():
+                        if not self._current():
+                            return True
+                        latest = self._latest
+                        if latest is None:
+                            return False
+                        if latest[3] != self._last_sequence:
+                            return True
+                        return ((self._external_active or self._enrollment_started is not None)
+                                and latest[3] != self._last_inferred_sequence)
+
+                    if not _ready():
+                        self._frame_cond.wait_for(_ready, timeout=0.25)
+                    if not self._current():
+                        break
+                    tick = time.monotonic()
                     item = self._latest
-                    if item is not None:
-                        item = (item[0].copy(), *item[1:])
                     templates = list(self._templates)
                     enrolling = self._enrollment_started is not None
-                if item is None or tick - item[2] > self._max_age or item[3] == self._last_sequence:
+                    external_active = self._external_active
+                    has_new = item is not None and (
+                        item[3] != self._last_sequence
+                        or ((external_active or enrolling) and item[3] != self._last_inferred_sequence)
+                    )
+                    if item is not None and has_new:
+                        item = (item[0].copy(), *item[1:])
+                if item is None or tick - item[2] > self._max_age or not has_new:
                     last_frame = self._started_mono if item is None else item[2]
-                    if tick-last_frame > (5 if item is None else 3):
+                    if tick - last_frame > (5 if item is None else 3):
                         self._fail("camera_frame_stalled")
                         return
-                    self._stop.wait(.05)
                     continue
-                self._last_sequence = item[3]
-                image, _, observed, _, capture_metadata = item
-                _, detected = self._detector.detect(image)
-                faces = [] if detected is None else list(detected)
+                image, _, observed, sequence, capture_metadata = item
+                gray = cv2.cvtColor(
+                    cv2.resize(image, (MOTION_WIDTH, MOTION_HEIGHT), interpolation=cv2.INTER_AREA),
+                    cv2.COLOR_BGR2GRAY,
+                )
+                motion = self._motion_detected(gray, self._motion_ref_gray)
+                skip_infer = (
+                    self._settled
+                    and not enrolling
+                    and not external_active
+                    and not motion
+                    and self._last_full_infer > 0.0
+                    and (observed - self._last_full_infer) < IDLE_INFER_INTERVAL_S
+                )
+                if skip_infer:
+                    self._last_sequence = sequence
+                    with self._lock:
+                        if not self._current():
+                            break
+                        heartbeat = self._message()
+                    try:
+                        self._send(heartbeat)
+                    except (OSError, ValueError):
+                        return
+                    continue
+                self._last_sequence = sequence
+                self._last_inferred_sequence = sequence
+                self._last_full_infer = observed
+                self._motion_ref_gray = gray
+                if motion:
+                    self._settled = False
+                    self._centered_streak = 0
+                small = cv2.resize(image, (DETECT_WIDTH, DETECT_HEIGHT), interpolation=cv2.INTER_AREA)
+                _, detected = self._detector.detect(small)
+                faces = self._scale_faces(detected)
                 self._enroll(image, faces, observed)
-                bodies = self._bodies(image, observed) if templates and not enrolling else []
                 matches = []
                 best = None
                 quality_rejections = {}
                 if templates and not enrolling:
-                    for face in faces:
-                        feature, rejection = self._quality_feature(image, face, enrollment=False)
-                        if feature is None:
-                            quality_rejections[rejection] = quality_rejections.get(rejection, 0)+1
-                            continue
-                        # Require agreement with multiple exemplars, not one lucky maximum.
-                        scores = sorted(((feature @ template.T).item() for template in templates), reverse=True)
-                        score = float(np.mean(scores[:min(3, len(scores))]))
-                        best = score if best is None else max(best, score)
-                        if score >= .5:
-                            matches.append(face)
+                    reuse_sface = (
+                        self._owner_confirmed
+                        and len(faces) == 1
+                        and self._last_sface_mono is not None
+                        and (observed - self._last_sface_mono) < SFACE_REVERIFY_INTERVAL_S
+                        and self._face_box_small_movement(faces[0], self._last_verified_face, self._last_sface_face)
+                    )
+                    if reuse_sface:
+                        matches = [faces[0]]
+                        best = self._last_owner_score
+                        self._last_verified_face = faces[0][:4].copy()
+                    else:
+                        for face in faces:
+                            feature, rejection = self._quality_feature(image, face, enrollment=False)
+                            if feature is None:
+                                quality_rejections[rejection] = quality_rejections.get(rejection, 0) + 1
+                                continue
+                            # Require agreement with multiple exemplars, not one lucky maximum.
+                            scores = sorted(((feature @ template.T).item() for template in templates), reverse=True)
+                            score = float(np.mean(scores[:min(3, len(scores))]))
+                            best = score if best is None else max(best, score)
+                            if score >= .5:
+                                matches.append(face)
+                        if len(matches) == 1:
+                            self._last_sface_mono = observed
+                            self._last_sface_face = matches[0][:4].copy()
+                            self._last_verified_face = matches[0][:4].copy()
+                            self._last_owner_score = best
+                        else:
+                            self._last_sface_mono = None
+                            self._last_sface_face = None
+                            self._last_verified_face = None
+                            self._last_owner_score = None
+                else:
+                    self._last_sface_mono = None
+                    self._last_sface_face = None
+                    self._last_verified_face = None
+                    self._last_owner_score = None
+                bodies = []
+                ran_person_detector = False
+                if self._person_detector is not None and templates and not enrolling:
+                    if len(faces) == 0:
+                        tracking_body = (
+                            self._body_id is not None
+                            or bool(self._cached_bodies)
+                            or bool(self._person_tracker and self._person_tracker.tracks)
+                        )
+                        need_person_probe = (
+                            motion or tracking_body or self._owner_confirmed
+                            or self._absent_since is None or (observed - self._absent_since) < 6.0
+                        )
+                        interval = PERSON_ACTIVE_INTERVAL_S if tracking_body else PERSON_IDLE_INTERVAL_S
+                        if need_person_probe:
+                            if (observed - self._last_person_infer) >= interval:
+                                self._last_person_infer = observed
+                                bodies = self._bodies(small, observed)
+                                self._cached_bodies = bodies
+                                ran_person_detector = True
+                            elif (observed - self._last_person_infer) < 1.5:
+                                bodies = self._cached_bodies
+                        else:
+                            self._cached_bodies = []
+                    else:
+                        self._cached_bodies = []
+                else:
+                    self._cached_bodies = []
                 now = time.monotonic()
                 if not self._current():
                     break
@@ -1173,13 +1423,21 @@ class _Vision:
                 target = None
                 selected_body_id = None
                 label = "unknown"
-                body = next((b for b in bodies if b["id"] == self._body_id and b["score"] >= .5), None)
-                bound = self._body_unambiguous(body, bodies)
-                if self._body_id is not None and not bound:
+                if not ran_person_detector and not bodies:
+                    # PersonDetector was gated off (face visible or quiet absent);
+                    # preserve face-based owner confirmation without a body track.
                     self._body_id = None
                     self._framing_anchor = None
-                    self._owner_confirmed = False
-                    self._match_times = []
+                    body = None
+                    bound = False
+                else:
+                    body = next((b for b in bodies if b["id"] == self._body_id and b["score"] >= .5), None)
+                    bound = self._body_unambiguous(body, bodies)
+                    if self._body_id is not None and not bound:
+                        self._body_id = None
+                        self._framing_anchor = None
+                        self._owner_confirmed = False
+                        self._match_times = []
                 retained = self._owner_confirmed and (bound or (self._body_id is None and observed-self._last_match <= 1.5))
                 if not retained:
                     self._owner_confirmed = False
@@ -1224,6 +1482,10 @@ class _Vision:
                     self._body_id = None
                     self._framing_anchor = None
                     self._owner_confirmed = False
+                    self._last_sface_mono = None
+                    self._last_sface_face = None
+                    self._last_verified_face = None
+                    self._last_owner_score = None
                     label = "ambiguous"
                 else:
                     self._match_times = []
@@ -1249,6 +1511,21 @@ class _Vision:
                         target = ((x1+x2)/2, y1+.35*(y2-y1))
                         selected_body_id = person["id"]
                         label = "person_unidentified"
+                if target is None and not faces and not bodies and not enrolling and not self._owner_confirmed:
+                    if self._absent_since is None:
+                        self._absent_since = observed
+                    self._centered_streak = 0
+                    self._settled = (not external_active and (observed - self._absent_since) >= 6.0)
+                else:
+                    self._absent_since = None
+                    if (label == "owner_verified" and self._owner_confirmed and target is not None
+                            and not enrolling and not external_active
+                            and abs(target[0] - WIDTH / 2.0) < 8.0 and abs(target[1] - HEIGHT / 2.0) < 6.0):
+                        self._centered_streak += 1
+                        self._settled = self._centered_streak >= 3
+                    else:
+                        self._centered_streak = 0
+                        self._settled = False
                 with self._lock:
                     if not self._current():
                         break
@@ -1276,7 +1553,6 @@ class _Vision:
                     self._send(message)
                 except (OSError, ValueError):
                     return  # The owner closed; its EOF drains this child.
-                self._stop.wait(max(0, .2-(time.monotonic()-tick)))
         except Exception:
             logging.exception("Camera owner inference failed")
             self._fail("camera_inference_error")
@@ -1284,6 +1560,7 @@ class _Vision:
     def close(self):
         with self._lock:
             self._stop.set()
+            self._frame_cond.notify_all()
             process, threads = self._capture, list(self._threads)
         if process is not None:
             if process.poll() is None:
@@ -1340,6 +1617,8 @@ def _child_main(descriptor):
                 vision.run()
             elif operation == "enroll":
                 vision.begin_enrollment()
+            elif operation == "active":
+                vision.set_external_active(message.get("active") is True)
             elif operation == "frame":
                 vision.send_frame(int(message["id"]), latest=message.get("latest") is True)
     except (EOFError, OSError):

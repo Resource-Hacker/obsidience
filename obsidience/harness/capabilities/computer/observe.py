@@ -185,21 +185,63 @@ def _observe(args: dict[str, Any], cancel=None) -> dict[str, object]:
     except ValueError as exc:
         raise _ObserveFailure('observation_failed', str(exc)) from exc
     _await_page_title(kind, name, surface_id, title, cancel)
+    # Read the live WebSocket-pushed scene cache first so normal observations need
+    # only the single authoritative post-capture SCENE.refresh() roundtrip.
+    # Fall back to one pre-capture refresh only if the cache misses or shows an asleep/stale target.
+    refreshed_before_capture = False
     try:
-        scene = SCENE.refresh(cancel_event=cancel)
-    except SceneUnavailable as exc:
-        raise _ObserveFailure(
-            "scene_unavailable", "The current Shell scene is unavailable."
-        ) from exc
-    except SceneTargetStale as exc:
-        # A Shell reconnect during refresh: retry once, as for other stale scenes.
-        raise _ObserveFailure("stale_scene", "The Shell scene changed.") from exc
+        scene = SCENE.snapshot()
+    except SceneUnavailable:
+        scene = None
+    if scene is None:
+        try:
+            scene = SCENE.refresh(cancel_event=cancel)
+            refreshed_before_capture = True
+        except SceneUnavailable as exc:
+            raise _ObserveFailure(
+                "scene_unavailable", "The current Shell scene is unavailable."
+            ) from exc
+        except SceneTargetStale as exc:
+            # A Shell reconnect during refresh: retry once, as for other stale scenes.
+            raise _ObserveFailure("stale_scene", "The Shell scene changed.") from exc
     if scene.workspace.get("session_locked") is True:
         raise _ObserveFailure(
             "scene_unavailable", "The current Shell scene is locked."
         )
 
-    target = _resolve(scene, kind, name, surface_id, title)
+    try:
+        target = _resolve(scene, kind, name, surface_id, title)
+    except _ObserveFailure as exc:
+        if refreshed_before_capture or exc.code not in {"target_missing", "target_ambiguous", "stale_scene"}:
+            raise
+        try:
+            scene = SCENE.refresh(cancel_event=cancel)
+            refreshed_before_capture = True
+        except SceneUnavailable as refresh_exc:
+            raise _ObserveFailure(
+                "scene_unavailable", "The current Shell scene is unavailable."
+            ) from refresh_exc
+        except SceneTargetStale as refresh_exc:
+            raise _ObserveFailure("stale_scene", "The Shell scene changed.") from refresh_exc
+        if scene.workspace.get("session_locked") is True:
+            raise _ObserveFailure(
+                "scene_unavailable", "The current Shell scene is locked."
+            )
+        target = _resolve(scene, kind, name, surface_id, title)
+    if not target.surface_awake and not refreshed_before_capture:
+        try:
+            scene = SCENE.refresh(cancel_event=cancel)
+        except SceneUnavailable as exc:
+            raise _ObserveFailure(
+                "scene_unavailable", "The current Shell scene is unavailable."
+            ) from exc
+        except SceneTargetStale as exc:
+            raise _ObserveFailure("stale_scene", "The Shell scene changed.") from exc
+        if scene.workspace.get("session_locked") is True:
+            raise _ObserveFailure(
+                "scene_unavailable", "The current Shell scene is locked."
+            )
+        target = _resolve(scene, kind, name, surface_id, title)
     if not target.surface_awake:
         raise _ObserveFailure(
             "target_not_visible", "The selected target's Surface is asleep."
@@ -263,7 +305,7 @@ def _observe(args: dict[str, Any], cancel=None) -> dict[str, object]:
         "query": query,
         "visual_evidence": {
             "attached": True,
-            "media_type": "image/png",
+            "media_type": "image/jpeg",
             "freshness": "validated_after_capture",
             "text_reading": {"requested": _read, "scope": "selected_native_region" if _read else "none"},
         },

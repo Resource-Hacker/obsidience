@@ -4,7 +4,7 @@ title: Curate
 obsidience:
   assignee: '[[Agents/Alexandria/Alexandria]]'
   model: auto
-  reasoning_effort: xhigh
+  reasoning_effort: medium
   runbook: '[[Runbooks/curate]]'
   taxonomy_path: wiki/curate
   triggers:

@@ -27,16 +27,35 @@ from ...config import CONFIG
 from ...knowledge.vault import Resolver
 from . import admission, cases, scenario as native, store as artifacts
 
-# k=1: baseline, INV, DOM, composition; six sessions permit one invalid-output
-# retry for each stage, plus one optional training-only reflection.
-MAX_SESSIONS = 7
+# k=1: baseline, INV, DOM, composition; up to 10 starts allow one retry per stage,
+# optional training-only reflection, and headroom for foreground interruptions.
+MAX_SESSIONS = 10
 SESSION_SECONDS = 180
 MAX_ATTEMPTS_PER_TRIAL = 2
 MAX_CONTEXT_BYTES = 600_000
-# A baseline that passes two of five training trials in its first batch does not
-# reproduce the incident (saved reports: 20 of 34 did, 12 passing all) and can hardly
-# meet the gate's at most one in five over the job, so no search follows.
-NOT_REPRODUCED_RATE = 2 / 5
+_OBSIDIENCE_SURFACE_PROMPT = (
+    '# WHAT YOU CAN CHANGE\n\n'
+    'Only the numbered `instruction_units` supplied in this JSON payload are editable.\n'
+    'For Agent identities (such as `Agents/Executive/Executive`), ONLY the `## Runtime` section '
+    'is loaded into live execution and exposed in `instruction_units`; edits outside `## Runtime` '
+    'have zero effect and are rejected.\n'
+    'There is no filesystem, no `context/harness/` directory to edit, no skills/scripts/hooks '
+    'tree, and no `<notes>` wrapper to write. Return ONLY a JSON object matching the output schema:\n'
+    '- To keep the current instructions unchanged (KEEP_BASE): return `"edits": []`, '
+    'and explain why in `"diagnosis"`.\n'
+    '- To propose a change: provide 1 to 3 whole-unit objects in `"edits"` (`unit`, '
+    '`action` = `"replace"` or `"insert_after"`, `text`), and cite the concrete training '
+    'trajectory moments in `"diagnosis"`.\n'
+    '- Prefer concise, general rules supported by the training trajectories; preserve links, '
+    'identity, authority boundaries, and unrelated instructions.'
+)
+_UPSTREAM_NO_HARNESS_RETRY = (
+    'the harness directory did not come back from the session; edit the files '
+    'in `context/harness/` in place'
+)
+# A training case that passes 3+ of 5 trials in the baseline batch is already mostly
+# passing; search proceeds whenever any training case passes fewer than 3 of 5 (< 60%).
+NOT_REPRODUCED_RATE = 3 / 5
 # Reuse upstream's AGENTS.md text profile; the adapter admits only that one
 # instruction file and uses ADK, never the Codex/OpenCode execution channels.
 SURFACE = tree.SurfaceSpec(name='codex', always_on=('AGENTS.md',),
@@ -49,6 +68,73 @@ PROMPTS = BenchPrompts(work='Improve an Agent identity or Runbook for reliable n
     inv_levers='Ordering and clarity of the existing whole instruction units.',
     dom_levers='General procedural distinctions supported by the supplied training trajectories.',
     yardstick='Preserve accepted capabilities, authority, linked Articles and unrelated behavior.')
+
+
+def _editable_scope_note(body: str, subject: str) -> str:
+    """Explain the exact editable section boundary so proposals never waste edits outside it."""
+    spans = admission.bound_spans(body, subject)
+    if subject == admission.EXECUTIVE or (subject.startswith('Agents/') and spans != [(0, len(body))]):
+        return (
+            f'Subject `{subject}`: ONLY the `## Runtime` section is loaded into live execution '
+            'and exposed in `instruction_units`. Edits outside `## Runtime` have zero effect and '
+            'are rejected. Keep edits strictly within the numbered `instruction_units`, preserve '
+            'section headings and exact `[[...]]` links, and keep total growth within '
+            f'{admission.IDENTITY_BODY_GROWTH} characters.'
+        )
+    return (
+        f'Subject `{subject}`: All numbered `instruction_units` belong to the live instruction '
+        'body. Preserve exact `[[...]]` links and keep total growth within '
+        f'{admission.IDENTITY_BODY_GROWTH} characters.'
+    )
+
+
+def _sample_diagnostics(sample: dict) -> dict:
+    """Bounded failing-boundary diagnostics: allowed tools, failing call, and prior trace steps."""
+    allowed = list(sample.get('allowed', []))
+    tool = sample.get('tool')
+    result = sample.get('result')
+    failing_call = {
+        'step': sample.get('step'),
+        'tool': tool,
+        'args': sample.get('args'),
+        'refused': bool(sample.get('refused')),
+        'result': result if isinstance(result, dict) else str(result or '')[:1000],
+    }
+    prior_steps = []
+    trace = (sample.get('context') or {}).get('trace') or []
+    if isinstance(trace, list):
+        for entry in trace:
+            if not isinstance(entry, dict) or not any(
+                key in entry for key in ('tool', 'invalid_tool', 'invalid_native_response', 'native_tool_error')
+            ):
+                continue
+            step_info: dict = {}
+            if entry.get('tool'):
+                step_info['tool'] = entry['tool']
+            if entry.get('invalid_tool'):
+                step_info['invalid_tool'] = entry['invalid_tool']
+            if entry.get('not_dispatched'):
+                step_info['not_dispatched'] = True
+            if entry.get('completion_rejected'):
+                step_info['completion_rejected'] = True
+            if 'args' in entry:
+                try:
+                    encoded = canonical_json(entry['args'])
+                    step_info['args'] = entry['args'] if len(encoded) <= 500 else encoded[:500]
+                except (TypeError, ValueError):
+                    step_info['args'] = str(entry['args'])[:500]
+            if 'obs' in entry:
+                step_info['obs'] = str(entry['obs'])[:600]
+            for err_key in ('error', 'invalid_native_response', 'native_tool_error'):
+                if entry.get(err_key):
+                    step_info[err_key] = str(entry[err_key])[:400]
+            prior_steps.append(step_info)
+    return {
+        'allowed_tools': allowed,
+        'boundary_narrowed': bool(tool and tool not in allowed),
+        'failing_call': failing_call,
+        **({'prior_steps': prior_steps[-8:]} if prior_steps else {}),
+    }
 
 
 class Stopped(BaseException):
@@ -136,9 +222,15 @@ class Job:
         self.proposal_errors = []
 
     def reproduced(self):
-        """The first baseline batch fails often enough to search for a correction."""
+        """At least one training case fails often enough in the first batch to search for a correction."""
         rows = self.search[self.seed.candidate_id]
-        return sum(row['passed'] for row in rows) < NOT_REPRODUCED_RATE * len(rows)
+        if not rows:
+            return False
+        by_case: dict[str, list[dict]] = {}
+        for row in rows:
+            by_case.setdefault(row['case_id'], []).append(row)
+        return any(sum(row['passed'] for row in group) < NOT_REPRODUCED_RATE * len(group)
+                   for group in by_case.values())
 
     def candidate(self, body):
         if body in self.candidates:
@@ -194,9 +286,7 @@ class Job:
 
     def mutation(self, body, output, label):
         parent = self.candidate(body)
-        if output.get('keep_base') is True:
-            if output.get('edits'):
-                raise ValueError('KEEP_BASE cannot also contain edits')
+        if not output.get('edits'):
             return body
         session = self.space.begin_mutation(parent, MutationContext(iteration=1,
             patch_label=label, evidence=None, workspace_root=self.run_dir / 'mutations'))
@@ -213,30 +303,39 @@ class Job:
         return new
 
     def session_spec(self, body, mission, evidence):
+        subject = admission.subject_ref(self.document)
         lines = body.split('\n')
         units = [{'unit': i, 'text': '\n'.join(lines[a:b])}
-                 for i, (a, b) in native.editable_units(body, admission.subject_ref(self.document))]
+                 for i, (a, b) in native.editable_units(body, subject)]
         if not units:
             raise ValueError('Instruction body has no editable units')
-        # Preserve the existing narrow edit protocol, with an explicit unchanged incumbent.
+        editable_scope = _editable_scope_note(body, subject)
+        # Empty `edits: []` keeps the current instructions unchanged (no separate boolean trap).
         schema = {'type': 'object', 'properties': {
-            'keep_base': {'type': 'boolean'},
-            'edits': {'type': 'array', 'maxItems': 3, 'items': {'type': 'object', 'properties': {
-                'unit': {'type': 'integer', 'enum': [u['unit'] for u in units]},
-                'action': {'type': 'string', 'enum': ['replace', 'insert_after']},
-                'text': {'type': 'string', 'maxLength': native.UNIT_TEXT_LIMIT}},
-                'required': ['unit', 'action', 'text'], 'additionalProperties': False}},
+            'edits': {
+                'type': 'array',
+                'maxItems': 3,
+                'description': 'Empty array [] to keep the current instructions unchanged (KEEP_BASE), '
+                               'or 1 to 3 whole-unit edits.',
+                'items': {'type': 'object', 'properties': {
+                    'unit': {'type': 'integer', 'enum': [u['unit'] for u in units]},
+                    'action': {'type': 'string', 'enum': ['replace', 'insert_after']},
+                    'text': {'type': 'string', 'maxLength': native.UNIT_TEXT_LIMIT}},
+                    'required': ['unit', 'action', 'text'], 'additionalProperties': False}},
             'diagnosis': {'type': 'string', 'maxLength': 1000}},
-            'required': ['keep_base', 'edits', 'diagnosis'], 'additionalProperties': False}
+            'required': ['edits', 'diagnosis'], 'additionalProperties': False}
         system = ('Apply the supplied Harness2 improvement/composition job to instruction_units only. '
             'All context files are supplied verbatim below; you have no filesystem or Tool access. '
-            'Return structured JSON, never a file tree. KEEP_BASE means keep_base=true with edits=[]. '
-            'Otherwise provide one to three complete whole-unit replacements or insertions. Preserve '
-            'links, unrelated instructions, identity and owner preferences. Do not change grants, '
-            'models, reasoning modes, capabilities or code, add case-specific answers, copy the input '
-            'envelope, or add unnecessary mandatory Tool calls. Cite concrete training trajectory '
-            'moments in diagnosis. A successful candidate still requires independent verification.')
-        data = {'job': mission, 'instruction_units': units, 'context_files': evidence}
+            'Return structured JSON, never a file tree. To keep the base instructions unchanged '
+            '(KEEP_BASE), return "edits": []. Otherwise provide one to three complete whole-unit '
+            'replacements or insertions. Respect editable_scope strictly: only the supplied numbered '
+            'instruction_units are loaded and editable. Preserve links, unrelated instructions, '
+            'identity and owner preferences. Do not change grants, models, reasoning modes, '
+            'capabilities or code, add case-specific answers, copy the input envelope, or add '
+            'unnecessary mandatory Tool calls. Cite concrete training trajectory moments in '
+            'diagnosis. A successful candidate still requires independent verification.')
+        data = {'job': mission, 'subject': subject, 'editable_scope': editable_scope,
+                'instruction_units': units, 'context_files': evidence}
         encoded = canonical_json(data)
         if len(encoded.encode()) > MAX_CONTEXT_BYTES:
             raise ValueError('Harness2 context exceeds its complete evidence bound; no truncation is admitted')
@@ -257,19 +356,24 @@ class TrainingAdapter:
         # Keep the old proposer's native contracts and frozen prerequisite text.
         # No hidden controls or mutable live Article bodies cross this seam.
         from ...capabilities.registry import argument_schema
+        subject = admission.subject_ref(self.job.document)
         relevant = {'task.complete'}
         training = []
         for case in self.job.training:
             payload = case.payload
             relevant.update(row['tool'] for row in payload.get('responses', []))
+            entry = {'id': case.case_id, 'objective': payload['objective'],
+                **{key: payload[key] for key in ('bindings', 'conversation', 'knowledge') if key in payload}}
             if sample := payload.get('sample'):
                 relevant.add(sample['tool'])
                 relevant.update({'source.read', 'vault.search'} & set(sample['allowed']))
-            training.append({'id': case.case_id, 'objective': payload['objective'],
-                **{key: payload[key] for key in ('bindings', 'conversation', 'knowledge') if key in payload}})
+                entry.update(_sample_diagnostics(sample))
+            training.append(entry)
         instructions = {note.ref: note.body for note in cases.frozen_notes(self.job.document)
             if note.kind in {'tool', 'skill'} and note.ref.rsplit('/', 1)[-1] in relevant}
-        return canonical_json({'problem': self.job.document['problem'], 'training_tasks': training,
+        return canonical_json({'subject': subject,
+            'editable_scope': _editable_scope_note(self.job.baseline, subject),
+            'problem': self.job.document['problem'], 'training_tasks': training,
             'tool_contracts': {name: argument_schema(name) for name in sorted(relevant)},
             'capability_instructions': instructions,
             'lessons': self.job.document.get('experience', [])})
@@ -348,7 +452,19 @@ class ReservedProposer:
                         '\ufffd')):
                     raise ProposerError('Incomplete training context is not usable evidence')
                 evidence[path.relative_to(context_dir).as_posix()] = value
-        spec = self.job.session_spec(body, mission, evidence)
+        # Replace upstream's Codex filesystem-edit surface prose and misleading retry text
+        # so the proposer receives one consistent JSON instruction_units contract.
+        cleaned_mission = mission.replace(prompts._SURFACE_CODEX, _OBSIDIENCE_SURFACE_PROMPT)
+        rejection_note = evidence.get('attempt-rejection.txt', '').strip()
+        if rejection_note and _UPSTREAM_NO_HARNESS_RETRY in cleaned_mission:
+            cleaned_mission = cleaned_mission.replace(
+                _UPSTREAM_NO_HARNESS_RETRY,
+                f'Your previous JSON output was rejected: {rejection_note}',
+            ).replace(
+                'Fix it in `context/harness/` and reply again.',
+                'Fix your JSON output (`edits`, `diagnosis`) and reply again.',
+            )
+        spec = self.job.session_spec(body, cleaned_mission, evidence)
         output = None
         try:
             output, cached = self.job.bridge.call(lambda: self.job.provider_call(spec, label))

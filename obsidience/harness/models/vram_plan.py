@@ -21,14 +21,14 @@ def plan_key(spec, profile: dict, devices: tuple[str, ...], script: Path) -> tup
         if path:
             stat = path.stat()
             fingerprints.append((str(path.resolve()), stat.st_size, stat.st_mtime_ns))
-    return (spec.id, devices, spec.context_tokens, profile["max_num_seqs"],
+    return (spec.id, devices, profile["context_tokens"], profile["max_num_seqs"],
             profile["gpu_memory_utilization"], tuple(fingerprints))
 
 
 def estimate(spec, profile: dict, devices: tuple[str, ...]) -> dict[str, int]:
     # llm.sh gives every slot the full context: without --kv-unified -c is divided across slots.
     command = [str(FIT_ROOT / "bin/llama-fit-params"), "--fit-print", "on",
-               "-m", str(spec.model_path), "-c", str(spec.context_tokens * profile["max_num_seqs"]),
+               "-m", str(spec.model_path), "-c", str(profile["context_tokens"] * profile["max_num_seqs"]),
                "-ngl", "99", "--parallel", str(profile["max_num_seqs"]),
                # Match llm.sh defaults; Gemma retains F16 KV and its projector.
                # This estimator aborts for tensor mode; its layer split places

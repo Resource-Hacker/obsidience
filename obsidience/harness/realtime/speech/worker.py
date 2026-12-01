@@ -1857,6 +1857,58 @@ async def _join_tts_worker(worker: threading.Thread) -> None:
 
 
 
+class _PrioritySynthesisLock:
+    """Mutual exclusion for PocketTTS that prioritizes waiting foreground desktop utterances."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._held = False
+        self._desktop_waiting = 0
+
+    def acquire(self, *, priority: bool = False, timeout: float | None = None,
+                cancel: threading.Event | None = None) -> bool:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        acquired = False
+        with self._cond:
+            if priority:
+                self._desktop_waiting += 1
+            try:
+                while self._held or (not priority and self._desktop_waiting > 0):
+                    if cancel is not None and cancel.is_set():
+                        return False
+                    wait_for = 0.1 if cancel is not None else None
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return False
+                        wait_for = remaining if wait_for is None else min(wait_for, remaining)
+                    self._cond.wait(wait_for)
+                if cancel is not None and cancel.is_set():
+                    return False
+                self._held = True
+                acquired = True
+                return True
+            finally:
+                if priority:
+                    self._desktop_waiting -= 1
+                    if not acquired and not self._held and self._desktop_waiting == 0:
+                        self._cond.notify_all()
+
+    def release(self) -> None:
+        with self._cond:
+            if not self._held:
+                raise RuntimeError("release unlocked synthesis lock")
+            self._held = False
+            self._cond.notify_all()
+
+    def __enter__(self) -> "_PrioritySynthesisLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.release()
+
+
 class PocketTTSService(TTSService):
     """Pocket TTS as a normal Pipecat streaming TTS service."""
 
@@ -1886,7 +1938,7 @@ class PocketTTSService(TTSService):
         )
         self._model.to("cpu")
         self._voice_state = self._model.get_state_for_audio_prompt(str(voice_path))
-        self._synthesis_lock = threading.Lock()
+        self._synthesis_lock = _PrioritySynthesisLock()
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         if isinstance(frame, TTSSpeakFrame):
@@ -1940,9 +1992,8 @@ class PocketTTSService(TTSService):
 
         def synthesize() -> None:
             try:
-                while not self._synthesis_lock.acquire(timeout=0.1):
-                    if cancelled.is_set():
-                        return
+                if not self._synthesis_lock.acquire(priority=True, cancel=cancelled):
+                    return
                 try:
                     if cancelled.is_set():
                         return

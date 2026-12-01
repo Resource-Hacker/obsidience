@@ -40,6 +40,7 @@ from ..native_turn import (
     NO_TOOL_CALL_FEEDBACK, OUTPUT_LIMIT_FEEDBACK, adopt_fast_lane, argument_diagnostic, imitates_tool, settle_model_step,
     step_budget_notice, task_tool_schemas, tool_schemas, unavailable_text,
 )
+from ...computer.capture import VLM_MAX_PIXELS, encode_vlm_image, image_media_and_size
 from ...config import CONFIG
 from ...models import runtime as model_runtime
 from ...models.context import PROMPT_SAFETY_TOKENS, TaskContext, discard_consumed_images
@@ -85,6 +86,29 @@ def _text(value: str) -> dict:
     return {'content': [{'type': 'text', 'text': value}]}
 
 
+def _materialize_image_urls(messages: list[dict]) -> None:
+    """Encode raw (mime, bytes) image entries into data URLs only when JSON preflight needs them."""
+    for row in messages:
+        content = row.get('content')
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict) or part.get('type') != 'image_url':
+                continue
+            image = part.get('image_url')
+            if not isinstance(image, dict):
+                continue
+            url = image.get('url')
+            if (isinstance(url, tuple) and len(url) == 2
+                    and isinstance(url[0], str) and isinstance(url[1], (bytes, bytearray, memoryview))):
+                mime = url[0].split(';', 1)[0].strip().lower()
+                image['url'] = f'data:{mime};base64,' + base64.b64encode(url[1]).decode('ascii')
+            elif isinstance(url, (bytes, bytearray, memoryview)):
+                raw = bytes(url)
+                mime = image_media_and_size(raw)[0]
+                image['url'] = f'data:{mime};base64,' + base64.b64encode(raw).decode('ascii')
+
+
 def request_contents(rows: list[dict]) -> list[types.Content]:
     """Provider messages from the shared projection as the request ADK hands LiteLLM.
 
@@ -111,9 +135,18 @@ def request_contents(rows: list[dict]) -> list[types.Content]:
             parts = []
             for value in row['content']:
                 if value['type'] == 'image_url':
-                    header, data = value['image_url']['url'].split(',', 1)
-                    parts.append(types.Part(inline_data=types.Blob(
-                        data=base64.b64decode(data), mime_type=header.removeprefix('data:').split(';')[0])))
+                    url = value['image_url']['url']
+                    if (isinstance(url, tuple) and len(url) == 2
+                            and isinstance(url[0], str) and isinstance(url[1], (bytes, bytearray, memoryview))):
+                        mime_type, raw = url[0].split(';', 1)[0].strip().lower(), bytes(url[1])
+                    elif isinstance(url, (bytes, bytearray, memoryview)):
+                        raw = bytes(url)
+                        mime_type = image_media_and_size(raw)[0]
+                    else:
+                        header, data = url.split(',', 1)
+                        mime_type = header.removeprefix('data:').split(';', 1)[0].strip().lower()
+                        raw = base64.b64decode(data)
+                    parts.append(types.Part(inline_data=types.Blob(data=raw, mime_type=mime_type)))
                 else:
                     parts.append(types.Part(text=value['text']))
             contents.append(types.Content(role='user', parts=parts))
@@ -153,7 +186,7 @@ class AgentPlugin(BasePlugin):
         self.strikes: dict[str, int] = {}
         self.interruption_event = interruption_event
         self.fast_lane = fast_lane and task.kind == 'agent' and task.ref == 'Agents/Executive/Executive'
-        self.images: dict[str, str] = {}
+        self.images: dict[str, tuple[str, bytes] | str] = {}
         self.private_text: dict[str, str] = {}
         self.model_steps = 0
         self.last_search_refs = None
@@ -438,11 +471,16 @@ class AgentPlugin(BasePlugin):
                 if label:
                     blocks.append(private_block(label) if image_index >= original_count
                                   else {'type': 'text', 'text': label})
-                identifier = hashlib.sha256(raw).hexdigest()
-                self.images[identifier] = 'data:image/png;base64,' + base64.b64encode(raw).decode('ascii')
+                media_type, width, height = image_media_and_size(raw)
+                if image_index < original_count and (media_type != 'image/jpeg' or width * height > VLM_MAX_PIXELS):
+                    payload_bytes, media_type, width, height = await asyncio.to_thread(encode_vlm_image, raw)
+                else:
+                    payload_bytes = raw
+                identifier = hashlib.sha256(payload_bytes).hexdigest()
+                self.images[identifier] = (media_type, payload_bytes)
                 blocks.append({'type': 'image', 'attachment': {
-                    'attachmentId': identifier, 'mediaType': 'image/png', 'bytes': len(raw),
-                    'width': int.from_bytes(raw[16:20], 'big'), 'height': int.from_bytes(raw[20:24], 'big')}})
+                    'attachmentId': identifier, 'mediaType': media_type, 'bytes': len(payload_bytes),
+                    'width': width, 'height': height}})
             return {'content': blocks}
 
     def _acknowledge_later(self, name: str) -> asyncio.Task | None:
@@ -620,14 +658,23 @@ class AgentPlugin(BasePlugin):
         from ..repair import eligible_rows
         context = getattr(self.evaluation, 'schema_context', self.ctx)
         names = available_tools(self.ex.allowed, context)
+        # Keep Turn-0 tool schemas byte-stable across specialist Task steps so llama.cpp
+        # preserves the Slot 1 KV prefix (6K-14K tokens) instead of wiping to cached=0 after
+        # step 1. Python admit()/completion_error()/repair.py strictly enforce prerequisites,
+        # repair row eligibility, and citations on every call; only tighten Turn-0 schemas on
+        # the final step or after a rejection strike.
+        tighten_schemas = (self.strikes.get('completion', 0) > 0
+                           or self.strikes.get('invalid', 0) > 0
+                           or (self.max_steps - self.ex.step) <= 1)
         modes = {
             'proposal_mode': ('ingest' if context.get('event') == 'observations.memory.ready'
                               or context.get('task') == 'Tasks/ingest'
                               else 'link' if context.get('task') == 'Tasks/link' else ''),
-            'completion_no_change': completion_requires_no_change(context) and not self.task.meta.get('acceptance'),
-            'completion_blocked': bool(completion_prerequisite_error(context)),
-            'repair_rows': eligible_rows(context),
-            'evidence_citations': completion_citations(context) or (),
+            'completion_no_change': (completion_requires_no_change(context)
+                                     and not self.task.meta.get('acceptance')) if tighten_schemas else False,
+            'completion_blocked': bool(completion_prerequisite_error(context)) if tighten_schemas else False,
+            'repair_rows': eligible_rows(context) if tighten_schemas else (),
+            'evidence_citations': (completion_citations(context) or ()) if tighten_schemas else (),
         }
         return names, modes
 
@@ -784,6 +831,8 @@ class AgentPlugin(BasePlugin):
                 # The admission client still requires that check's acknowledgement.
                 metrics['preflight_ms'] = round((time.monotonic() - started) * 1000, 3)
             else:
+                if self.images:
+                    _materialize_image_urls(payload['messages'])
                 count = await projection.fit_payload(payload, self.spec, client, capacity)
                 metrics.update(prompt_tokens=count.tokens, preflight_ms=round((time.monotonic() - started) * 1000, 3))
                 if 'before_input_tokens' in projection.last_projection:

@@ -5,7 +5,7 @@ obsidience:
   assignee: '[[Agents/Alexandria/Alexandria]]'
   enabled: true
   model: auto
-  reasoning_effort: xhigh
+  reasoning_effort: medium
   runbook: '[[Runbooks/merge]]'
   taxonomy_path: wiki/merge
   triggers:

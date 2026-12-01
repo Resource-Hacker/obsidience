@@ -21,29 +21,25 @@ from ..models.context import PROMPT_SAFETY_TOKENS, cached_text_count, measure_te
 
 EXECUTIVE_AGENT_REF = "Agents/Executive/Executive"
 SPEECH_TRANSCRIPT_FACTS = (
-    "Owner utterances reach you as speech-recognition text, "
-    "not raw audio. Receiving an utterance establishes that its words were captured. "
-    "For a check such as 'can you hear me?', acknowledge receiving the spoken request "
-    "directly; no camera observation is needed. A camera image cannot establish hearing. "
-    "Transcript receipt alone does not establish audio quality, speaker identity, or "
-    "continuous microphone health. "
+    "Utterances arrive as ASR text, not raw audio. Receiving words proves capture ('can you hear me?' -> confirm directly, "
+    "no camera needed; cameras cannot establish hearing), not audio quality, speaker identity, or mic health. "
 )
 # A specialist Task continuation still receives the contract beside its request.
 SPEECH_RESPONSE_CONTRACT = (
-    "This is a voice conversation. " + SPEECH_TRANSCRIPT_FACTS +
-    "Answer the owner in one or two short spoken sentences unless detail is requested. "
-    "If unclear, ask one brief question. Never narrate Task, Tool, transport, "
-    "or harness status unless asked. Answer directly in text; use native Tools for operations."
+    "Voice conversation. " + SPEECH_TRANSCRIPT_FACTS +
+    "Reply in 1–2 short spoken sentences unless detail is requested; ask one brief question if unclear. "
+    "Never narrate Task, Tool, transport, reasoning, or harness status unless asked. Answer in text; use native Tools for effects."
 )
 # The Executive's system message is identical for voice and Chat, so switching
 # transport never evicts its cached prefix; each turn's metadata names the
 # transport. Clarifying questions, plain-text answers and native Tool use are
 # already standing Executive instructions.
 VOICE_TRANSPORT_CONTRACT = (
-    "## Voice transport\nWhen Current activation metadata says transport: voice, "
-    "this is a voice conversation. " + SPEECH_TRANSCRIPT_FACTS +
-    "Answer the owner in one or two short spoken sentences unless detail is requested. "
-    "Never narrate Task, Tool, transport, or harness status unless asked."
+    "## Voice transport\nWhen Current activation metadata says transport: voice: "
+    + SPEECH_TRANSCRIPT_FACTS
+    + "Reply in 1–2 short spoken sentences unless detail is requested; never restate requests, add filler, or narrate Task/Tool/transport/reasoning/harness status. "
+    "After an open-ended question (why/how/explain/compare/what do you think), end with one brief specific follow-up offer as a question (reopens the mic without wake word); "
+    "no offer on commands, confirmations, or short factual answers, and never repeat a declined offer."
 )
 MAX_EVENT_TEXT = 512
 MAX_INTERRUPTED_QUOTE = 300

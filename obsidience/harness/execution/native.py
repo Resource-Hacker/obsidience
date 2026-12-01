@@ -211,7 +211,7 @@ def windowed(messages: list[dict], anchor: str | None) -> list[dict]:
         return messages
     kept = [message for message in messages[:start] if message['role'] == 'system'
             or message_producer(message) in {'obsidience.context', 'obsidience.memory'}]
-    state = _window_state()
+    state = next((entry for entry in _windows.values() if entry.get('anchor') == anchor), None) or _window_state()
     text = (WINDOW_PENDING_NOTICE if state.get('anchor') == anchor and state.get('retention_gap')
             else WINDOW_NOTICE)
     notice = {'role': 'user', 'source': {'kind': 'plugin:obsidience.window'},
@@ -476,20 +476,50 @@ WINDOW_KEEP = (3, 2_000)      # exchanges, estimated tokens kept by a rebase (at
 WINDOW_LIMIT = (6, 4_000)     # a window beyond either rebases at the next idle edge
 WINDOW_OVERLAP_LIMIT = (12, 8_000)  # outage overlap thresholds; retain the two-exchange minimum
 _WINDOW_KEY = 'conversation_window_anchor'
-_window: dict | None = None
+_WINDOW_CACHE_MAX = 64
+_legacy_window: dict | None = None
+_windows: dict[str, dict] = {}
 
 
-def _window_state() -> dict:
-    global _window
-    if _window is None:
+def _legacy_window_state() -> dict:
+    global _legacy_window
+    if _legacy_window is None:
         from ..knowledge.index import INDEX
         with INDEX.lock:
             row = INDEX.db.execute('SELECT value FROM conversation_state WHERE key=?', (_WINDOW_KEY,)).fetchone()
         try:
-            _window = json.loads(row[0]) if row else {}
+            data = json.loads(row[0]) if row else {}
+            _legacy_window = data if isinstance(data, dict) else {}
         except ValueError:
-            _window = {}
-    return _window
+            _legacy_window = {}
+    return _legacy_window
+
+
+def _window_state(conversation_id: str | None = None) -> dict:
+    if not conversation_id:
+        return _legacy_window_state()
+    cached = _windows.get(conversation_id)
+    if cached is not None:
+        return cached
+    from ..knowledge.index import INDEX
+    with INDEX.lock:
+        row = INDEX.db.execute(
+            'SELECT value FROM conversation_state WHERE key=?',
+            (f'{_WINDOW_KEY}:{conversation_id}',),
+        ).fetchone()
+    if row:
+        try:
+            data = json.loads(row[0])
+            state = data if isinstance(data, dict) else {}
+        except ValueError:
+            state = {}
+    else:
+        legacy = _legacy_window_state()
+        state = legacy if legacy.get('conversation_id') == conversation_id else {}
+    if len(_windows) >= _WINDOW_CACHE_MAX:
+        _windows.pop(next(iter(_windows)))
+    _windows[conversation_id] = state
+    return state
 
 
 def window_anchor(conversation_id: str | None) -> str | None:
@@ -497,7 +527,7 @@ def window_anchor(conversation_id: str | None) -> str | None:
     from ..config import CONFIG
     if not conversation_id or CONFIG.extras.get('conversation_window', True) is False:
         return None
-    state = _window_state()
+    state = _window_state(conversation_id)
     return state.get('anchor') if state.get('conversation_id') == conversation_id else None
 
 
@@ -513,7 +543,7 @@ def rebase_window(conversation_id: str, messages: list[dict] | None) -> str | No
 
     messages is the ADK conversation log's native view of this conversation.
     """
-    global _window
+    global _legacy_window
     from ..config import CONFIG
     if messages is None or CONFIG.extras.get('conversation_window', True) is False:
         return None
@@ -522,7 +552,7 @@ def rebase_window(conversation_id: str, messages: list[dict] | None) -> str | No
         return None
     anchor = window_anchor(conversation_id)
     start = next((n for n, index in enumerate(owners) if messages[index].get('id') == anchor), 0)
-    previous = _window_state()
+    previous = _window_state(conversation_id)
     if previous.get('conversation_id') != conversation_id:
         previous = {}
     gap = previous.get('retention_gap')
@@ -578,10 +608,16 @@ def rebase_window(conversation_id: str, messages: list[dict] | None) -> str | No
         return None
     projection_changed = (state['anchor'] != previous.get('anchor')
                           or bool(gap) != bool(previous.get('retention_gap')))
+    encoded = json.dumps(state)
     with INDEX.lock, INDEX.db:
         INDEX.db.execute('INSERT OR REPLACE INTO conversation_state(key,value) VALUES(?,?)',
-                         (_WINDOW_KEY, json.dumps(state)))
-    _window = state
+                         (f'{_WINDOW_KEY}:{conversation_id}', encoded))
+        INDEX.db.execute('INSERT OR REPLACE INTO conversation_state(key,value) VALUES(?,?)',
+                         (_WINDOW_KEY, encoded))
+    if len(_windows) >= _WINDOW_CACHE_MAX and conversation_id not in _windows:
+        _windows.pop(next(iter(_windows)))
+    _windows[conversation_id] = state
+    _legacy_window = state
     return state['anchor'] if projection_changed else None
 
 
@@ -594,7 +630,7 @@ async def measure_view(value: dict | None, conversation_id: str, spec, *,
     """
     if value is None:
         return None
-    window = _window_state()
+    window = _window_state(conversation_id)
     gap = bool(window.get('retention_gap')) if window.get('conversation_id') == conversation_id else False
     key = (value['revision'], window_anchor(conversation_id), gap, repr(spec), before_sequence, pending_text)
     cached = value.get('_context_count')

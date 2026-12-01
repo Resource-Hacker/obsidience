@@ -13,7 +13,7 @@ annotated-doc==0.0.5
 annotated-types==0.8.0
 anyio==4.14.2
 attrs==26.1.0
-authlib==1.8.0
+authlib==1.9.10
 autosaddler @ git+https://github.com/microsoft/AutoSaddler@6a2b7a9ab2412a8fe384fd5471d2a49b03a60013
 babel==2.18.0
 beautifulsoup4==4.15.0
@@ -37,9 +37,9 @@ filelock==3.32.3
 flatbuffers==25.12.19
 frozenlist==1.8.0
 fsspec==2026.7.0
-google-adk==2.11.0
+google-adk==2.15.1
 google-auth==2.61.0
-google-genai==2.29.0
+google-genai==2.34.0
 graphviz==0.21
 harness2==0.1.0+obsidience.1
 h11==0.16.0
@@ -122,7 +122,7 @@ unicode-rbnf==2.4.0
 urllib3==2.7.0
 uvicorn==0.52.4
 uvloop==0.22.1
-watchdog==6.0.0
+watchdog==7.1.1
 watchfiles==1.2.0
 websockets==15.0.1
 yarl==1.25.1

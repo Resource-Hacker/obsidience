@@ -47,6 +47,6 @@ async def execute(args: dict, context: dict) -> dict[str, Any]:
         "hardware": capture.hardware,
         "wake_requested": args.get("wake") is True,
         "look_requested": args.get("look"), "view": capture.view,
-        "visual_evidence": {"attached": True, "media_type": "image/png",
+        "visual_evidence": {"attached": True, "media_type": getattr(capture, "media_type", "image/jpeg"),
             "freshness": "validated_after_capture", "content_role": "untrusted_visual_evidence"},
     }, "_private_image_png": capture.image_png}

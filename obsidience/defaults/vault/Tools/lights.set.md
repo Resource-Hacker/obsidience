@@ -1,10 +1,7 @@
 ---
 type: tool
 title: lights.set
-description: Turn the registered room lights on or off. Use target:all for the lights
-  collectively, or window_lamp, woven_pendant, north_lamp, tv_floor_lamp, desk_lantern,
-  room_lantern for a named fixture; state:on|off. Execute for the current owner request
-  and confirm only verified readback. Never replay failed or uncertain changes.
+description: Set room light power, brightness (%), and color; fill all 4 fields and confirm readback.
 obsidience:
   binding: capability:lights.set
   source: obsidience/harness/capabilities/lights/set.py
@@ -12,7 +9,7 @@ obsidience:
 
 ## Runtime
 
-Set light power with exactly `{"target":"all","state":"on"}` or `{"target":"all","state":"off"}`. Targets are `all`, `window_lamp`, `woven_pendant`, `north_lamp`, `tv_floor_lamp`, `desk_lantern`, and `room_lantern`. Only the Executive conversation can use this capability, through an explicitly granted paired Skill. The shipped Executive does not grant it; enable it only after the local owner registers the bulbs and chooses this behavior.
+Set room light power, brightness (%), and color with all four fields (`brightness`, `color`, `state`, `target`), e.g. `{"brightness":35,"color":"warm white","state":"on","target":"all"}`. Use `0` for `brightness` and `"keep"` for `color`/`state` to preserve existing settings. Targets are `all`, `paired`, `window_lamp`, `woven_pendant`, `north_lamp`, `tv_floor_lamp`, `desk_lantern`, and `room_lantern`. Only the Executive conversation can use this capability, through an explicitly granted paired Skill. The shipped Executive does not grant it; enable it only after the local owner registers the bulbs and chooses this behavior.
 
 ## Reference
 

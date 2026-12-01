@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 import os
@@ -95,8 +96,15 @@ def _content(parts: list[types.Part]):
             mime = part.inline_data.mime_type.split(';', 1)[0].strip().lower()
             if not mime.startswith('image/'):
                 raise ValueError(f'The local model route does not send {mime} content')
+            raw = part.inline_data.data
+            if isinstance(raw, (bytes, bytearray, memoryview)):
+                encoded = base64.b64encode(raw).decode('ascii')
+            elif isinstance(raw, str):
+                encoded = raw.split(',', 1)[1] if raw.startswith('data:') and ',' in raw else raw
+            else:
+                raise ValueError('The local model route requires image bytes or base64 text')
             rows.append({'type': 'image_url', 'image_url': {
-                'url': f'data:{mime};base64,{base64.b64encode(part.inline_data.data).decode()}'}})
+                'url': f'data:{mime};base64,{encoded}'}})
         elif part.file_data or part.inline_data or part.executable_code or part.code_execution_result:
             raise ValueError('The local model route sends only text, image, call and result parts')
     return rows
@@ -248,6 +256,9 @@ class LocalModelClient:
                         raise ContextBudgetExceeded(PayloadCount(counted), limit)
                     raise ValueError(f'The model server refused this request at its exact input-token '
                                      f'guard ({limit} tokens); nothing was generated')
+                if response.status_code in {502, 503, 504}:
+                    from ...models import runtime as model_runtime
+                    model_runtime.invalidate_residency()
                 raise ValueError(f'{model} returned HTTP {response.status_code}: {text[:300]}')
             if limit is not None:
                 count = admitted_input_tokens(stream, limit)
@@ -263,14 +274,16 @@ class LocalLlm(BaseLlm):
     """ADK model over llama-server's OpenAI-compatible chat stream (see module docstring)."""
 
     base_url: str
+    model_lane: str | None = None
     llm_client: Any = Field(default_factory=LocalModelClient, exclude=True)
     # The fixed request arguments under LiteLlm's names; speech admission and
     # engine_guard read max_tokens and extra_body.input_token_limit here.
     _additional_args: dict = PrivateAttr(default_factory=dict)
 
-    def __init__(self, model: str, *, base_url: str, **kwargs: Any) -> None:
+    def __init__(self, model: str, *, base_url: str, model_lane: str | None = None, **kwargs: Any) -> None:
         client = kwargs.pop('llm_client', None)
-        super().__init__(model=model, base_url=base_url, **({'llm_client': client} if client else {}))
+        super().__init__(model=model, base_url=base_url, model_lane=model_lane,
+                         **({'llm_client': client} if client else {}))
         self._additional_args = dict(kwargs)
 
     @property
@@ -324,6 +337,12 @@ class LocalLlm(BaseLlm):
         if tools:
             body['tools'] = tools
         body.update(args.get('extra_body') or {})
+        # Resolve the current leased slot at request time (after hold_model / slot relaunch)
+        # so an LlmAgent built during a slot transition never sends an unpinned request.
+        if self.model_lane is not None:
+            from ...models import runtime as model_runtime
+            if (live_slot := model_runtime.LEASES.slots.get(self.model_lane)) is not None:
+                body['id_slot'] = live_slot
         return body
 
     async def generate_content_async(self, llm_request: LlmRequest, stream: bool = False
@@ -337,85 +356,98 @@ class LocalLlm(BaseLlm):
         calls: dict[int, dict] = {}
         usage = finish = last = final_text = final_calls = None
         done = logged = False
+        lane_guard = contextlib.nullcontext()
+        if self.model_lane is not None:
+            from ...models import runtime as model_runtime
+            lane_guard = model_runtime.lane_lock(self.model_lane)
         try:
-            async with llm.provider_client() as client:
-                source = await self.llm_client.acompletion(
-                    client=client, url=f'{self.base_url}/chat/completions', body=body, model=model)
-                try:
-                    async for event in source.events():
-                        if event.data == '[DONE]':
-                            done = True
-                            break
-                        try:
-                            data = json.loads(event.data)
-                        except ValueError:
-                            raise ValueError(f'{model} returned a non-JSON completion event') from None
-                        if not isinstance(data, dict):
-                            raise ValueError(f'{model} returned an invalid completion event')
-                        if 'error' in data:
-                            error = data['error']
-                            message = error.get('message') if isinstance(error, dict) else error
-                            raise ValueError(f'{model} failed mid-stream: {str(message)[:300]}')
-                        choices = data.get('choices') or []
-                        choice = next((row for row in choices if not row.get('index')), None)
-                        if not logged and (len(choices) > 1 or any(row.get('index') for row in choices)):
-                            logged = True
-                            logger.error('Multiple choices found in streaming response but only the first one will be used.')
-                        reason, signal = None, False
-                        if choice is not None:
-                            reason = choice.get('finish_reason')
-                            delta = choice.get('delta') or {}
-                            value = delta.get('reasoning_content')
-                            value = delta.get('reasoning') if value is None else value
-                            signal = bool(value or delta.get('content') or delta.get('tool_calls'))
-                            if isinstance(value, str) and value:
-                                part = types.Part(text=value, thought=True)
-                                thoughts.append(part)
-                                yield LlmResponse(content=types.Content(role='model', parts=[part]),
-                                                  partial=True, model_version=model)
-                            content = delta.get('content')
-                            if isinstance(content, str) and content:
-                                text.append(content)
-                                yield LlmResponse(content=types.Content(role='model', parts=[types.Part.from_text(
-                                    text=content)]), partial=True, model_version=model)
-                            for position, call in enumerate(delta.get('tool_calls') or []):
-                                function = call.get('function') or {}
-                                if call.get('type', 'function') != 'function' or not function:
-                                    continue
-                                name, arguments = function.get('name'), function.get('arguments')
-                                if not name and not arguments:
-                                    continue
-                                row = calls.setdefault(call.get('index', position),
-                                                       {'name': '', 'args': [], 'id': None, 'tracker': None})
-                                row['name'] += name or ''
-                                row['id'] = call.get('id') or row['id'] or str(call.get('index', position))
-                                partial_args = None
-                                if arguments:
-                                    row['args'].append(arguments)
-                                    row['tracker'] = row['tracker'] or _JsonPathTracker()
-                                    partial_args = row['tracker'].handle_chunk(arguments)
-                                yield LlmResponse(content=types.Content(role='model', parts=[types.Part(
-                                    function_call=types.FunctionCall(
-                                        id=row['id'], name=row['name'] or None,
-                                        partial_args=partial_args or None, will_continue=True))]),
-                                    partial=True, model_version=model)
-                            if reason:
-                                finish = last = reason
-                        if isinstance(data.get('usage'), dict):
-                            usage = _usage(data['usage'])
-                        # LiteLlm's segment rules; the engine sends one finish
-                        # reason, on an empty final delta, so one segment.
-                        if calls and (reason in ('tool_calls', 'length') or reason == 'stop' and not signal):
-                            final_calls = self._final(model, text, thoughts, calls, reason)
-                            text, thoughts, calls, last = [], [], {}, None
-                        elif (text or thoughts) and (reason == 'length' or reason == 'stop' and not signal):
-                            final_text = self._final(model, text, thoughts, None, reason)
-                            text, thoughts, last = [], [], None
-                finally:
-                    await source.aclose()
-        except httpx.TimeoutException:
+            loop = asyncio.get_running_loop()
+            async with lane_guard:
+                async with llm.provider_client() as client:
+                    source = await self.llm_client.acompletion(
+                        client=client, url=f'{self.base_url}/chat/completions', body=body, model=model)
+                    try:
+                        async with asyncio.timeout(llm.CHAT_TIMEOUT_SECONDS) as deadline:
+                            async for event in source.events():
+                                if event.data == '[DONE]':
+                                    done = True
+                                    break
+                                try:
+                                    data = json.loads(event.data)
+                                except ValueError:
+                                    raise ValueError(f'{model} returned a non-JSON completion event') from None
+                                if not isinstance(data, dict):
+                                    raise ValueError(f'{model} returned an invalid completion event')
+                                if 'error' in data:
+                                    error = data['error']
+                                    message = error.get('message') if isinstance(error, dict) else error
+                                    raise ValueError(f'{model} failed mid-stream: {str(message)[:300]}')
+                                choices = data.get('choices') or []
+                                choice = next((row for row in choices if not row.get('index')), None)
+                                if not logged and (len(choices) > 1 or any(row.get('index') for row in choices)):
+                                    logged = True
+                                    logger.error('Multiple choices found in streaming response but only the first one will be used.')
+                                reason, signal = None, False
+                                if choice is not None:
+                                    reason = choice.get('finish_reason')
+                                    delta = choice.get('delta') or {}
+                                    value = delta.get('reasoning_content')
+                                    value = delta.get('reasoning') if value is None else value
+                                    signal = bool(value or delta.get('content') or delta.get('tool_calls'))
+                                    if signal:
+                                        deadline.reschedule(loop.time() + llm.CHAT_TIMEOUT_SECONDS)
+                                    if isinstance(value, str) and value:
+                                        part = types.Part(text=value, thought=True)
+                                        thoughts.append(part)
+                                        yield LlmResponse(content=types.Content(role='model', parts=[part]),
+                                                          partial=True, model_version=model)
+                                    content = delta.get('content')
+                                    if isinstance(content, str) and content:
+                                        text.append(content)
+                                        yield LlmResponse(content=types.Content(role='model', parts=[types.Part.from_text(
+                                            text=content)]), partial=True, model_version=model)
+                                    for position, call in enumerate(delta.get('tool_calls') or []):
+                                        function = call.get('function') or {}
+                                        if call.get('type', 'function') != 'function' or not function:
+                                            continue
+                                        name, arguments = function.get('name'), function.get('arguments')
+                                        if not name and not arguments:
+                                            continue
+                                        row = calls.setdefault(call.get('index', position),
+                                                               {'name': '', 'args': [], 'id': None, 'tracker': None})
+                                        row['name'] += name or ''
+                                        row['id'] = call.get('id') or row['id'] or str(call.get('index', position))
+                                        partial_args = None
+                                        if arguments:
+                                            row['args'].append(arguments)
+                                            row['tracker'] = row['tracker'] or _JsonPathTracker()
+                                            partial_args = row['tracker'].handle_chunk(arguments)
+                                        yield LlmResponse(content=types.Content(role='model', parts=[types.Part(
+                                            function_call=types.FunctionCall(
+                                                id=row['id'], name=row['name'] or None,
+                                                partial_args=partial_args or None, will_continue=True))]),
+                                            partial=True, model_version=model)
+                                    if reason:
+                                        finish = last = reason
+                                if isinstance(data.get('usage'), dict):
+                                    usage = _usage(data['usage'])
+                                # LiteLlm's segment rules; the engine sends one finish
+                                # reason, on an empty final delta, so one segment.
+                                if calls and (reason in ('tool_calls', 'length') or reason == 'stop' and not signal):
+                                    final_calls = self._final(model, text, thoughts, calls, reason)
+                                    text, thoughts, calls, last = [], [], {}, None
+                                elif (text or thoughts) and (reason == 'length' or reason == 'stop' and not signal):
+                                    final_text = self._final(model, text, thoughts, None, reason)
+                                    text, thoughts, last = [], [], None
+                    finally:
+                        await source.aclose()
+        except httpx.TransportError:
+            from ...models import runtime as model_runtime
+            model_runtime.invalidate_probe(model)
+            raise
+        except (httpx.TimeoutException, TimeoutError):
             raise TimeoutError(f'{model} generation timed out after {llm.CHAT_TIMEOUT_SECONDS:g} seconds '
-                               'without data; no complete response was returned') from None
+                               'without token progress; no complete response was returned') from None
         if not done or not finish:
             raise ValueError(f'{model} completion stream ended before a complete response')
         if calls and final_calls is None:
@@ -560,13 +592,15 @@ def route(spec, effort: str, lane: str | None = None):
     ``local`` streams through the API's httpx pool (``LocalLlm``); ``litellm``
     is ADK's LiteLlm route. Both expose the same ``_additional_args``.
     """
+    from ...config import CONFIG
     from ...models import runtime as model_runtime
-    pinned = model_runtime.slot_fields(spec, model_runtime.EXECUTIVE_LANE if lane is None else lane)
+    effective_lane = model_runtime.EXECUTIVE_LANE if lane is None else lane
+    pinned = model_runtime.slot_fields(spec, effective_lane)
     max_tokens = spec.max_output_tokens
     kind = model_client()
-    key = (spec.id, spec.base_url, effort, kind, pinned.get('id_slot'), max_tokens)
+    key = (spec.id, spec.base_url, effort, kind, effective_lane, pinned.get('id_slot'),
+           spec.context_tokens, max_tokens, CONFIG.llm_temperature)
     if key not in _routes:
-        from ...config import CONFIG
         from ...models import llm
         from ...models.context import PROMPT_SAFETY_TOKENS
         extra = {'chat_template_kwargs': {'enable_thinking': effort != 'none'}, **pinned}
@@ -577,7 +611,7 @@ def route(spec, effort: str, lane: str | None = None):
         args = dict(max_tokens=max_tokens, temperature=CONFIG.llm_temperature,
                     parallel_tool_calls=False, timeout=llm.CHAT_TIMEOUT_SECONDS, extra_body=extra)
         if kind == 'local':
-            _routes[key] = LocalLlm(spec.id, base_url=spec.base_url, **args)
+            _routes[key] = LocalLlm(spec.id, base_url=spec.base_url, model_lane=effective_lane, **args)
         else:
             from google.adk.models.lite_llm import LiteLlm
             token = model_runtime.model_auth_headers().get('Authorization', '').removeprefix('Bearer ').strip()

@@ -342,11 +342,12 @@ def _embedder():
 _EMBED_BATCH = 8
 
 
-def embed_texts(texts: list[str]) -> np.ndarray:
+def embed_texts(texts: list[str], *, timeout: float | None = None) -> np.ndarray:
     """Unit vectors for exactly these texts (already carrying their task prefix)."""
     rows: list[list[float]] = []
+    kwargs = {"timeout": timeout} if timeout is not None else {}
     for start in range(0, len(texts), _EMBED_BATCH):
-        response = _embedder().post("/v1/embeddings", json={"input": texts[start:start + _EMBED_BATCH]})
+        response = _embedder().post("/v1/embeddings", json={"input": texts[start:start + _EMBED_BATCH]}, **kwargs)
         response.raise_for_status()
         rows += [item["embedding"] for item in sorted(response.json()["data"], key=lambda item: item["index"])]
     vecs = np.array(rows, dtype=np.float32)
@@ -706,7 +707,12 @@ class Index:
             eligible = np.array([i for i, ref in enumerate(refs) if ref in eligible_refs], dtype=np.intp)
             if not len(eligible):
                 return []
-        qv = embed_texts([query_embedding_text(query)])[0]
+        try:
+            qv = embed_texts([query_embedding_text(query)], timeout=10.0)[0]
+        except Exception as exc:
+            # Degrade gracefully to lexical retrieval when the embeddings service is restarting/unavailable.
+            print(f"[knowledge] embeddings query degraded to lexical-only: {type(exc).__name__}: {exc}")
+            return []
         chunk_sims = mat @ qv
         sims = np.maximum.reduceat(chunk_sims, starts)
         order = (np.argsort(-sims)[:k] if eligible is None
@@ -1044,10 +1050,21 @@ class Index:
         with self.lock:
             return self._hydrate_occurrence(task_ref, json.loads(row[0]))
 
-    def project_task_runtime(self, task_ref: str, meta: dict) -> dict:
+    def all_task_runtime(self) -> dict[str, dict]:
+        """Load every persisted Task runtime projection in one SQLite round-trip."""
+        with self.lock:
+            rows = self.db.execute("SELECT task_ref, state FROM task_runtime").fetchall()
+            return {
+                str(task_ref): self._hydrate_occurrence(str(task_ref), json.loads(state))
+                for task_ref, state in rows
+            }
+
+    def project_task_runtime(self, task_ref: str, meta: dict, *,
+                             runtimes: dict[str, dict] | None = None) -> dict:
         """Project current work without importing state from Article reads."""
         authored = {key: value for key, value in meta.items() if key not in TASK_RUNTIME_FIELDS}
-        return {**authored, "status": "draft", **(self.task_runtime(task_ref) or {})}
+        runtime = (runtimes.get(task_ref) if runtimes is not None else self.task_runtime(task_ref)) or {}
+        return {**authored, "status": "draft", **runtime}
 
     def mutate_task_runtime(
         self,

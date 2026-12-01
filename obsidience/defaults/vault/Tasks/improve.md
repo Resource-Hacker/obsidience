@@ -4,7 +4,7 @@ title: Improve
 obsidience:
   assignee: '[[Agents/Alexandria/Alexandria]]'
   model: auto
-  reasoning_effort: xhigh
+  reasoning_effort: high
   runbook: '[[Runbooks/improve]]'
   enabled: true
   triggers:
