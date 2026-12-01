@@ -65,9 +65,9 @@ This repository as indexed by
 [codebase-memory-mcp](https://github.com/DeusData/codebase-memory-mcp), laid out
 with the knowledge graph's spherical solver: folders, files, classes and
 functions, with calls and imports as cross-links. When a coding agent (Claude
-Code or Codex) searches or traces the code, the matched files and symbols light
-up and a card shows who asked, the query, the symbols with their paths and line
-ranges, and the call's duration. Saved files light up the same way.
+Code, Codex or Antigravity) searches or traces the code, the matched files and
+symbols light up and a card shows who asked, the query, the symbols with their
+paths and line ranges, and the call's duration. Saved files light up the same way.
 
 ## Voice
 
@@ -137,11 +137,14 @@ microphone (hardware echo cancellation)
   "On it." once.
 - **Barge-in.** Talking over a reply ducks it, holds it once you keep talking
   and resumes it after a false alarm.
-- **Model.** On the development machine the Executive is Gemma 4 26B-A4B on
-  llama.cpp, tensor-split across two RTX 4000 Ada cards with a two-token MTP
-  draft. The fixed turn rules live in the cached system prompt, and the warm
-  model slot is saved and restored across restarts (about 155 ms instead of a
-  four-second cold prefill).
+- **Model and reflexes.** On the development machine the Executive runs Gemma 4
+  26B-A4B on `llama.cpp v1.1.0` (`b12774`) with a tracked 5-patch series,
+  tensor-split across two RTX 4000 Ada cards with a two-token MTP draft, pinned
+  SWA checkpoint save/restore (~17 ms) and a compacted ~8.5K-token Executive
+  prefix. Warm slots stay resident for conversation, background Tasks and
+  optional staged voice reasoning (`voice_staged_reasoning`), while exact HassIL
+  reflexes handle routine light, TV, media-pause and clock commands with no
+  model call.
 
 [DESIGN.md](DESIGN.md) states the speech admission rules and
 [Real-time Executive](obsidience/defaults/vault/Architecture/Harness/real-time-executive.md)
@@ -153,17 +156,22 @@ describes the runtime.
   one Google ADK conversation for the Executive. Its identity Article
   owns its instructions and its direct Skill catalog; there is no router or
   preliminary model call. Realtime speech uses Pipecat transport, a CPU wake-word
-  spotter, NeMo/Nemotron streaming recognition and Pocket TTS; the Executive
-  predicts the end of your turn and starts answering before you finish (see
-  [Voice](#voice)).
+  spotter, NeMo/Nemotron streaming recognition and Pocket TTS; exact HassIL
+  reflexes handle routine light, TV and playback controls with zero model calls,
+  and the Executive predicts the end of your turn and starts answering before
+  you finish (see [Voice](#voice)).
 - **A knowledge graph you review.** Knowledge follows the
   [LLM-wiki pattern](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f):
-  immutable Sources, an agent-maintained Markdown wiki and its schema are plain
-  files. Agents stage proposals; accepted changes land through Review and a
-  local Git audit trail, then flow into retrieval and the graph.
-- **Specialist Agents.** Darwin researches and hands off cited Sources,
-  Alexandria curates and links Articles, Heimdall checks evidence and performs
-  receipt-safe recovery. They orbit the Executive in the graph.
+  immutable Sources, an agent-maintained Open Knowledge Format v0.3 Markdown
+  wiki and its schema are plain files. Agents stage proposals; accepted changes
+  land through Review and a local Git audit trail, then flow into hybrid
+  retrieval and the graph.
+- **Specialist Agents and self-improvement.** Darwin researches and hands off
+  cited Sources, Alexandria curates and links Articles, and Heimdall checks
+  evidence, performs receipt-safe recovery and improves Agent or Runbook
+  instructions through Harness2 Audit (with local or signed-in Codex, Claude
+  Code or Antigravity cloud proposers while trials keep the local model). They
+  orbit the Executive in the graph.
 - **Hindsight memory.** Optional per-Agent memory banks hold facts, experiences
   and consolidated observations with original dates. Recall is bounded, and
   memory stays separate from accepted knowledge.
@@ -316,12 +324,15 @@ recent screen history. The same Agent turn then receives a temporal overview
 and, when the sampled scene changed, selected detailed frames. Existing speech
 can play while the next model step reasons; cancellation drains the owned work.
 
-This reuses the screen recorder's GPU-encoded RAM history. The model currently
-receives labelled PNG images after CPU decoding, not a CUDA video buffer or
-mid-generation context updates. The shared continuation contract is available
-for additional read-only adapters; only voice `computer.replay` opts in today.
-See [Progressive perception](docs/modules/harness/progressive-perception.md) for
-the implementation, limits, and the researched native-video alternatives.
+This reuses the screen recorder's GPU-encoded RAM history. Replay and regional
+OCR keep lossless PNG images after CPU decoding, while `computer.observe` and
+`camera.observe` VLM transport uses full-detail JPEG q92 (`subsampling=0`, up to
+1,120 Gemma 4 image tokens / `2,580,480` px) with single base64 encoding, not a
+CUDA video buffer or mid-generation context updates. The shared continuation
+contract is available for additional read-only adapters; voice `computer.replay`
+and regional `computer.observe` OCR opt in today. See
+[Progressive perception](docs/modules/harness/progressive-perception.md) for the
+implementation, limits, and the researched native-video alternatives.
 
 ## Built on
 
@@ -381,8 +392,8 @@ flowchart LR
 | Harness2 | Instruction refinement search | [google-research/harness2](https://github.com/google-research/harness2) | Apache-2.0 |
 | AutoSaddler | Durable candidates and trials | [microsoft/AutoSaddler](https://github.com/microsoft/AutoSaddler) | MIT |
 | Hindsight | Per-Agent historical memory | [vectorize-io/hindsight](https://github.com/vectorize-io/hindsight) | MIT |
-| Open Knowledge Format | Article file format | [GoogleCloudPlatform/open-knowledge-format](https://github.com/GoogleCloudPlatform/open-knowledge-format) | Apache-2.0 |
-| llama.cpp | Local model and embedding server | [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) | MIT |
+| Open Knowledge Format | Article file format (OKF 0.3) | [open-knowledge-format/open-knowledge-format](https://github.com/open-knowledge-format/open-knowledge-format) | Apache-2.0 |
+| llama.cpp | Local model (`v1.1.0`) and embedding server | [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) | MIT |
 | Pipecat | Speech pipeline and local audio | [pipecat-ai/pipecat](https://github.com/pipecat-ai/pipecat) | BSD-2-Clause |
 | NVIDIA NeMo | Streaming speech recognition | [NVIDIA-NeMo/Speech](https://github.com/NVIDIA-NeMo/Speech) | Apache-2.0 |
 | Pocket TTS | Speech synthesis | [kyutai-labs/pocket-tts](https://github.com/kyutai-labs/pocket-tts) | MIT |
@@ -471,9 +482,9 @@ follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 Obsidience is developed and maintained by
 [Resource-Hacker](https://github.com/Resource-Hacker), with AI-assisted engineering
-from **Claude Code (Anthropic)** and **Codex (OpenAI)**. Their contributions include
-implementation, debugging, architecture review and documentation under the
-maintainer's direction.
+from **Claude Code (Anthropic)**, **Codex (OpenAI)** and **Antigravity (Google)**.
+Their contributions include implementation, debugging, architecture review and
+documentation under the maintainer's direction.
 
 ## Security
 

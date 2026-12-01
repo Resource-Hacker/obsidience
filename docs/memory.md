@@ -48,18 +48,24 @@ flowchart LR
   idempotent. `accepted` (native acknowledgement) is distinct from `extracted`
   (the exact completed extraction with error-free children).
 - **Automatic recall.** Each owner turn takes one bounded recall under a
-  750 ms deadline: the request alone and, concurrently, the request joined with
-  the one it follows. A failed query leaves the successful results with a
-  compact `partial` notice; if both fail, the model receives an `unavailable`
-  notice. Each memory shows its local recording time and age.
+  750 ms deadline. Standalone requests run one query on the current request;
+  short utterances, follow-up/anaphoric cues or recent follow-ups add a second
+  concurrent query joining the request with the one it follows. A failed query
+  leaves the successful results with a compact `partial` notice; if all fail,
+  the model receives an `unavailable` notice. Each memory shows its local
+  recording time and age.
 - **Explicit recall and notes.** `observations.recall` allows six seconds for a
   scoped query; `observations.retain` adds an unverified note to the Agent's own
   bank. Neither publishes Knowledge.
-- **The conversation window.** The provider sees the conversation from an
-  anchor that rebases at idle edges (normally beyond six exchanges or 4,000
-  estimated tokens, down to the newest three within 2,000). Eligible exchanges
-  wait for confirmed extraction before they leave the window, so recall can
-  supply them later. There is no summary compaction.
+- **Incremental refresh.** Bank `refresh()` reads incremental deltas from the
+  bank's `updated_at` watermark rather than rescanning the full bank on each
+  sync.
+- **The conversation window.** Each conversation maintains its own provider
+  window anchor that rebases at idle edges (normally beyond six exchanges or
+  4,000 estimated tokens, down to the newest three within 2,000; unanchored
+  sessions stay bounded at 200 events). Eligible exchanges wait for confirmed
+  extraction before they leave the window, so recall can supply them later.
+  There is no summary compaction.
 
 ## Mental models and curation
 
@@ -70,8 +76,9 @@ content changes, it becomes one immutable Source and one
 `observations.memory.ready` occurrence for Alexandria's Curate Task, which reads
 the whole page, compares accepted Knowledge and stages at most three
 recommendations, always through owner Review. Curation output never re-enters
-Hindsight. `memory_summary = false` keeps the cached pages out of the prompt
-while recall continues ([Configuration](configuration.md#conversation)).
+Hindsight. `memory_summary = false` keeps the cached pages out of the prompt and
+skips background mental-model polling and recall-digest loops while per-turn
+recall continues ([Configuration](configuration.md#conversation)).
 
 ## The Memory view
 

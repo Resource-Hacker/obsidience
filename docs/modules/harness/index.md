@@ -36,14 +36,31 @@ a thin ADK model that streams from the local
 - **One session per conversation** in `state/adk-sessions.sqlite3`; only New
   Conversation rotates it. Speech lifetime is not conversation lifetime. The
   user turn is stored before execution; an assistant turn only for a current,
-  completed, nonempty reply.
-- **Window, not compaction.** The provider sees the conversation from one
-  anchor that moves only at idle edges ([Memory](../../memory.md#flow)).
-- **Finite lanes.** A HassIL grammar lane executes complete simple commands
-  (lights and TV on/off, pause/stop, local time) as one exact dispatch with no
-  model call. A one-token scorer can choose among schema-valid proposals for a
-  few registered operations; everything else uses native generation. These are
-  provider modes, never a router.
+  completed, nonempty reply. `sessions.refresh()` caches reads by file stat and
+  write generation.
+- **Window, not compaction.** Each conversation keeps its own window anchor that
+  moves only at idle edges, with unanchored sessions bounded at 200 events
+  ([Memory](../../memory.md#flow)).
+- **Compacted prompt and KV stability.** The Executive system prompt and all 27
+  Tool schemas are compacted (~45% token reduction, ~15.4K → ~8.5K Gemma 4
+  tokens) with zero dynamic per-turn tool filtering so the KV prefix cache stays
+  warm, paired with small-model alias normalization and structured argument
+  diagnostics. Specialist Tasks keep Turn-0 tool JSON schemas stable across
+  steps 1+ (gating schema tightening to the final step or post-strike while
+  Python admission checks enforce every constraint on each call).
+- **Finite lanes.** A zero-LLM HassIL grammar lane executes complete simple
+  commands — lights (power, brightness percentages, dim/brighten, color presets),
+  TV (power, playback, volume level/step, mute/unmute), media pause/stop and
+  local time — as one exact dispatch with no model call. A one-token scorer can
+  choose among schema-valid proposals for a few registered operations;
+  everything else uses native generation. These are provider modes, never a
+  router.
+- **Hybrid retrieval and authoring checks.** Interactive retrieval applies the
+  dense-similarity floor (`>= 0.75`) to dense hits only, preserving exact BM25
+  lexical hits and lexical-only fallback when embeddings degrade; passage
+  extraction (`hit_passage()`) runs lazily on final top-K refs. The executor
+  warns when an Agent Article places `##` sections outside `## Runtime` or
+  `## Reference`.
 - **Interpretation rules.** Health questions use `harness.status`; visible
   content needs fresh `computer.observe`; physical surroundings need fresh
   camera evidence. Quoted examples, hypotheticals and bare application names
@@ -54,7 +71,9 @@ a thin ADK model that streams from the local
 - **Completion checks.** Claims of opening, unlocking or pausing need this
   Run's matching verified receipt; ungrounded claims return to the loop.
 
-Specialist Tasks run on the same loop and capability core; see
+Specialist Tasks run on the same loop and capability core; background scheduler
+ticks (20 s) and post-turn `INDEX.sync()` run off the event loop, with batched
+`INDEX.all_task_runtime()` reads and cached tool-article hashes. See
 [Tasks](../../articles/tasks.md#how-tasks-run).
 
 ## Context accounting
@@ -68,9 +87,14 @@ reconnected or replayed. Reasoning stays private.
 
 ## Models and hardware residency
 
-- Hardware is a set of independent component slots; persisted owner selections
-  beat code fallbacks. A Task's model lease displaces only overlapping
-  components and restores the saved selection afterwards.
+- Hardware is a set of independent component slots coordinated by a
+  writer-preferring `_ResidencyRWLock`, per-lane `lane_lock()` held only across
+  HTTP SSE generation (released across Tool I/O) and a 3 s cached `_probe()`.
+  Persisted owner selections beat code fallbacks. A Task's model lease
+  displaces only overlapping components and restores the saved selection
+  afterwards. When `voice_staged_reasoning = true`, a third warm slot
+  (`EXECUTIVE_THINK_LANE`) runs staged Phase 2 reasoning without evicting
+  `TASK_LANE`.
 - Models are never substituted, and context, precision or resources are never
   reduced to make one fit; layers do not spill to CPU unless an owner-approved
   profile allows it.
@@ -78,7 +102,11 @@ reconnected or replayed. Reasoning stays private.
   source manifest, benchmark (same prompt, 256-token ceiling, one discarded
   warmup, three samples) and apply the smallest measured configuration change.
 - **Settings → AI & Voice** owns residency and the microphone, speaker, camera
-  and voice choices; hardware monitoring is read-only.
+  and voice choices; hardware monitoring is read-only. Optional owner camera
+  tracking (`realtime/owner_tracking.py`) uses `framestep=3` (5 fps preserving
+  V4L2 PTS), 640×360 YuNet with ×2 scaling, static-scene 1 Hz motion
+  throttling, face-absent ONNX person-detector gating, 1 Hz SFace
+  re-verification and an event-driven parked motor loop (~41% → ~11% live CPU).
 
 ## In this section
 

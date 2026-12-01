@@ -15,16 +15,23 @@ benchmark installer or second scheduler is started. An external agent CLI runs
 only when the Audit Task selects a cloud session model (below).
 
 Candidates may edit only the bound Agent identity or Runbook instruction body,
-using the existing whole-unit mutation validator. Article links, metadata,
-capability grants, model configuration and code remain outside this scope.
-All candidate Tool calls are intercepted by the existing ADK trial evaluator.
-The optimizer never reruns the real task to measure a candidate.
+using the existing whole-unit mutation validator (`UNIT_TEXT_LIMIT = 12_000`;
+returning `edits: []` keeps the base instructions without a separate `keep_base`
+flag). Proposal sessions receive structured failing-boundary diagnostics
+(`allowed_tools`, narrowed boundary, failing call, prior steps and editable
+scope). Article links, metadata, capability grants, model configuration and code
+remain outside this scope. All candidate Tool calls are intercepted by the
+existing ADK trial evaluator. The optimizer never reruns the real task to
+measure a candidate.
 
 Harness2's preference for a final candidate is not acceptance. Publication still
-requires the existing repeated baseline/control comparison, training improvement,
-control pass floor and regression limits, Tool-count check and applicable
-Executive latency check. Missing evidence and execution errors cannot become
-success. The incumbent instructions remain when no candidate qualifies.
+requires the existing repeated baseline/control comparison: a genuine net
+training gain (`TRAIN_MARGIN = 2` passes above baseline rate, with
+`TRAIN_PASS_FLOOR = 0.80` on single-case train or strict non-regressing net gain
+on multi-case train), zero per-case control regression with at least a 75%
+control pass floor, Tool-count check and applicable Executive latency check.
+Missing evidence and execution errors cannot become success. The incumbent
+instructions remain when no candidate qualifies.
 A stage whose one correction retry still returns an edit the validator refuses
 keeps the current instructions, as upstream specifies; the report lists it as a
 resolved failure with the validator's text and the comparison sets the verdict.
@@ -41,18 +48,23 @@ Audit resumes the same persisted job. A returned report is never resumed.
 
 Only training evidence reaches proposals, composition or lesson extraction.
 Control cases and results stay outside that context. Retained lessons are bounded
-private optimizer evidence, not accepted Knowledge or Hindsight Memory. A case
-freezes its prior experience; later publications cannot change a resumed search.
-New lessons become eligible only after independently validated instruction
+private optimizer evidence, not accepted Knowledge or Hindsight Memory, and are
+scoped by `(target_ref, failure_category, evaluator_major)` so validated lessons
+transfer across unrelated Article edits and minor code updates. A case freezes
+its prior experience; later publications cannot change a resumed search. New
+lessons become eligible only after independently validated instruction
 publication and its committed Audit/Review evidence.
 
-## Cloud proposer sessions (Codex, Claude Code)
+## Cloud proposer sessions (Codex, Claude Code, Antigravity)
 
 The model catalog also lists cloud session models offered by the installed,
 signed-in CLIs: `codex:<model>` for every model `codex debug models` lists for
 the ChatGPT login, `codex:default` (the model set in `~/.codex/config.toml`),
-and `claude:fable|opus|sonnet|haiku`, aliases Claude Code resolves to the newest
-model of each family when it runs (`fable` is Anthropic's most capable family).
+`claude:fable|opus|sonnet|haiku`, aliases Claude Code resolves to the newest
+model of each family when it runs (`fable` is Anthropic's most capable family),
+and `antigravity:<model>` for every model `agy models` lists for the Google AI
+Ultra login (such as `antigravity:gemini-4-neon` or effort-suffixed slugs), plus
+`antigravity:default` (the effort-adjusted default Gemini family).
 Only the Audit Task can select one. Then every proposal, composition and
 reflection session runs through that CLI with the same system text, input and
 JSON schema the local model receives; the output still passes the whole-unit
@@ -62,14 +74,22 @@ so changing it invalidates prepared cases.
 Each session is one structured answer with no tools: `codex exec` with
 `--ignore-user-config`, a read-only sandbox, an empty working directory, shell,
 web, multi-agent, memory, plugin, hook and fast/ultrafast features disabled and
-`service_tier="default"`; or `claude -p` with `--tools ""`, `--safe-mode` (no
+`service_tier="default"`; `claude -p` with `--tools ""`, `--safe-mode` (no
 hooks, MCP servers or CLAUDE.md), no saved session, a replaced system prompt and
-a per-session `--max-budget-usd` estimate cap. Audit's reasoning maps none/low,
-medium, high to the same CLI levels and xhigh to `max`, the deepest level without
-delegation (Codex `ultra` adds sub-agent delegation, which a tool-less session
-cannot use). A cloud session holds no local model lease and may take up to ten
-minutes; the job budget still bounds the whole optimization. A CLI that answers
-without a complete structured result is a failed session, like invalid output.
+a per-session `--max-budget-usd` estimate cap; or headless `agy` with
+`--input-format stream-json`, `--output-format stream-json`, `--json-schema`,
+`--disable-slash-commands`, a generated deny-all `--settings` file
+(`permissions.deny: ["*"]`, `allowNonWorkspaceAccess: false`),
+`OBSIDIENCE_SKIP_TURN_BRIDGE=1` (preventing completed-turn handoff recursion)
+and fail-closed rejection if any `tool` step appears in the stream. For Codex
+and Claude Code, Audit's reasoning maps none/low, medium, high to the same CLI
+levels and xhigh to `max`, the deepest level without delegation (Codex `ultra`
+adds sub-agent delegation, which a tool-less session cannot use); for
+Antigravity, `none`/`low` map to `low` and `medium`, `high`, `xhigh` map
+directly to the model family's matching effort slug. A cloud session holds no
+local model lease and may take up to ten minutes; the job budget still bounds
+the whole optimization. A CLI that answers without a complete structured result
+is a failed session, like invalid output.
 
 The CLIs return no client-side function calls, so they cannot run Obsidience's
 native Tool loop. Audit's own short loop (`harness.optimize`, then completion)
@@ -109,9 +129,9 @@ separate `codex login` into that home is the fully documented alternative.
 
 Session input is training trajectories, objectives, conversation excerpts,
 Knowledge and Tool/Skill text from the frozen case: selecting a cloud model sends
-that Vault and conversation content to OpenAI or Anthropic. Usage counts against
-the ChatGPT or Claude plan limits; Claude Code's subscription terms assume
-ordinary individual use, so prefer local Audit for routine volume.
+that Vault and conversation content to OpenAI, Anthropic or Google. Usage counts
+against the ChatGPT, Claude or Google AI Ultra plan limits; prefer local Audit
+for routine volume.
 
 ## Dependency and rollback
 

@@ -58,19 +58,27 @@ flowchart LR
   port -->|"changed mental-model page<br/>becomes one Source"| curate
 ```
 
-- **Delivery.** Accepted public conversation turns and completed specialist
-  reports enter a durable outbox in the Harness ledger. Stable operation and
-  document IDs make acceptance idempotent; a row becomes `accepted` only when
-  Hindsight acknowledges the exact operation, and `extracted` only when the
-  native batch and every child completed without extraction errors.
+- **Delivery.** Accepted public conversation turns (including Codex, Claude Code
+  and Antigravity handoffs via `POST /api/turns/complete`) and completed
+  specialist reports enter a durable outbox in the Harness ledger. Stable
+  operation and document IDs make acceptance idempotent; a row becomes
+  `accepted` only when Hindsight acknowledges the exact operation, and
+  `extracted` only when the native batch and every child completed without
+  extraction errors.
 - **Recall.** The Executive loop takes one bounded automatic recall per owner
-  turn (750 ms deadline, two concurrent queries, at most three memories). The
+  turn (750 ms deadline, at most three memories). Standalone requests fire a
+  single recall; short utterances, follow-up/anaphoric cues or recent follow-ups
+  run a second concurrent query joining the request with the one it follows. The
   explicit `observations.recall` Tool allows six seconds. Neither calls
   generative Reflect, and memory is never treated as current screen evidence.
-- **Mental models.** The Executive bank keeps three native mental models (owner
-  preferences and permissions, workstation changes, recent decisions). A changed
-  page becomes one attested Source and one Curate occurrence for Alexandria,
-  which stages at most three recommendations for owner Review.
+- **Mental models and incremental refresh.** The Executive bank keeps three
+  native mental models (owner preferences and permissions, workstation changes,
+  recent decisions). A changed page becomes one attested Source and one Curate
+  occurrence for Alexandria, which stages at most three recommendations for
+  owner Review. Setting `memory_summary = false` both omits cached pages from
+  the prompt and skips background mental-model polling and recall-digest loops.
+  Bank `refresh()` fetches incremental deltas from the bank's `updated_at`
+  watermark instead of rescanning the full bank.
 - **Dedicated worker.** The API process serves requests only; upstream's
   `hindsight-worker` runs retain, consolidation and refresh in its own process,
   so background model work cannot stall voice-time recall. One SIGTERM drains it

@@ -33,29 +33,39 @@ flowchart LR
   end is recorded as an implementation finding and admits no job.
 - **One step, one worker.** The default performs one sequential refinement
   step: baseline, a general candidate, a task-specific candidate, then a
-  composed candidate. The existing model owner handles every proposal and
-  trial; no external agent CLI, provider server or second scheduler starts.
+  composed candidate. The existing model owner handles every local proposal and
+  trial; when `Tasks/audit` explicitly selects a `codex:*`, `claude:*` or
+  `antigravity:*` cloud model, proposal, composition and reflection sessions run
+  tool-less through that signed-in CLI while trials still run on the affected
+  Agent's local model. No provider server or second scheduler starts.
 - **Trials dispatch no effect.** Each call is answered by frozen results or
   the contract validator. A captured decision may first take up to four
   read-only steps (Source and Article reads, search, `vault.validate`),
   answered from the current Vault. Executive trials run in an isolated
   in-memory session with no Hindsight recall or writeback.
-- **Scope of edits.** Candidates change only the bound Agent identity or
-  Runbook instruction body, by replacing one whole paragraph or list item or
-  adding one after it. Links, metadata, grants, model configuration and code
-  stay out of scope.
+- **Scope of edits.** Proposal sessions receive structured failing-boundary
+  diagnostics (`allowed_tools`, narrowed boundary, failing call, prior steps and
+  editable scope). Candidates change only the bound Agent identity or Runbook
+  instruction body by replacing or adding whole paragraphs or list items (up to
+  `UNIT_TEXT_LIMIT = 12_000` characters per unit; `edits: []` keeps the base
+  instructions). Links, metadata, grants, model configuration and code stay out
+  of scope.
 
 ## Acceptance
 
 Harness2's preference for a final candidate is not acceptance. The composed
 candidate receives independent, full baseline/candidate measurements:
 
-- it must pass every training trial, at least four of which the baseline
-  failed;
-- the controls must not pass less often in total, nor any single control by
-  two or more repetitions, nor average over half a Tool call more;
+- it must show a genuine net training gain of at least `TRAIN_MARGIN = 2` passes
+  above the baseline rate across the job, reaching at least
+  `TRAIN_PASS_FLOOR = 0.80` pass rate on single-case train (or strict
+  non-regressing multi-case net gain with at least 50% overall pass rate or an
+  improved case reaching 80%);
+- no held-out control may regress below its baseline pass count, nor average
+  over half a Tool call more on passing control trials;
 - because controls the baseline mostly fails cannot show a regression, the
-  candidate must itself pass at least three quarters of the control trials;
+  candidate must itself pass at least three quarters (`0.75`) of the control
+  trials;
 - for the Executive at reasoning `none`, a latency bound applies.
 
 Missing evidence and execution errors never become success; the incumbent
@@ -69,7 +79,9 @@ Publication revalidates inputs, code, model and the returned receipt. The
 owner-set `optimization_auto_apply` field on `Tasks/audit` (default **off**)
 may publish validated instruction bodies automatically; metadata, grants,
 model configuration and code always keep Review. Retained lessons are bounded
-private optimizer evidence, not accepted Knowledge or Hindsight memory.
+private optimizer evidence, not accepted Knowledge or Hindsight memory, scoped
+by `(target_ref, failure_category, evaluator_major)` so validated lessons carry
+across unrelated Article edits and minor code updates.
 
 ## Backend selection and rollback
 

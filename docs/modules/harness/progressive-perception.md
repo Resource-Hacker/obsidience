@@ -145,9 +145,12 @@ barge-in path retains ownership of interruptions. Replay itself adds no
 audio capture or recognition pipeline.
 
 New evidence enters **between model steps**. It is not inserted into an
-already decoding model request. The transport still sends PNG image content
-through the existing HTTP llama.cpp route. Native video MIME input is currently
-rejected by that ADK model adapter.
+already decoding model request. `computer.observe` and `camera.observe` VLM
+transport encodes frames as JPEG q92 (`subsampling=0`) with single base64
+encoding while preserving full 1,120 Gemma 4 image tokens (`2,580,480` px);
+`computer.replay` frames and regional OCR crops retain lossless PNG over the
+same HTTP llama.cpp route. Native video MIME input is currently rejected by
+that ADK model adapter.
 
 | Capability | Status and boundary |
 | --- | --- |
@@ -155,17 +158,21 @@ rejected by that ADK model adapter.
 | Endpoint → overview → optional detail | Implemented for non-Task voice replay; audible acceptance is installation-specific. |
 | One final replay result for text and Tasks | One-result compatibility path. |
 | Evidence added during an ongoing model generation | Not implemented; each stage starts another model step. |
-| Native timestamped video input | Not integrated into this adapter; the model receives labelled PNG images. |
+| Native timestamped video input | Not integrated into this adapter; replay sends labelled PNGs and live screen/camera observations send full-detail JPEG q92 (`2,580,480` px / 1,120 tokens). |
 | Full-duplex audiovisual model session | Not implemented by this change. Existing speech/TTS overlap and barge-in remain separate mechanisms. |
-| GPU-resident capture-to-model tensors | Not implemented; the current path includes encoded buffers, CPU decode, PNG serialization and HTTP transfer. |
+| GPU-resident capture-to-model tensors | Not implemented; the current path includes encoded buffers, CPU decode, image serialization and HTTP transfer. |
 | Progressive web, code, document or log adapters | Proposed applications of the shared contract, requiring explicit adapter work. |
 
 ## Transport and accuracy limits
 
-The current model route receives labelled PNG images over HTTP. Replay includes
-encoded host clips, CPU decoding, image serialization and separate model steps.
-It does not accept new evidence inside an already decoding request, native
-continuous audiovisual input or GPU-resident capture-to-model tensors.
+The current model route receives images over HTTP: full-detail JPEG q92
+(`subsampling=0`, up to 1,120 Gemma 4 image tokens / `2,580,480` px, single
+base64 encoding) for `computer.observe` and `camera.observe` VLM transport, and
+lossless PNG for regional OCR crops and labelled `computer.replay` frames.
+Replay includes encoded host clips, CPU decoding, image serialization and
+separate model steps. It does not accept new evidence inside an already
+decoding request, native continuous audiovisual input or GPU-resident
+capture-to-model tensors.
 
 Image budgets and source preparation bound detail. A small thumbnail can lose
 labels that a later crop cannot recover. Historical samples can miss brief

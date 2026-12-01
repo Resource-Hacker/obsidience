@@ -1,7 +1,7 @@
 # Document format (OKF)
 
 Every Obsidience Article is one plain Markdown file with YAML frontmatter in the
-[Open Knowledge Format](https://github.com/GoogleCloudPlatform/open-knowledge-format)
+[Open Knowledge Format](https://github.com/open-knowledge-format/open-knowledge-format)
 (OKF). The Vault is an OKF *bundle*: a directory of such files that any OKF
 reader, Markdown editor or Git tool can open without Obsidience.
 
@@ -12,8 +12,8 @@ not an agent runtime here, and nothing in a document grants trust or authority.
 
 | | |
 | --- | --- |
-| Specification | [OKF v0.2 `SPEC.md`](https://github.com/GoogleCloudPlatform/open-knowledge-format/blob/ad30107c31c06aec8a7d5636e0d1058118604e6f/SPEC.md) |
-| Pinned revision | `ad30107c31c06aec8a7d5636e0d1058118604e6f` (2026-08-21) |
+| Specification | [OKF v0.3 `SPEC.md`](https://github.com/open-knowledge-format/open-knowledge-format/blob/527e81aff55992be21507e97004286789126f88c/SPEC.md) |
+| Pinned revision | `527e81aff55992be21507e97004286789126f88c` (2026-11-18) |
 | License | Apache-2.0, notice in [`LICENSES/OpenKnowledgeFormat-Apache-2.0.txt`](https://github.com/Resource-Hacker/obsidience/blob/main/LICENSES/OpenKnowledgeFormat-Apache-2.0.txt) |
 | Recorded in | [`artifacts.lock.json`](https://github.com/Resource-Hacker/obsidience/blob/main/artifacts.lock.json) (`open_knowledge_format`) |
 
@@ -73,6 +73,7 @@ Fields the specification defines stay at the root with their upstream shapes.
 | `generated` | `{by, at}` | Who or what produced the current content. |
 | `verified` | `{by, at}` or a list of them | Imported confirmation events. Kept as data; never Review approval or authority. |
 | `status` | `draft`, `stable` or `deprecated` | Document lifecycle only; absent means `stable`. Never Task progress. |
+| `superseded_by` | path or URI | Standard OKF v0.3 successor pointer when `status: deprecated` (legacy `obsidience.superseded_by` on older archived Articles is still accepted on read). |
 | `stale_after` | timestamp | The Article is stale from this instant; maintenance proposes an update. |
 | `usage_window` | `{from, to}` | Frames `sources[].usage_count`. |
 
@@ -80,12 +81,16 @@ OKF's Attested Computation fields (`runtime`, `parameters`, `computation`,
 `executor`, `attester`) are reserved at the root as well; no Obsidience Article
 type uses them.
 
-Every OKF timestamp is an ISO 8601 datetime **with an offset**, for example
-`2026-10-19T08:30:00Z`. A date alone (`2026-10-19`) names a different instant in
-every timezone and is reported. Actors in `generated.by` and `verified[].by`
-follow the OKF convention: `human:<id>` for a person, `process:<id>` for an
-automated process (the System inventory writes `process:obsidience-system-inventory`),
-or `<producer>/<version>` for an agent or tool.
+Every OKF v0.3 timestamp is either an RFC 3339 date-time **with an offset**
+(for example `2026-11-30T08:30:00Z`) or a `YYYY-MM-DD` full-date (for example
+`2026-11-30`, treated as UTC midnight when compared). Actors in `generated.by`,
+`verified[].by` and `sources[].author` follow the OKF v0.3 grammar: any
+`<scheme>:<id>` (such as `human:<id>`, `team:<id>`, `process:<id>` — the System
+inventory writes `process:obsidience-system-inventory` — or a producer-defined
+scheme) or `<producer>/<version>`. `okf.trust_tier()` computes OKF v0.3's
+advisory trust tier (`unverified`, `machine-confirmed` or `human-reviewed`) from
+current `verified` events only (`verified[].at >= generated.at`), ignoring
+historical verifications that predate regeneration.
 
 ### The `obsidience` namespace
 
@@ -151,7 +156,7 @@ title: Ingest
 obsidience:
   assignee: '[[Agents/Alexandria/Alexandria]]'
   runbook: '[[Runbooks/ingest-sources]]'
-  reasoning_effort: low
+  reasoning_effort: medium
   triggers:
   - source.inbox
 ---
@@ -243,25 +248,32 @@ OKF reserves `index.md` (a directory listing) and `log.md` (an update history)
 at every level. In the Vault they are never Articles: the Harness never reads
 them as Articles, refuses to write an Article under those names (in any letter
 case), and leaves them out of the graph. If you add one by hand, it must follow
-OKF: an `index.md` has no frontmatter except an optional `okf_version` at the
-Vault root, and a `log.md` groups entries under `## YYYY-MM-DD` headings.
-`vault.validate` checks both.
+OKF v0.3: a bundle-root `index.md` may carry `okf_version`, `title`,
+`description` and `license` (plus extension keys, never `type`), subdirectory
+`index.md` and `log.md` carry no frontmatter, and `log.md` groups entries under
+`## YYYY-MM-DD` headings. `vault.validate` checks both.
 
 ## Validation
 
 `vault.validate` checks the Vault in this order:
 
 1. **OKF conformance** of every document (errors fail validation): parseable
-   frontmatter, a non-empty `type`, and the reserved-document structure.
-2. **Article profile** of every Article (errors fail validation): one of the six
-   types, field shapes, namespace placement, Task-ledger separation and exact
-   references.
+   frontmatter and reserved-document structure. Under OKF v0.3, plain Markdown
+   files without YAML frontmatter or without a non-empty `type` produce
+   conformance `warning` findings (consumers skip them without marking the
+   bundle non-conformant).
+2. **Article profile** of every Article (errors fail validation): strict
+   admission requiring YAML frontmatter, one of the six types, valid field
+   shapes, namespace placement, Task-ledger separation and exact references.
 3. **Load-bearing edges**: every `runbook`, `skills`, `tool`, `subtasks` and
    similar edge resolves to the right type, with one Skill per Tool.
 
-OKF *SHOULD* guidance that a document departs from (a non-actor `generated.by`,
-a timestamp without an offset, a body wikilink, a footnote without a matching
-source) is listed on one advisory line and does not fail validation.
+OKF *SHOULD* guidance that a document departs from (a plain Markdown file
+lacking frontmatter or `type`, a non-actor `generated.by`, a malformed
+timestamp, `superseded_by` without `status: deprecated`, a body wikilink, a
+footnote without a matching source) is listed on one advisory line and does not
+fail OKF conformance; Article admission still enforces the strict Obsidience
+profile.
 
 To check any directory as an OKF bundle, including a hand-authored one, call
 the conformance checker directly:
@@ -276,7 +288,7 @@ for finding in okf.check_bundle(Path("obsidience/defaults/vault")):
 
 `error` breaks OKF conformance, `warning` departs from SHOULD guidance, and
 `info` is a condition readers must tolerate, such as a not-yet-written link
-target or a checkout-relative source. The starter Vault (148 Articles) has no
+target or a checkout-relative source. The starter Vault (164 Articles) has no
 errors or warnings; its infos are the checkout-relative sources and the absent
 `okf_version` declaration.
 
@@ -300,10 +312,12 @@ folded); values, the body and its line endings are kept exactly.
 
 ## Where Obsidience departs from OKF
 
-- Trust tiers are not derived from `verified`, and `verified` is never
-  approval. Review owns acceptance.
-- Unknown `type` values are valid OKF but are not Articles; the Vault admits only
-  the six types.
+- `okf.trust_tier()` computes OKF v0.3's advisory trust tier from current
+  `verified` events, but Obsidience never uses `trust_tier()` or `verified` as
+  Review approval or access control. Review owns acceptance.
+- Unknown `type` values and plain Markdown files without frontmatter or `type`
+  are tolerated by OKF v0.3 readers, but Obsidience's Vault profile admits only
+  the six Article types.
 - Checkout-relative `sources` resources, as described above.
 - Typed relationships live in the `obsidience` namespace; body links stay
   untyped as in OKF.

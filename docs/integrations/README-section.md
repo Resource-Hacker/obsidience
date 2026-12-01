@@ -27,10 +27,12 @@ flowchart LR
     direction TB
     jf["Jellyfin"]
     prov["Tiramisu, TorBox,<br/>rclone, Prowlarr"]
+    tuner["TV delivery adapter<br/>tuner, mpv, Sunshine"]
   end
-  subgraph TV["TV"]
+  subgraph Home["Home"]
     direction TB
-    sun["Sunshine + Moonlight"]
+    lights["Matter lighting controller"]
+    tv["Physical TV adapter<br/>power, volume, remote"]
   end
   opt --> adk --> llama
   okf -->|"Knowledge Articles"| adk
@@ -42,7 +44,10 @@ flowchart LR
   qs --- cbm
   adk -->|"media Tools"| jf
   prov --> jf
-  sun -->|"plays from"| jf
+  jf -->|"exact source"| tuner
+  tuner -->|"optional device route"| tv
+  adk -->|"device Tools"| lights
+  adk -->|"device Tools"| tv
 ```
 
 | Component | Role | Upstream | License |
@@ -51,7 +56,7 @@ flowchart LR
 | Harness2 | Instruction refinement search | [google-research/harness2](https://github.com/google-research/harness2) | Apache-2.0 |
 | AutoSaddler | Durable candidates and trials | [microsoft/AutoSaddler](https://github.com/microsoft/AutoSaddler) | MIT |
 | Hindsight | Per-Agent historical memory | [vectorize-io/hindsight](https://github.com/vectorize-io/hindsight) | MIT |
-| Open Knowledge Format | Article file format | [GoogleCloudPlatform/open-knowledge-format](https://github.com/GoogleCloudPlatform/open-knowledge-format) | Apache-2.0 |
+| Open Knowledge Format | Article file format | [open-knowledge-format/open-knowledge-format](https://github.com/open-knowledge-format/open-knowledge-format) | Apache-2.0 |
 | llama.cpp | Local model and embedding server | [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) | MIT |
 | Pipecat | Speech pipeline and local audio | [pipecat-ai/pipecat](https://github.com/pipecat-ai/pipecat) | BSD-2-Clause |
 | NVIDIA NeMo | Streaming speech recognition | [NVIDIA-NeMo/Speech](https://github.com/NVIDIA-NeMo/Speech) | Apache-2.0 |

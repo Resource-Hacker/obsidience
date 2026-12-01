@@ -108,19 +108,23 @@ See [Realtime voice](modules/harness/voice.md) for how the speech path works.
 - **Executive voice and chat.** Typed Chat and final speech transcripts enter
   one Google ADK conversation for the Executive. Its identity Article owns its
   instructions and its direct Skill catalog; there is no router or preliminary
-  model call.
-- **A knowledge graph you review.** Immutable Sources, an agent-maintained
-  Markdown wiki and its schema are plain files. Agents stage proposals;
-  accepted changes land through Review and a local Git audit trail, then flow
-  into retrieval and the graph.
-- **Specialist Agents.** Darwin researches and hands off cited Sources,
-  Alexandria curates and links Articles, Heimdall checks evidence and performs
-  receipt-safe recovery. They orbit the Executive in the graph.
+  model call. Exact HassIL reflexes execute routine light, TV, playback and
+  clock commands with zero model calls.
+- **A knowledge graph you review.** Immutable Sources, an agent-maintained Open
+  Knowledge Format v0.3 Markdown wiki and its schema are plain files. Agents
+  stage proposals; accepted changes land through Review and a local Git audit
+  trail, then flow into hybrid retrieval and the graph.
+- **Specialist Agents and self-improvement.** Darwin researches and hands off
+  cited Sources, Alexandria curates and links Articles, and Heimdall checks
+  evidence, performs receipt-safe recovery and improves instructions via
+  Harness2 Audit (with local or signed-in Codex, Claude Code or Antigravity
+  cloud proposers). They orbit the Executive in the graph.
 - **Hindsight memory.** Optional per-Agent memory banks hold facts, experiences
   and consolidated observations with original dates, separate from accepted
   knowledge.
-- **Code graph.** An optional view over codebase-memory-mcp's index of a
-  repository; coding-agent lookups light the exact files and symbols involved.
+- **Code graph.** An optional view over `codebase-memory-mcp`'s index of a
+  repository; Codex, Claude Code and Antigravity lookups light the exact files
+  and symbols involved.
 - **A real desktop shell.** Hyprland owns composition and input; one Quickshell
   host serves panes across Surfaces, and a QtWebEngine stage renders the graphs.
 - **Explicit ownership.** Explicit service contracts, declared dependencies,
@@ -144,11 +148,11 @@ remain code-owned, and uncertain effects are never replayed.
 
 Obsidience composes maintained upstream projects, each behind one adapter that
 owns it: Google ADK for the model and Tool loop, Hindsight for memory, the Open
-Knowledge Format for Article files, llama.cpp for local models, Pipecat, NeMo,
-Pocket TTS and microWakeWord for speech, codebase-memory-mcp for the code graph,
-and Hyprland and Quickshell for the desktop. Pins, licenses and local patches
-are recorded in `artifacts.lock.json`; [Integrations](integrations/index.md)
-has one page per component.
+Knowledge Format v0.3 for Article files, `llama.cpp v1.1.0` for local models,
+Pipecat, NeMo, Pocket TTS and microWakeWord for speech, `codebase-memory-mcp`
+for the code graph, and Hyprland and Quickshell for the desktop. Pins, licenses
+and local patches are recorded in `artifacts.lock.json`;
+[Integrations](integrations/index.md) has one page per component.
 
 ## How the manual is organized
 

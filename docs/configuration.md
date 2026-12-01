@@ -34,7 +34,7 @@ the Hardware assignment, stored in the installation's state.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `llm_model` | `"obsidience-gemma"` | Default served model id from the model catalog (`obsidience/harness/models/runtime.py`). Agent and Task Articles that select `auto` resolve through it. |
+| `llm_model` | `"obsidience-gemma"` | Default served model id from the model catalog (`obsidience/harness/models/runtime.py`). Agent and Task Articles that select `auto` resolve through it. Only `Tasks/audit` may select a cloud proposer model (`codex:*`, `claude:*` or `antigravity:*`); trials keep the affected Agent's local model. |
 | `task_reasoning_effort` | `"medium"` | Installation default reasoning effort for Tasks that do not set their own. |
 | `llm_temperature` | `0.4` | Sampling temperature for model steps. |
 | `max_steps` | `24` | Tool-loop step cap per activation. |
@@ -54,8 +54,8 @@ the Hardware assignment, stored in the installation's state.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `conversation_window` | `true` | Bound the provider's view of the Executive conversation to a window that rebases at idle edges (normally six exchanges / 4K estimated tokens, rebasing to three / 2K). `false` disables the window. |
-| `memory_summary` | `true` | Include the Executive's cached Hindsight mental-model pages as one bounded, unverified prompt section. `false` keeps them out of the prompt while per-turn recall continues. |
+| `conversation_window` | `true` | Bound each conversation's provider view with a per-conversation anchor that rebases at idle edges (normally six exchanges / 4K estimated tokens, rebasing to three / 2K; unanchored sessions cap at 200 events). `false` disables the window. |
+| `memory_summary` | `true` | Include the Executive's cached Hindsight mental-model pages as one bounded, unverified prompt section. `false` omits them from the prompt and skips background mental-model polling and recall-digest loops while per-turn recall continues. |
 
 ## Voice
 
@@ -73,12 +73,20 @@ the Harness (speech worker) to apply them.
 | `realtime_asr_phrases` | `obsidience/state/realtime-asr-phrases.txt` | Phrase-boosting file (one phrase per line, `#` comments; the wake word is always included). `false` disables phrase boosting. |
 | `realtime_asr_early_final` | `false` | At the first 200 ms pause, decode the tail once more and send the words as a pause edge for speculative admission. |
 | `realtime_semantic_turns` | `false` | Contextual speech admission: the Executive judges whether an utterance is complete in the same request that drafts its first response, speculated at pauses. |
+| `voice_staged_reasoning` | `false` | Two-phase staged voice reply (non-speculative admission only): speaks a fast unreasoned opener while Phase 2 reasons at low effort on a dedicated 3rd warm slot (`EXECUTIVE_THINK_LANE`) without evicting `TASK_LANE`. |
 | `realtime_early_speech` | `true` | Speak claim-checked sentences of a voice turn before completion acceptance. `false` speaks only the accepted reply. |
-| `realtime_progressive_evidence` | `true` | Voice `computer.replay` returns an endpoint first while history is prepared, then a temporal overview and optional detail. Requires early speech; `false` uses one completed result. |
+| `realtime_progressive_evidence` | `true` | Voice `computer.replay` and regional `computer.observe` OCR return an endpoint or original image first while later evidence is prepared. Requires early speech; `false` uses one completed result. |
 | `realtime_barge_in_ducking` | `true` | Speech over a reply ducks it, holds it once you keep talking and resumes it after a false alarm. `false` stops playback on speech onset. |
 | `realtime_tts_quantize` | `false` | Pocket TTS uses dynamic int8 weights in its FlowLM (CPU, less memory, same voice file). Read at speech worker start. |
 
 See [Realtime voice](modules/harness/voice.md) for how these fit together.
+
+## Vision
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `vision_ocr_model_directory` | unset (OCR disabled) | Directory holding the locally installed, hash-verified PP-OCRv6-small detector and recognizer ONNX models for regional `computer.observe` / `computer.replay` text reading. |
+| `vision_ocr_cpus` | `[]` | Optional CPU list constraining the dedicated OCR background worker. |
 
 ## Optional provider tables
 
@@ -107,6 +115,7 @@ See [Realtime voice](modules/harness/voice.md) for how these fit together.
 | --- | --- |
 | `OBSIDIENCE_PORT` | Overrides `port`. |
 | `OBSIDIENCE_OPTIMIZER_BACKEND` | `harness2` (default) or `autosaddler`, the retained rollback search backend for `harness.optimize`. |
+| `OBSIDIENCE_SKIP_TURN_BRIDGE` | Set to `1` to suppress the completed-turn Hindsight bridge (set automatically by `models/cloud.py` for Antigravity Audit proposer sessions). |
 | `OBSIDIENCE_MEDIA_CONFIG` | Path of the private Media configuration (default `obsidience/state/media.json`). |
 
 ## Example

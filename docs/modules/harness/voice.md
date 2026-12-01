@@ -118,10 +118,13 @@ admission itself (recall, verdict and first response) runs **speculatively at
 pause edges**: words unchanged for 0.2 s, the VAD pause, or the worker's early
 final. At most three speculations run per utterance, only on idle resident
 capacity: model leases preempt them, busy hardware skips them, and exact HassIL
-commands skip them. A speculation publishes, dispatches and writes nothing.
-When the final candidate arrives, a speculation for the same words is adopted
-after the live binding checks; otherwise it is cancelled and the final text is
-admitted afresh.
+reflex commands skip them (lights power, brightness percentages, dim/brighten
+and color presets; TV power, volume level/step, mute/unmute and playback
+controls; media pause/stop; local time). A speculation publishes, dispatches
+and writes nothing. When the final candidate arrives, a speculation for the
+same words is adopted after the live binding checks (reusing its
+`PreparedSpeechTurn.activation` without recompiling); otherwise it is cancelled
+and the final text is admitted afresh.
 
 Without contextual admission, the first partial instead starts one cancellable
 warmup of the real prompt on idle hardware, discarding its single token.
@@ -133,6 +136,14 @@ generating, sentence by sentence (`realtime_early_speech`). Each sentence must
 pass the completion's own unsupported-claim check first. A later Tool call or a
 rejected completion stops that audio and retracts the early speech; acceptance
 speaks only the unspoken remainder.
+
+With optional two-phase staged reasoning (`voice_staged_reasoning = true`,
+default off, non-speculative admission only), Phase 1 speaks a fast unreasoned
+opener while Phase 2 reasons at low effort and continues the same reply into
+the same early-speech queue. Enabling staged reasoning leases a dedicated third
+warm slot (`EXECUTIVE_THINK_LANE`, alongside `executive` and `task`) so Phase 2
+never evicts `TASK_LANE`, and records Phase 2 usage telemetry (`body_lane`,
+`body_reasoning_tokens`, prompt and cached token counts).
 
 For visual history, [progressive perception](progressive-perception.md) can prepare
 later evidence while the first answer generates and let later inference overlap
@@ -179,8 +190,9 @@ Cues are installation clips; missing clips are silent.
 Pocket TTS synthesizes replies on CPU, sentence by sentence, with the voice the
 installation selects (it must be one the installation has the right to use).
 
-- Synthesis is serialized on the shared model; cancellation stops the native
-  producer and drains its cleanup before the model is released.
+- Synthesis is serialized on the shared model behind `_PrioritySynthesisLock`,
+  which prioritizes desktop Executive speech over background synthesis work. Cancellation stops the native producer
+  and drains its cleanup before the model is released.
 - The desktop producer queues at most eight audio chunks, with backpressure
   instead of unbounded buffering. Waiting for the synthesis lock is cancellable;
   repeated cancellation cannot detach native work or report a successful finish

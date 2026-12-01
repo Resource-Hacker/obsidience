@@ -2,7 +2,7 @@
 
 Older dated design notes are archived locally by the installation; consult the archive before reviving a retired design.
 
-Current design as of 2026-10-09, each rule stated once. This file is published:
+Current design as of 2026-11-30, each rule stated once. This file is published:
 installation facts (hardware, outputs, devices, addresses, grants, model files, paths)
 belong only in the ignored `AGENTS.local.md`. Publication rules: `AGENTS.md` and
 `obsidience/defaults/README.md`. Where this file and code disagree, fix this file.
@@ -58,7 +58,7 @@ Adopted 2026-09-12 for Harness, Shell, UI and integrations (Article
 
 ## Article ontology
 
-Six types, through Open Knowledge Format v0.2 with the Obsidience profile:
+Six types, through Open Knowledge Format v0.3 with the Obsidience profile:
 
 | Type | Meaning |
 | --- | --- |
@@ -69,13 +69,19 @@ Six types, through Open Knowledge Format v0.2 with the Obsidience profile:
 | `skill` | Exact instructions for using one Tool correctly |
 | `agent` | An accountable executor: role, assigned Tasks, scoped Knowledge, Memory |
 
-- Common OKF fields keep upstream shapes; application fields (`runbook`, `tool`,
-  `skills`, `assignee`, `triggers`, `auto_curate`, …) live under `obsidience`. Unknown or
-  imported fields (`verified`, `generated`, …) round-trip without trust; parsing is not
-  admission. OKF is a document base, not an executor.
+- Common OKF v0.3 fields (including root `superseded_by`, bundle-root `index.md`
+  metadata `okf_version`/`title`/`description`/`license`, RFC 3339 date-time or
+  date-only timestamps and `<scheme>:<id>` actors) keep upstream shapes;
+  application fields (`runbook`, `tool`, `skills`, `assignee`, `triggers`,
+  `auto_curate`, …) live under `obsidience`. Unknown or imported fields
+  (`verified`, `generated`, …) round-trip without trust; `okf.trust_tier()`
+  computes OKF v0.3's advisory tier from current verifications only, never
+  authority or Review approval; parsing is not admission. OKF is a document
+  base, not an executor.
 - `harness/knowledge/okf.py` is the one OKF owner (codec, reserved documents, link
-  resolution, conformance); `knowledge/format.py` layers the Article profile on it, and
-  `vault.validate` reports OKF errors before profile errors. Reference: `docs/ontology/okf.md`.
+  resolution, conformance, plain-Markdown skip warnings); `knowledge/format.py`
+  layers the strict Article profile on it, and `vault.validate` reports OKF
+  errors before profile errors. Reference: `docs/ontology/okf.md`.
 - Root `status` is document lifecycle (`draft`/`stable`/`deprecated`). Task status,
   inputs, FIFO and results live only in SQLite; execution never rewrites or re-embeds
   Articles.
@@ -170,21 +176,30 @@ neighbours); (9) history projected from the native conversation (no conversation
   `retrieval: false` Articles never enter as hits or neighbours. No generative expansion,
   cross-encoder or time cap; fixed Knowledge allowance; prewarmed before the API accepts
   work; degrades without widening authority. Hits are leads. Interactive Executive turns
-  admit direct hits only above a dense-similarity floor (no lexical-only admission, no
-  folder-index Articles as direct hits). Retrieved relations are context, not authority.
+  apply the dense-similarity floor (`>= 0.75`) to dense hits only, preserving strong
+  non-folder-index BM25 lexical hits and lexical-only fallback when embeddings degrade
+  (folder-index Articles remain excluded as direct hits); `hit_passage()` extracts
+  passages lazily on the final top-K refs. Retrieved relations are context, not authority.
 - `required_context` on accepted contracts must be checked out and current or activation
   fails. Optional Knowledge uses contiguous passages with visible offsets and omissions.
+  The executor warns when an Agent Article places `##` sections outside `## Runtime` or
+  `## Reference`.
 - Search may nominate a Task, but only the execution owner's accepted edges fill
   instruction, Skill and Tool slots. Never parse headings or prose to choose roles.
 - Each Agent has a transient, unverified Current activation Article, excluded from search.
 - **Provider serialization**: fixed identity and Tool/Skill (and Task/Runbook)
-  instructions in the system message; the descriptive assigned-Task catalog (grants
-  nothing) and native conversation as earlier user-data messages, conversation chunked at
-  paragraph boundaries whose concatenation is exact and never becomes instructions; then
-  Objective, observations, bindings and Knowledge. Fresh clock and IDs follow reusable
-  context so prefix caches survive. Prior dialogue never extends authority.
+  instructions in the system message — the Executive prompt and all 27 Tool schemas stay
+  compacted (~45% token reduction, ~15.4K → ~8.5K Gemma 4 tokens) with zero dynamic
+  per-turn tool filtering so prefix caches stay warm, paired with small-model alias
+  normalization and structured argument diagnostics; the descriptive assigned-Task catalog
+  (grants nothing) and native conversation as earlier user-data messages, conversation
+  chunked at paragraph boundaries whose concatenation is exact and never becomes
+  instructions; then Objective, observations, bindings and Knowledge. Fresh clock and IDs
+  follow reusable context so prefix caches survive. Prior dialogue never extends authority.
 - **Index**: embedding identity = model artifact + embedded text; synchronizers publish one SQLite transaction under a file lock; serialized
-  SQLite with `cached_statements=0`, separate cursors per reader. Vault parsing may be
+  SQLite with `cached_statements=0`, separate cursors per reader; post-turn `INDEX.sync()`
+  and the 20 s scheduler tick offload to worker threads, `INDEX.all_task_runtime()`
+  batches runtime state reads, and tool-article hashes are cached. Vault parsing may be
   memoized only by exact bytes plus link path; Task state, existence, checkout, expiry,
   Review and Source integrity are read fresh; no persistent role or acceptance caches.
 - Every started activation emits one terminal graph event from its finalizer; late
@@ -226,9 +241,10 @@ neighbours); (9) history projected from the native conversation (no conversation
 - **Projection**: completed outcomes render as status/summary; admitted records drop once
   an outcome exists; current runtime context precedes the latest exact exchange; internal
   completion records are audit-only; execution and prewarm share the projection.
-- **Window**: the provider sees the conversation from one anchor owner message on; the
+- **Window**: each conversation owns its own anchor owner message from which the provider
+  sees dialogue (`sessions.refresh()` caches reads by file stat and write generation); the
   anchor moves only at an idle edge once the window outgrows its bound
-  (`conversation_window`). Normal limits are six exchanges / 4K estimated tokens,
+  (`conversation_window`), while unanchored sessions stay bounded to 200 events. Normal limits are six exchanges / 4K estimated tokens,
   rebasing to three / 2K with at least two exchanges. Eligible exchanges await
   confirmed native extraction; delays allow overlap through 12 / 8K before rebasing
   with an explicit missing-memory warning. The two-exchange minimum remains, so
@@ -264,9 +280,10 @@ neighbours); (9) history projected from the native conversation (no conversation
   Every activation gets an explicit local clock; historical timestamps
   are not current-time evidence.
 - **Finite lanes** (provider modes, never a router): a HassIL lane executes complete simple
-  light and TV on/off, pause/stop and literal local-time commands as one exact ordinary dispatch
-  with no model call or recall and no fabricated model span (quoted, negated, conditional,
-  compound and question forms go to the model). A one-token scorer chooses among
+  light (power, brightness percentages, dim/brighten, color presets), TV (power, playback,
+  volume level/step, mute/unmute), media pause/stop and literal local-time commands as one
+  exact ordinary dispatch with no model call or recall and no fabricated model span
+  (quoted, negated, conditional, compound and question forms go to the model). A one-token scorer chooses among
   schema-valid complete proposals plus native generation for registered launch, unlock,
   `harness.status`, registered lights, bounded room-camera questions and an exact Article
   read after a fresh scoped search; research, compound, steered, image, prior-effect,
@@ -333,10 +350,16 @@ neighbours); (9) history projected from the native conversation (no conversation
   candidate arrives, a finished or running speculation for the same words (case,
   punctuation and spacing aside) is adopted after the live binding checks and the
   submission's validation; its prompt, Tools, model and scope bind against the turn's own
-  compile when the run consumes it. The turn records the exact text the model answered.
+  compile when the run consumes it (reusing `PreparedSpeechTurn.activation` without
+  duplicate compilation). The turn records the exact text the model answered.
   Otherwise it is cancelled and the final text is admitted afresh. A speculative response
   that broke the marker protocol for the same words fails closed (no second attempt).
-  Standby waits while a speculation is running or unadopted.
+  Standby waits while a speculation is running or unadopted. With optional
+  `voice_staged_reasoning = true` (non-speculative admission only), Phase 1 speaks a short
+  unreasoned opener while Phase 2 continues the same reply at low reasoning effort on a
+  dedicated third warm slot (`EXECUTIVE_THINK_LANE`, alongside `executive` and `task`),
+  recording Phase 2 usage telemetry (`body_lane`, `body_reasoning_tokens`, prompt and
+  cached tokens).
 
 ### Progressive read-only evidence
 
@@ -366,11 +389,13 @@ neighbours); (9) history projected from the native conversation (no conversation
   STOP, steering, source loss and failed/expired observations close and drain
   their work. A confirmed unlocked Scene and unchanged recorder identity are
   required before each stage. Historical endpoints are never labelled current.
-- This currently uses CPU-decoded PNGs over the existing model HTTP interface.
-  GPU-resident tensors, native video MIME, mid-generation visual updates, and
-  automatic progressive web/code/log adapters are not implemented. Further
-  adapters should reuse this contract only when intermediate evidence improves
-  the response, preserving their own provenance, grants and completion rules.
+- Replay and regional OCR currently send CPU-decoded lossless PNGs over the existing
+  model HTTP interface, while `computer.observe` and `camera.observe` VLM transport uses
+  full-detail JPEG q92 (`subsampling=0`, preserving up to 1,120 Gemma 4 image tokens /
+  `2,580,480` px) with single base64 encoding. GPU-resident tensors, native video MIME,
+  mid-generation visual updates, and automatic progressive web/code/log adapters are not
+  implemented. Further adapters should reuse this contract only when intermediate evidence
+  improves the response, preserving their own provenance, grants and completion rules.
 - See `docs/modules/harness/progressive-perception.md`;
   `realtime_progressive_evidence = false` restores one-result voice replay.
 
@@ -383,11 +408,12 @@ neighbours); (9) history projected from the native conversation (no conversation
   not a completion (three strikes fail the run) and only `task.complete` finishes. Tool
   results carry the remaining decision budget; a third identical call is refused before
   dispatch. Foreground demand cancels only unfinished inference.
-- Each step advertises only the Tools its controller state allows, with schemas that
-  follow the active proposal and completion contract and, in a Repair step, the call
-  its inspected plan permits; the complete code-owned contract
-  is validated before dispatch. Source-bound Learn exposes only
-  `source.read` and `task.complete` until a complete matching-hash read receipt exists.
+- To preserve specialist Task KV prefix caches, steps 1+ keep the Turn-0 Tool JSON schemas
+  stable and defer schema tightening to the final step or after a strike, while Python
+  admission checks validate the complete code-owned contract on every call before
+  dispatch (including active proposal/completion rules and Repair plan constraints).
+  Source-bound Learn exposes only `source.read` and `task.complete` until a complete
+  matching-hash read receipt exists.
   Evidence-bound completions need explicit failed status on non-success branches; Review
   is not a terminal choice without a proposal or acceptance gate. A Curate no-change
   completion is offered as evidence only its bound Source and the Articles it has read
@@ -467,10 +493,14 @@ neighbours); (9) history projected from the native conversation (no conversation
   process/start time, track), fresh Paused/Stopped readback; no toggle, start, retry,
   click fallback or tab guessing.
 - `camera.observe`: one fresh frame from the selected physical camera's owner (or one
-  bounded direct capture rejecting corrupt frames); ephemeral pixels; an occupied device is
+  bounded direct capture rejecting corrupt frames), encoded as full-detail JPEG q92
+  (`subsampling=0`) for VLM transport; ephemeral pixels; an occupied device is
   a blocker, never permission to stop its consumer; `wake: true` only for a current
   request, never replayed; no continuous observation or recording. Optional owner
-  tracking keeps one stream, local face embeddings (never photos/video) and the sole motor
+  tracking keeps one low-CPU stream (`framestep=3` at 5 fps preserving V4L2 PTS,
+  640×360 YuNet with ×2 scaling, static-scene 1 Hz motion throttle, face-absent ONNX
+  person-detector gating, 1 Hz SFace re-verification, event-driven parked motor loop),
+  local face embeddings (never photos/video) and the sole motor
   connection; recognition is personalization, never authentication. Agent video feeds are
   never cameras. Optional `look` (left, right, up or down, as seen in the picture) asks that
   tracker to turn one bounded step for this request before the frame; its motor loop alone
@@ -660,22 +690,28 @@ full current reads, unrelated hits do not.
   observations new IDs; old IDs survive only in history); no Article placement authority;
   native edges stay in the Memory view. Missing provider configuration fails startup,
   never falls back silently.
-- Recall is bounded (automatic tighter than explicit `observations.recall`); concurrent
-  queries succeed independently under one deadline. Successful results survive another
-  query's failure with a compact partial notice; total failure remains model-visible even
-  without hits. Unfinished requests are cancelled and joined; owner cancellation propagates.
-  Failure never authorizes replay. Native settings own consolidation; reconnect preserves pauses.
+- Recall is bounded (automatic tighter than explicit `observations.recall`); standalone
+  owner turns fire a single recall, while short, anaphoric or recent follow-ups add a
+  second concurrent joined-context query under the same deadline. Successful results
+  survive another query's failure with a compact partial notice; total failure remains
+  model-visible even without hits. Unfinished requests are cancelled and joined; owner
+  cancellation propagates. Failure never authorizes replay. Bank `refresh()` reads
+  incremental deltas from the bank's `updated_at` watermark. Native settings own
+  consolidation; reconnect preserves pauses.
 - Conversation requests and Task objectives carry distinct provenance labels. Intake
   preserves both full sanitized roles within explicit bounds and rejects oversized content;
-  original dates, identities and journals survive retries. External completed-turn responses
-  distinguish durable insertion, duplication, withholding and disabled intake. Native
+  original dates, identities and journals survive retries. External completed-turn handoffs
+  (`/api/turns/complete`, accepting `codex`, `claude-code` and `antigravity`) distinguish
+  durable insertion, duplication, withholding and disabled intake. Native
   acknowledgment (`accepted`) differs from confirmed extraction (`extracted`): the latter
   requires the exact completed parent/children and explicit error-free child outcomes.
   Diagnostic turns reserve `withheld` identities before execution when
   `memory_writeback: false`; continuations and startup recovery cannot deliver them later.
 - Hindsight keeps three Executive mental models current after consolidation (owner
-  preferences and permissions, workstation changes, recent decisions). A changed page
-  version becomes one attested Source and one `observations.memory.ready` occurrence
+  preferences and permissions, workstation changes, recent decisions). Setting
+  `memory_summary = false` both omits cached pages from prompts and skips background
+  mental-model polling and recall-digest loops while per-turn recall continues. A changed
+  page version becomes one attested Source and one `observations.memory.ready` occurrence
   bound to the exact model id and version; Curate reads the complete page, searches
   ordinary Knowledge, fully reads cited Articles and stages ≤3 recommendations, always
   owner Review, no archives, Agent-branch edits or delegated Tasks; one outstanding page
@@ -712,20 +748,31 @@ full current reads, unrelated hits do not.
   A job is admitted for a run's last rejection only; a run that ended in a Tool-contract
   dead end (a partly read cited Article, no dispatchable call, the output limit) is
   recorded as an implementation finding and admits no job.
-- Candidates change only Agent/Runbook bodies, by replacing one whole paragraph or list
-  item or adding one after it (a hard-wrapped sentence never crosses those units).
-  Repetitions are independent samples, so cases compare by pass counts: the candidate must
-  pass every training trial, at least four of which the baseline failed; the controls must
-  not pass less often in total, nor any one of them by two or more repetitions, nor average
-  over half a Tool call more. Controls the baseline mostly fails cannot show a regression,
-  so the candidate must itself pass at least three quarters of the control trials. The
-  final composed candidate receives independent full baseline/candidate measurements;
-  Harness2 selection never proves improvement. The latency bound applies only to Executive
-  at reasoning `none`. Only training evidence enters search or reflection. Lessons are
-  bounded private optimizer artifacts retained after committed publication and its exact
-  Audit receipt; cases freeze compatible lessons, dependency Articles, model, backend and
-  implementation identity. Session, trial and job budgets survive resumption. The retained
-  AutoSaddler backend ends its search at the first accepted candidate.
+- Candidates change only Agent/Runbook bodies, by replacing or adding whole paragraphs or
+  list items (up to `UNIT_TEXT_LIMIT = 12_000` characters per unit; returning `edits: []`
+  keeps the base instructions without a separate `keep_base` flag; a hard-wrapped sentence
+  never crosses those units). Proposal sessions receive structured failing-boundary
+  diagnostics (`allowed_tools`, narrowed boundary, failing call, prior steps and editable
+  scope) and may run on the local model or, when selected on `Tasks/audit`, a signed-in
+  tool-less cloud CLI session (`codex:*`, `claude:*`, or `antigravity:*` with
+  `OBSIDIENCE_SKIP_TURN_BRIDGE=1` and fail-closed rejection on any tool step) while trials
+  always keep the affected Agent's local model. Repetitions are independent samples, so
+  cases compare by pass counts: the candidate must show a genuine net training gain of at
+  least `TRAIN_MARGIN = 2` passes above the baseline rate across the job with at least
+  `TRAIN_PASS_FLOOR = 0.80` pass rate on single-case train (or strict non-regressing
+  multi-case net gain with ≥50% overall pass rate or an improved case reaching ≥80%); no
+  held-out control may regress below its baseline pass count, nor average over half a Tool
+  call more on passing control trials. Controls the baseline mostly fails cannot show a
+  regression, so the candidate must itself pass at least three quarters (`0.75`) of the
+  control trials. The final composed candidate receives independent full baseline/candidate
+  measurements; Harness2 selection never proves improvement. The latency bound applies only
+  to Executive at reasoning `none`. Only training evidence enters search or reflection.
+  Lessons are bounded private optimizer artifacts retained after committed publication and
+  its exact Audit receipt, scoped by `(target_ref, failure_category, evaluator_major)` so
+  validated lessons transfer across unrelated Article edits and minor code updates; cases
+  freeze compatible lessons, dependency Articles, model, backend and implementation
+  identity. Session, trial and job budgets survive resumption. The retained AutoSaddler
+  backend ends its search at the first accepted candidate.
   Publication revalidates inputs, code, model and the returned receipt; owner-set
   `Tasks/audit` `optimization_auto_apply` (default off) may publish instruction bodies
   automatically; metadata, grants, model configuration and code always keep Review. Never
@@ -733,13 +780,18 @@ full current reads, unrelated hits do not.
 
 ## Models and hardware residency
 
-- Hardware is independent component slots; persisted owner selections beat code
-  fallbacks. A Task lease displaces only overlapping components and restores the saved
-  selection; STOP releases leases without loading defaults. Never substitute models or
-  reduce context, precision or resources; layers never spill to CPU unless an
-  owner-approved profile allows it. Switch Executive models via Article Review plus
-  Hardware assignment, never by overwriting live state. Health requires the expected served
-  model ID.
+- Hardware is independent component slots coordinated by a writer-preferring
+  `_ResidencyRWLock`, per-lane `lane_lock()` held only across HTTP SSE generation
+  (released across Tool I/O) and a 3 s cached `_probe()`. Persisted owner selections beat
+  code fallbacks. The Executive runs on `llama.cpp v1.1.0` (`b12774`, tracked 5-patch
+  series with pinned SWA checkpoints, async/FP8 prefill AllReduce and `KV_min`
+  FlashAttention; `embed.sh` stays on `b11509`) with warm slots for `executive`, `task`
+  and (when `voice_staged_reasoning = true`) `executive_think`. A Task lease displaces only
+  overlapping components and restores the saved selection; STOP releases leases without
+  loading defaults. Never substitute models or reduce context, precision or resources;
+  layers never spill to CPU unless an owner-approved profile allows it. Switch Executive
+  models via Article Review plus Hardware assignment, never by overwriting live state.
+  Health requires the expected served model ID.
 - `model.added` (existing entries baselined) activates Heimdall's Model Task:
   `model.inspect`, `model.source` (immutable manifests; weights never copied),
   `model.benchmark` (leases and restores), `model.configure` (smallest measured change);
@@ -787,9 +839,10 @@ full current reads, unrelated hits do not.
   endpoint permits one reacquisition. Silent clocked PCM is valid at startup. Devices and
   voice freeze at start. A camera that is the selected microphone is power-coupled to
   Realtime; otherwise not.
-- Pocket is serialized; cancellation stops the producer and drains cleanup; synthesis
-  failure is a delivery error that never erases the reply. Completion needs the ordered
-  terminal marker after the last PCM write.
+- Pocket is serialized behind `_PrioritySynthesisLock`, which prioritizes desktop Executive
+  speech; cancellation stops
+  the producer and drains cleanup; synthesis failure is a delivery error that never erases
+  the reply. Completion needs the ordered terminal marker after the last PCM write.
 - Cues (installation clips; missing clips are silent): no processing clips or timers;
   the one exception is a spoken "On it." when a voice turn's Tool is still running after
   1.5 s (or a usually slower Tool starts): once per run, never over the owner or after

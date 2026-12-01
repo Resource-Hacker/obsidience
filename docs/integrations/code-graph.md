@@ -3,15 +3,15 @@
 The graph pane's **Code** view shows this repository as a rotating sphere of
 files and symbols, lit as coding agents search and read it. The index behind
 it is [codebase-memory-mcp](https://github.com/DeusData/codebase-memory-mcp),
-the same MCP server that Codex and Claude Code sessions use to understand the
-codebase.
+the same MCP server that Codex, Claude Code and Antigravity (`agy`) sessions
+use to understand the codebase.
 
 | | |
 | --- | --- |
 | Upstream | [DeusData/codebase-memory-mcp](https://github.com/DeusData/codebase-memory-mcp) |
-| Pinned | 0.10.8, installed unmodified |
+| Pinned | 0.12.1, installed unmodified |
 | License | MIT |
-| Upstream checked 2026-10-19 | v0.12.1 (2026-10-16), two minor releases ahead |
+| Upstream checked 2026-11-30 | Updated from 0.10.8 to v0.12.1 |
 
 ## Why codebase-memory-mcp
 
@@ -28,7 +28,7 @@ flowchart LR
     daemon["Permanent daemon<br/>index and viewer"]
     layout["/api/layout"]
   end
-  agents["Codex and Claude Code<br/>MCP sessions (analysis profile)"] -->|"join the daemon"| daemon
+  agents["Codex, Claude Code and Antigravity<br/>MCP sessions (analysis profile)"] -->|"join the daemon"| daemon
   agents -->|"tool receipts in<br/>local journals"| activity["Agent activity listener<br/>graphs/agent_activity.py"]
   saves["Saved files in the repository"] --> activity
   activity -->|"file events"| refresh["Coalesced refresh<br/>graphs/code_refresh.py"]
@@ -50,12 +50,13 @@ flowchart LR
   symbols changed.
 - The **refresh** coalesces saved-file events for 750 ms into one native
   `index_repository` pass; a failed refresh shows the snapshot as stale.
-- The **activity listener** turns new tool calls in the local Codex and Claude
-  Code journals into fixed operation labels and the identities they returned,
-  without reasoning, source or command output. Of a call's arguments only the
-  lookup's tool and search terms (and a trace's direction and depth) pass; the
-  Code stage shows the newest lookup as a card in the graph labels' style while
-  its nodes are lit.
+- The **activity listener** turns new tool calls in the local Codex, Claude
+  Code and Antigravity (`agy`) journals into fixed operation labels and the
+  identities they returned, without reasoning, source or command output. Of a
+  call's arguments only the lookup's tool and search terms (and a trace's
+  direction and depth) pass; the Code stage shows the newest lookup as a card in
+  the graph labels' style while its nodes are lit. Public completed turns from
+  the same three agents can also hand off through `POST /api/turns/complete`.
 
 ## Boundary
 

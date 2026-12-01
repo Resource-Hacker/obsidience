@@ -11,38 +11,166 @@ by the concepts of the [Golden ontology](obsidience/defaults/vault/Architecture/
 
 ## [Unreleased]
 
-### Fixed
+## [0.2.0] - 2026-11-30
 
-- **Harness.** Bind Code activity to exact project selectors so sibling and nested
-  publication checkouts cannot impersonate the active project. Include Media and
-  Home implementation files in Source and code-change notifications.
-- **Harness.** Remove obsolete external-session imports from public conversation
-  context and recall after the bot integration was excluded.
-
-- **Demo.** Restore the Code graph's project and folder hierarchy after filtering
-  excluded source paths. Preserve connected tour targets, link folders to GitHub
-  directories, and expose a back control when inspecting a file.
+Local inference rebase onto `llama.cpp v1.1.0` (`b12774`), Open Knowledge Format
+v0.3 migration, Harness2 and Antigravity (`agy`) integration, Harness concurrency
+and prompt/KV-cache efficiency improvements, full-detail VLM transport, lower-CPU
+owner tracking, progressive voice replay, and Media/Home boundary refinements.
 
 ### Added
 
-- **Harness.** Progressive voice replay: an endpoint snapshot arrives before
+#### Harness
+
+- **Local inference (`llama.cpp v1.1.0` / `b12774`).** Rebased the Executive
+  `llama.cpp` server build from `b11509` onto upstream `v1.1.0` (`b12774`, commit
+  `1715275`), bringing upstream Gemma 4 vision MMA72 attention, tanh-GELU
+  activation, `PAD_NONE` reference resize and masked NextN, with a tracked
+  5-patch series in `obsidience/scripts/patches/llama-cpp-v1.1.0/`:
+  - `0001`: exact `input_token_limit` admission guard with
+    `X-LLAMA-Input-Tokens` response headers, Gemma 4 Tool-argument grammar
+    primitive/enum/const constraints, `LLAMA_SWA_SLACK`, BPE word cache,
+    2-render generation prompt and `/slots` `n_cached_tokens`.
+  - `0002`: tensor-parallel and MTP patches (even 32-wide FFN split for Gemma 4's
+    704-wide experts, vocab-split tied head, mirrored MTP assistant head with
+    `LLAMA_MTP_HEAD_SPLIT`, internal AllReduce pool depth 8, `hybrid` AR mode,
+    `LLAMA_TP_PRESELECT_K=64`, merged FFN AR for `ub <= 64`, per-backend static
+    KV views, 600 s idle CUDA graphs and `LLAMA_STATE_THREADS` parallel state IO).
+  - `0003`: SWA checkpoint recycling (skip `n-4` prompt-end checkpoint, recycle
+    up to 4 buffers) and `cudaHostRegister` pinned SWA checkpoint host buffers
+    (`LLAMA_CKPT_NO_PIN=1` toggle), cutting 200 MiB checkpoint save/restore from
+    41.8–80.2 ms to 16.7–17.5 ms (2.5–4.5× faster).
+  - `0004`: split-phase async `cur_mlp` AllReduce overlapped behind `cur_moe`
+    compute on the copy-engine stream during prefill (`ub > 64`,
+    `GGML_CUDA_AR_ASYNC_OVERLAP=1`, bit-identical, +3.2–3.5% prefill) plus
+    env-gated 128-element block-scaled FP8 E4M3 wire compression
+    (`GGML_CUDA_AR_FP8=1`) for large F32 copy-engine AllReduces (`ne >= 32768`;
+    decode stays unquantized).
+  - `0005`: `KV_min` leading-masked-tile skip in CUDA FlashAttention
+    (`fattn-vec`, `fattn-tile`, `fattn-mma-f16`, `GGML_CUDA_FA_NO_KV_MIN=1`
+    toggle) skipping leading `-inf` SWA cells during decode and verification.
+  - Measured on dual RTX 4000 Ada GPUs (3 slots, `UDmerge-Q4_K_XXL` +
+    `mmproj-F16` + `MTP2`): cold 8.2K Executive prefill rose from 3,134.5 to
+    4,385.9 tok/s (+39.9%, 2,610 → 1,865 ms), 13.4K prefill from 3,343.5 to
+    4,461.3 tok/s (+33.4%, 4,011 → 3,006 ms), and warm decode from 170.1 to
+    186.7 tok/s at 8.2K (`13.67 → 12.77 ms/step`) and 209.0 to 216.9 tok/s at
+    13.4K (`13.22 → 12.73 ms/step`), with top-5 logprob KLD `0.000217`, 12K PPL
+    `116.63` vs `117.19`, and bit-identical Vision OCR (`318.5 → 276.9 ms`).
+    `scripts/embed.sh` stays on `b11509` (`llama_cpp_executive_admission`).
+- **Instruction improvement (`antigravity:*` cloud proposer).** Added the
+  `antigravity` cloud provider in `models/cloud.py` through the unmodified
+  signed-in Antigravity CLI (`agy`) using headless `stream-json` with
+  `--json-schema`, `--disable-slash-commands`, deny-all tool settings,
+  `OBSIDIENCE_SKIP_TURN_BRIDGE=1` (preventing turn-handoff recursion) and
+  fail-closed rejection of any tool step; exposes `antigravity:default` and
+  discovered models (such as `antigravity:gemini-4-neon`) alongside `codex:*`
+  and `claude:*` for Audit proposer sessions.
+- **Voice and progressive perception.** Progressive voice replay (`computer.replay`
+  and regional `computer.observe` OCR): an endpoint snapshot arrives before
   background history preparation, followed by a temporal overview and selected
   detailed frames from the same frozen window. Shared continuation ownership,
   exact sentence filtering, cancellation and cleanup stay in the existing Agent
-  loop. Document native video and zero-copy alternatives with explicit limits.
+  loop. Added optional two-phase staged voice reasoning
+  (`voice_staged_reasoning = true`) leasing a dedicated 3rd warm slot
+  (`EXECUTIVE_THINK_LANE`, alongside `executive` and `task`) with full Phase 2
+  usage telemetry (`body_lane`, `body_reasoning_tokens`, prompt/cached tokens).
+- **Voice reflexes.** Expanded zero-LLM HassIL reflexes for lights (brightness
+  percentages, dim/brighten, color presets) and TV playback and audio controls.
+- **Code graph and turn intake.** Extended `graphs/agent_activity.py` and
+  `POST /api/turns/complete` to ingest public Antigravity (`agy`) tool receipts
+  and completed-turn handoffs alongside Codex and Claude Code.
+- **Agent validation.** Added an orphan-section warning in `execution/executor.py`
+  when an Agent Article places `##` sections outside `## Runtime` / `## Reference`.
+
+#### Hardware
+
+- Added hardware inspection and bounded UVC camera recovery tooling.
 
 ### Changed
 
-- **Harness.** Lease independent model slots for Executive conversation and
-  background Tasks. Preserve prompt caches across model restarts, improve speech
-  admission and wake handling, and require evidence for action and playback claims.
-- **Shell.** Add native GameMode observation for Steam and configured Battle.net
-  installations, optional workstation CPU policies, and Samsung game placement.
-- **Media.** Follow connected viewing clients and resolve desktop mirrors by Surface.
-- **Media and Home.** Expand the Media module reference and delineate Home for
-  lights and physical TV control. Media consumes the TV as an optional device;
-  existing paths, unit names and the composed `tv.control` interface remain unchanged.
-- **Hardware.** Add hardware inspection and bounded UVC camera recovery tooling.
+#### Harness
+
+- **Open Knowledge Format (OKF v0.3).** Migrated from the deprecated
+  `GoogleCloudPlatform/open-knowledge-format` (OKF 0.2) repository to
+  `open-knowledge-format/open-knowledge-format` (OKF 0.3, revision
+  `527e81aff559`). Added standard root `superseded_by`, bundle-root `index.md`
+  metadata (`title`, `description`, `license`, `okf_version`), current-event
+  `trust_tier()`, RFC 3339 date-only timestamps, general `<scheme>:<id>` actors
+  and plain-Markdown skip warnings while keeping Obsidience Article admission
+  strict.
+- **Instruction improvement (Harness2).** Removed the `keep_base` schema trap
+  (`edits: []` keeps base), injected failing-boundary diagnostics
+  (`allowed_tools`, narrowed boundary, failing call, prior steps, editable scope)
+  into proposal sessions, updated the acceptance gate (`TRAIN_MARGIN = 2`,
+  `TRAIN_PASS_FLOOR = 0.80`, zero per-case control regression, strict net gain,
+  `UNIT_TEXT_LIMIT = 12_000`) and decoupled `experience.py` lesson scope keys to
+  `(target_ref, failure_category, evaluator_major)`.
+- **Concurrency, slots and caching.** Replaced the coarse global runtime lock
+  with a writer-preferring `_ResidencyRWLock`, per-lane `lane_lock()` held only
+  across HTTP SSE generation (released during Tool I/O) and a 3 s cached
+  `_probe()`. Leased independent warm slots for Executive conversation, optional
+  staged Phase 2 reasoning and background Tasks with prompt-cache preservation
+  across restarts. Stopped mutating Turn-0 specialist Task tool JSON schemas on
+  steps 1+ (gating tightening to the final step or post-strike while Python
+  admission enforces constraints on every call). Added per-conversation ADK
+  window anchors and a bounded 200-event unanchored window, stat/write-gen cached
+  `sessions.refresh()`, thread-offloaded 20 s scheduler tick and post-turn
+  `INDEX.sync()`, batched `INDEX.all_task_runtime()`, cached tool-article hashes
+  and `PreparedSpeechTurn.activation` reuse.
+- **Executive prompt and Tool schemas.** Compacted the Executive system prompt
+  and all 27 Tool schemas (~45% token reduction, ~15.4K → ~8.5K Gemma 4 tokens)
+  with zero dynamic per-turn tool filtering (preserving KV prefix cache), paired
+  with small-model alias normalization and structured argument diagnostics.
+- **Vision and owner tracking.** Preserved full 1,120 Gemma 4 image tokens
+  (`2,580,480` px) in JPEG q92 (`subsampling=0`) with single base64 encoding
+  for VLM transport (`computer.observe`, `camera.observe`) while retaining
+  lossless PNG for OCR and `computer.replay`. Reduced owner-tracking live CPU
+  (~41% → ~11%) with `framestep=3` (5 fps preserving V4L2 PTS), 640×360 YuNet
+  with ×2 scaling, static-scene 1 Hz motion throttling, face-absent ONNX
+  person-detector gating, 1 Hz SFace re-verification and an event-driven parked
+  motor loop.
+- **Memory (Hindsight).** Made the second automatic recall query conditional on
+  short, anaphoric or recent follow-up turns, skipped background mental-model
+  and recall-digest loops when `memory_summary = false`, and switched bank
+  `refresh()` to incremental `updated_at` watermark deltas.
+- **Voice and speech synthesis.** Improved speech admission, wake handling and
+  evidence requirements for action and playback claims; added
+  `_PrioritySynthesisLock` prioritizing desktop Executive speech.
+- **Code graph and dependencies.** Updated pinned `codebase-memory-mcp` from
+  `0.10.8` to `0.12.1` and `watchdog` to `7.1.1`.
+- **Starter Vault.** Tuned starter Task `reasoning_effort` defaults to balanced
+  `medium` (routine maintenance, query, ingest, repair) and `high` (audit,
+  improve, generate, research) levels while keeping `model: auto`.
+
+#### Shell
+
+- Added native GameMode observation for Steam and configured Battle.net
+  installations, optional workstation CPU policies and display game placement.
+
+#### Media and Home
+
+- Follow connected viewing clients and resolve desktop mirrors by Surface.
+- Expanded the Media module reference and delineated Home for lights and physical
+  TV control. Media consumes the TV as an optional device; existing paths, unit
+  names and the composed `tv.control` interface remain unchanged.
+
+### Fixed
+
+- **Harness (Retrieval).** Scoped the hybrid retrieval dense-similarity floor
+  (`>= 0.75`) to dense hits only, preserving exact BM25 lexical hits and
+  lexical-only fallback when embeddings degrade, and made `hit_passage()` lazy
+  on the final top-K refs.
+- **Harness (Code activity and intake).** Bound Code activity to exact project
+  selectors so sibling and nested publication checkouts cannot impersonate the
+  active project. Included Media and Home implementation files in Source and
+  code-change notifications.
+- **Harness (Conversation).** Removed obsolete external-session imports from
+  public conversation context and recall after the excluded bot integration was
+  removed.
+- **Demo.** Restored the Code graph's project and folder hierarchy after
+  filtering excluded source paths, preserved connected tour targets, linked
+  folders to GitHub directories and exposed a back control when inspecting a
+  file.
 
 ### Removed
 
@@ -199,5 +327,6 @@ harness and Linux desktop shell. Everything below is new in this release.
 - 2026-10-18 to 2026-10-19: Harness2 instruction improvement and speculative
   speech admission.
 
-[Unreleased]: https://github.com/Resource-Hacker/obsidience/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/Resource-Hacker/obsidience/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Resource-Hacker/obsidience/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Resource-Hacker/obsidience/releases/tag/v0.1.0

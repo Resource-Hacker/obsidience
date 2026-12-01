@@ -62,25 +62,36 @@ flowchart TD
    each; automatic suites pair the rejection with four accepted controls from
    other runs. Cases are private evaluation Sources that freeze the model,
    backend, dependency Articles, implementation revision and prior lessons.
-4. **Search.** `harness.optimize` runs the selected backend. Candidates may only
-   replace or add one whole paragraph or list item in the bound Agent identity or
-   Runbook body; links, metadata, grants, model settings and code are out of
-   scope.
+4. **Search.** `harness.optimize` runs the selected backend. Proposal sessions
+   receive structured failing-boundary diagnostics (`allowed_tools`, narrowed
+   boundary, failing call, prior steps and editable scope). Candidates may only
+   replace or add whole paragraphs or list items in the bound Agent identity or
+   Runbook body (up to `UNIT_TEXT_LIMIT = 12_000` characters per unit; returning
+   `edits: []` keeps the base instructions without a separate `keep_base` flag);
+   links, metadata, grants, model settings and code are out of scope.
 5. **Trials.** Every trial runs the real ADK loop through `run_adk_session` in an
    isolated in-memory session with no memory recall or writeback. Each Tool call
    is answered from frozen results or by the contract validator; nothing is
    dispatched and no receipt is written.
-6. **Acceptance.** Harness2's preference for a candidate is not acceptance. The
-   final candidate is measured again against the baseline: it must pass every
-   training trial (at least four of which the baseline failed), must not regress
-   the controls, must stay within the Tool-count and, for the Executive, latency
-   bounds. Missing evidence and execution errors cannot become success.
+6. **Acceptance.** Harness2's preference for a candidate is not acceptance. A
+   baseline that passes two of five training trials in its first batch ends
+   `not_reproduced` without a search. Otherwise, the final candidate is measured
+   again against the baseline: it must deliver a genuine net training gain of at
+   least `TRAIN_MARGIN = 2` passes above the baseline rate across the job with
+   at least `TRAIN_PASS_FLOOR = 0.80` pass rate on single-case train (or strict
+   non-regressing multi-case net gain with at least 50% overall pass rate or an
+   improved case reaching 80%), suffer zero per-case control regression while
+   passing at least 75% of control trials, and stay within the Tool-count and,
+   for the Executive, latency bounds. Missing evidence and execution errors
+   cannot become success.
 7. **Publication.** Publication revalidates the case inputs, code revision, model
    and returned receipt, then stages the new body for owner Review. The
    owner-set `optimization_auto_apply` on the Audit Task (default off) may publish
    instruction bodies directly; metadata, grants, model configuration and code
    always keep Review. Lessons from a validated publication become bounded,
-   training-only optimizer evidence for later cases.
+   training-only optimizer evidence scoped by `(target_ref, failure_category,
+   evaluator_major)` so they transfer across unrelated Article edits and minor
+   code updates.
 
 ## Boundary
 
@@ -95,8 +106,8 @@ imports either engine.
 | `execution/optimization/admission.py` | Incident admission, case preparation, the optimize run, publication |
 | `execution/optimization/incidents.py` | Receipt-bound decision captures and contract evaluation |
 | `execution/optimization/evaluation.py`, `cases.py`, `store.py` | Frozen trials, paired per-case acceptance, frozen Runbook cases, the immutable artifact store |
-| `execution/optimization/experience.py` | Training-only lessons |
-| `models/cloud.py` | Codex and Claude Code CLI sessions for a cloud Audit model (discovery, one structured tool-less session, the dedicated Codex home) |
+| `execution/optimization/experience.py` | Training-only lessons scoped by `(target_ref, failure_category, evaluator_major)` |
+| `models/cloud.py` | Codex, Claude Code and Antigravity (`agy`) CLI sessions for a cloud Audit model (discovery, one structured tool-less session, the dedicated Codex home, `OBSIDIENCE_SKIP_TURN_BRIDGE=1`) |
 | `execution/revision.py` | The source files whose bytes identify the evaluating and optimizing code; a change invalidates prepared cases |
 | `capabilities/harness/optimize.py` | The `harness.optimize` Tool |
 | `scripts/install-optimization` | Builds the attested Harness2 wheel from the pinned archive and installs both engines |
@@ -113,10 +124,10 @@ optimization package consumes it only through `run_adk_session`.
   implementation is unchanged.
 - A reserved-model proposer that uses the existing model owner, isolated ADK
   trials and the independent acceptance gate described above. When the Audit
-  Task selects a Codex or Claude Code session model, the same structured
-  sessions run through that signed-in CLI without tools (`models/cloud.py`);
-  trials keep the affected Agent's model. See the
-  [integration notes](../harness2.md#cloud-proposer-sessions-codex-claude-code).
+  Task selects a Codex, Claude Code or Antigravity (`agy`) session model, the
+  same structured sessions run through that signed-in CLI without tools
+  (`models/cloud.py`); trials keep the affected Agent's model. See the
+  [integration notes](../harness2.md#cloud-proposer-sessions-codex-claude-code-antigravity).
 - Content-bound job and attempt records instead of upstream provider caches, so
   a resumed search cannot pick up a changed model, case or experience input.
 
