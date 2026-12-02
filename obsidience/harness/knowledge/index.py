@@ -17,6 +17,7 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Callable
+from datetime import datetime, timezone
 from functools import cache
 from pathlib import Path
 
@@ -59,7 +60,7 @@ CREATE TABLE IF NOT EXISTS notes(
   hash TEXT, meta TEXT, links TEXT
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
-  ref UNINDEXED, title, body, tokenize='porter unicode61'
+  ref UNINDEXED, title, tags, description, ref_text, body, tokenize='porter unicode61'
 );
 CREATE TABLE IF NOT EXISTS embeddings(
   ref TEXT NOT NULL, chunk INTEGER NOT NULL DEFAULT 0, hash TEXT, dim INTEGER, vec BLOB,
@@ -177,6 +178,14 @@ CREATE TABLE IF NOT EXISTS deferred_observation_finalizations(
   created_at REAL NOT NULL,
   updated_at REAL NOT NULL,
   last_error TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS maintenance_dispositions(
+  task_ref TEXT,
+  candidate_key TEXT,
+  candidate_revision TEXT,
+  run_id TEXT,
+  updated_at TEXT,
+  PRIMARY KEY(task_ref, candidate_key, candidate_revision)
 );
 """
 
@@ -386,6 +395,108 @@ def query_embedding_text(query: str) -> str:
 _CHUNK_CHARS = 1_600
 _CHUNK_OVERLAP_CHARS = 240  # a short trailing paragraph repeats in the next chunk
 _HEADING = re.compile(r"#{1,6}\s")
+_HEADING_LEVEL = re.compile(r"^(#{1,3})\s+(.+?)\s*#*\s*$")
+_FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
+
+_FTS_COLUMNS = ("ref", "title", "tags", "description", "ref_text", "body")
+_FTS_BM25 = "bm25(notes_fts, 0.0, 4.0, 2.5, 2.0, 1.5, 1.0)"
+_FTS_STRIP_EDGE = ".,!?;:()[]{}<>\"'`~*"
+_FTS_STOPWORDS = frozenset({
+    "a", "about", "am", "an", "and", "any", "are", "as", "at",
+    "be", "been", "being", "but", "by",
+    "can", "could", "did", "do", "does", "doing", "done",
+    "for", "from", "had", "has", "have", "having", "he", "her", "here", "hers", "him", "his", "how",
+    "i", "if", "in", "into", "is", "it", "its",
+    "just", "me", "might", "more", "most", "my",
+    "no", "nor", "not", "now", "of", "off", "on", "once", "only", "or", "other", "our", "ours", "out", "over",
+    "please", "re", "s", "same", "shall", "she", "should", "so", "some", "such",
+    "t", "than", "that", "the", "their", "theirs", "them", "then", "there", "these", "they", "this", "those", "through", "to", "too",
+    "under", "until", "up", "us", "very",
+    "was", "we", "were", "what", "when", "where", "which", "while", "who", "whom", "why", "will", "with", "would",
+    "you", "your", "yours",
+})
+_MAINTENANCE_TASK_REFS = frozenset({
+    "Tasks/merge", "Tasks/link", "Tasks/improve", "Tasks/archive",
+})
+
+
+def _fts_fields(ref: str, title: str, meta: dict | None, body: str) -> tuple[str, str, str, str, str]:
+    """Build the 5 indexed FTS5 text columns: (title, tags, description, ref_text, body)."""
+    raw_tags = meta.get("tags") if isinstance(meta, dict) else None
+    if isinstance(raw_tags, str):
+        tags = raw_tags.strip()
+    elif isinstance(raw_tags, (list, tuple)):
+        tags = " ".join(str(tag).strip() for tag in raw_tags if isinstance(tag, str) and tag.strip())
+    else:
+        tags = ""
+    description = str(meta.get("description") or "").strip() if isinstance(meta, dict) else ""
+    ref_text = re.sub(r"[/_\-]+", " ", str(ref)).strip()
+    return str(title or ""), tags, description, ref_text, str(body or "")
+
+
+def fts_query_terms(query: str) -> list[str]:
+    """Extract literal FTS5 query terms with stopword filtering and raw fallback."""
+    raw_terms: list[str] = []
+    seen_raw: set[str] = set()
+    for token in query.split():
+        cleaned = token.strip(_FTS_STRIP_EDGE)
+        if not cleaned or not any(ch.isalnum() for ch in cleaned):
+            continue
+        if len(cleaned) < 2 and not (cleaned.isdigit() or cleaned.isupper()):
+            continue
+        folded = cleaned.casefold()
+        if folded in seen_raw:
+            continue
+        seen_raw.add(folded)
+        raw_terms.append(cleaned)
+    filtered = [term for term in raw_terms if term.casefold() not in _FTS_STOPWORDS]
+    chosen = filtered if filtered else raw_terms
+    return [term.replace('"', '""') for term in chosen]
+
+
+def _scan_markdown_headings(body: str) -> list[tuple[int, tuple[str, ...]]]:
+    """Track active Markdown H1/H2/H3 heading stacks across ``body``, skipping code fences."""
+    events: list[tuple[int, tuple[str, ...]]] = []
+    stack: list[tuple[int, str]] = []
+    fence_char = ""
+    fence_len = 0
+    offset = 0
+    for line in body.splitlines(keepends=True):
+        stripped = line.strip()
+        line_start = offset + len(line) - len(line.lstrip())
+        offset += len(line)
+        fence_match = _FENCE.match(line)
+        if fence_match:
+            marker = fence_match.group(1)
+            if not fence_char:
+                fence_char, fence_len = marker[0], len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len and stripped == marker:
+                fence_char, fence_len = "", 0
+            continue
+        if fence_char:
+            continue
+        heading_match = _HEADING_LEVEL.match(stripped)
+        if heading_match:
+            level = len(heading_match.group(1))
+            text = " ".join(heading_match.group(2).split())
+            if not text:
+                continue
+            while stack and stack[-1][0] >= level:
+                stack.pop()
+            stack.append((level, text))
+            events.append((line_start, tuple(item[1] for item in stack)))
+    return events
+
+
+def section_heading_at(body: str, offset: int) -> tuple[str, ...]:
+    """Return the active H1/H2/H3 heading path at character ``offset``."""
+    active: tuple[str, ...] = ()
+    for heading_offset, path in _scan_markdown_headings(body):
+        if heading_offset <= offset:
+            active = path
+        else:
+            break
+    return active
 
 
 def embedding_chunks(body: str) -> list[tuple[int, int]]:
@@ -399,15 +510,25 @@ def embedding_chunks(body: str) -> list[tuple[int, int]]:
         return [(0, len(body))]
     blocks: list[list] = []  # [start, end, starts with a heading]
     current = None
+    fence_char = ""
+    fence_len = 0
     offset = 0
     for line in body.splitlines(keepends=True):
         text = line.strip()
         line_start, line_end = offset + len(line) - len(line.lstrip()), offset + len(line.rstrip())
         offset += len(line)
+        fence_match = _FENCE.match(line)
+        if fence_match:
+            marker = fence_match.group(1)
+            if not fence_char:
+                fence_char, fence_len = marker[0], len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len and text == marker:
+                fence_char, fence_len = "", 0
+        is_heading = (not fence_char) and bool(_HEADING.match(text))
         if not text:
             current = None
-        elif current is None or _HEADING.match(text):
-            current = [line_start, line_end, bool(_HEADING.match(text))]
+        elif current is None or is_heading:
+            current = [line_start, line_end, is_heading]
             blocks.append(current)
         else:
             current[1] = line_end
@@ -443,8 +564,44 @@ def embedding_chunks(body: str) -> list[tuple[int, int]]:
     return spans
 
 
+def embedding_chunk_breadcrumbs(
+    title: str,
+    body: str,
+    spans: list[tuple[int, int]] | None = None,
+) -> list[str]:
+    """Return section breadcrumb prefixes (``[Title > H2 > H3]``) for continuation chunks."""
+    if spans is None:
+        spans = embedding_chunks(body)
+    if len(spans) <= 1:
+        return ["" for _ in spans]
+    headings = _scan_markdown_headings(body)
+    clean_title = " ".join(str(title or "").split())
+    title_fold = clean_title.casefold()
+    breadcrumbs: list[str] = [""]
+    event_idx = 0
+    active: tuple[str, ...] = ()
+    for start, _end in spans[1:]:
+        while event_idx < len(headings) and headings[event_idx][0] <= start:
+            active = headings[event_idx][1]
+            event_idx += 1
+        parts: list[str] = []
+        if clean_title:
+            parts.append(clean_title)
+        for heading in active:
+            if not parts or heading.casefold() != parts[-1].casefold():
+                if not (len(parts) == 1 and heading.casefold() == title_fold):
+                    parts.append(heading)
+        breadcrumbs.append(f"[{' > '.join(parts)}]" if parts else "")
+    return breadcrumbs
+
+
 def _embedding_texts(title: str, body: str) -> list[str]:
-    return [_embedding_text(title, body[start:end]) for start, end in embedding_chunks(body)]
+    spans = embedding_chunks(body)
+    breadcrumbs = embedding_chunk_breadcrumbs(title, body, spans)
+    return [
+        _embedding_text(title, f"{crumb}\n{body[start:end]}" if crumb else body[start:end])
+        for (start, end), crumb in zip(spans, breadcrumbs, strict=True)
+    ]
 
 
 from contextvars import ContextVar
@@ -458,8 +615,6 @@ class Index:
         # SQLite serializes native connection calls, but CPython's shared
         # statement cache can reuse a statement across concurrent cursors
         # (python/cpython#118172), producing mixed rows or SQLITE_MISUSE.
-        # Keep private cursors and existing transaction ownership; do not add
-        # additional Source-read locks or alter publication lock ownership.
         if sqlite3.threadsafety != 3:
             raise RuntimeError("The shared ledger requires serialized SQLite support")
         self.db = sqlite3.connect(self.db_path, check_same_thread=False, cached_statements=0)
@@ -469,13 +624,50 @@ class Index:
         if self.db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
             raise RuntimeError("The shared ledger requires SQLite WAL support")
         self.db.execute("PRAGMA synchronous=FULL")
-        self.db.executescript(_SCHEMA)
         self.lock = threading.RLock()
+        self._maintenance_dispositions_backfilled = False
+        self.db.executescript(_SCHEMA)
+        with self.lock:
+            self._ensure_fts_schema_locked()
         self._vector_revision = 0
         self._vector_cache: dict[
             str | None,
             tuple[tuple[int, int], tuple[str, ...], np.ndarray, np.ndarray, np.ndarray],
         ] = {}
+
+    def _ensure_fts_schema_locked(self) -> bool:
+        """Detect legacy 3-column ``notes_fts`` and rebuild in place with 6 columns."""
+        cols = tuple(row[1] for row in self.db.execute("PRAGMA table_info(notes_fts)").fetchall())
+        if cols == _FTS_COLUMNS:
+            return False
+        old_rows = (
+            self.db.execute("SELECT ref, title, body FROM notes_fts").fetchall()
+            if {"ref", "title", "body"} <= set(cols)
+            else []
+        )
+        meta_by_ref: dict[str, tuple[str, dict]] = {}
+        for ref, title, raw_meta in self.db.execute("SELECT ref, title, meta FROM notes").fetchall():
+            try:
+                meta = json.loads(raw_meta or "{}")
+            except (TypeError, ValueError):
+                meta = {}
+            meta_by_ref[str(ref)] = (str(title or ""), meta if isinstance(meta, dict) else {})
+        rebuilt = []
+        for ref, old_title, old_body in old_rows:
+            note_title, meta = meta_by_ref.get(str(ref), (str(old_title or ""), {}))
+            rebuilt.append((str(ref), *_fts_fields(str(ref), str(old_title or note_title), meta, str(old_body or ""))))
+        with self.db:
+            self.db.execute("DROP TABLE IF EXISTS notes_fts")
+            self.db.execute(
+                "CREATE VIRTUAL TABLE notes_fts USING fts5("
+                "ref UNINDEXED, title, tags, description, ref_text, body, tokenize='porter unicode61')"
+            )
+            if rebuilt:
+                self.db.executemany(
+                    "INSERT INTO notes_fts(ref,title,tags,description,ref_text,body) VALUES(?,?,?,?,?,?)",
+                    rebuilt,
+                )
+        return True
 
     def _invalidate_vector_cache_locked(self) -> None:
         self._vector_revision += 1
@@ -484,26 +676,94 @@ class Index:
 
     # ---------- sync ----------
 
+    @staticmethod
+    def _note_authored_meta(note: Note) -> dict:
+        if note.kind == "task":
+            return {key: value for key, value in note.meta.items() if key not in TASK_RUNTIME_FIELDS}
+        return note.meta
+
+    @staticmethod
+    def _note_hash(authored: dict, body: str) -> str:
+        return hashlib.sha256(
+            (json.dumps(authored, sort_keys=True, default=str) + body).encode()
+        ).hexdigest()
+
     def sync(self, embed: bool = True) -> dict:
-        # All publishers acquire the Article lock before the process sync lock.
-        # Group Review and graph readers share this order; the ledger lock is
-        # still released while encoding. flock is released even on failure.
+        # Phase 1 snapshots note texts/hashes under NOTE_WRITE_LOCK, Phase 2 runs
+        # HTTP embed_texts() WITHOUT holding NOTE_WRITE_LOCK or self.lock, and
+        # Phase 3 reacquires NOTE_WRITE_LOCK -> sync.lock -> self.lock for the
+        # brief SQLite commit (preserving the global lock order and skipping any
+        # note whose hash changed during encoding).
         from .vault import NOTE_WRITE_LOCK
+
+        snapshot_hashes: dict[str, str] = {}
+        vector_hashes: dict[str, tuple[str, ...]] = {}
+        vectors: dict[str, np.ndarray] = {}
+        if embed:
+            with NOTE_WRITE_LOCK:
+                snap_notes = iter_notes()
+            snap_retrievable = {
+                n.ref for n in snap_notes
+                if n.meta.get("retrieval", True) is not False
+                and n.meta.get("temporary") is not True
+            }
+            if snap_retrievable:
+                snapshot_hashes = {
+                    n.ref: self._note_hash(self._note_authored_meta(n), n.body)
+                    for n in snap_notes
+                }
+                with self.lock:
+                    stored_vectors: dict[str, tuple[str, ...]] = {}
+                    for ref, chunk_hash in self.db.execute(
+                        "SELECT ref, hash FROM embeddings ORDER BY ref, chunk"
+                    ):
+                        stored_vectors[ref] = (*stored_vectors.get(ref, ()), chunk_hash)
+                model_hash = _embedding_model_hash()
+                chunk_texts = {
+                    n.ref: _embedding_texts(n.title, n.body)
+                    for n in snap_notes if n.ref in snap_retrievable
+                }
+                vector_hashes = {
+                    ref: tuple(
+                        hashlib.sha256(f"{model_hash}\0{text}".encode()).hexdigest()
+                        for text in texts
+                    )
+                    for ref, texts in chunk_texts.items()
+                }
+                to_embed = [
+                    n.ref for n in snap_notes if n.ref in snap_retrievable
+                    and stored_vectors.get(n.ref) != vector_hashes[n.ref]
+                ]
+                if to_embed:
+                    encoded = embed_texts([text for ref in to_embed for text in chunk_texts[ref]])
+                    offset = 0
+                    for ref in to_embed:
+                        vectors[ref] = encoded[offset:offset + len(chunk_texts[ref])]
+                        offset += len(chunk_texts[ref])
 
         with NOTE_WRITE_LOCK, Path(self.db_path + ".sync.lock").open("a") as lockfile:
             fcntl.flock(lockfile, fcntl.LOCK_EX)
-            return self._sync(embed)
+            return self._sync_write(embed, snapshot_hashes, vector_hashes, vectors)
 
-    def _sync(self, embed: bool) -> dict:
+    def _sync_write(
+        self,
+        embed: bool,
+        snapshot_hashes: dict[str, str],
+        vector_hashes: dict[str, tuple[str, ...]],
+        vectors: dict[str, np.ndarray],
+    ) -> dict:
         notes = iter_notes()
         with self.lock:
+            self._ensure_fts_schema_locked()
             existing = {
                 ref: (stored_hash, stored_kind)
                 for ref, stored_hash, stored_kind in self.db.execute("SELECT ref, hash, kind FROM notes")
             }
             indexed_text = {
-                ref: (title, body)
-                for ref, title, body in self.db.execute("SELECT ref, title, body FROM notes_fts")
+                ref: (title, tags, description, ref_text, body)
+                for ref, title, tags, description, ref_text, body in self.db.execute(
+                    "SELECT ref, title, tags, description, ref_text, body FROM notes_fts"
+                )
             }
             stored_vectors: dict[str, tuple[str, ...]] = {}
             for ref, chunk_hash in self.db.execute(
@@ -516,52 +776,25 @@ class Index:
             if n.meta.get("retrieval", True) is not False
             and n.meta.get("temporary") is not True
         }
-        authored_meta = {
-            n.ref: (
-                {key: value for key, value in n.meta.items() if key not in TASK_RUNTIME_FIELDS}
-                if n.kind == "task" else n.meta
-            )
-            for n in notes
-        }
-        hashes = {
-            n.ref: hashlib.sha256(
-                (json.dumps(authored_meta[n.ref], sort_keys=True, default=str) + n.body).encode()
-            ).hexdigest()
-            for n in notes
-        }
+        authored_meta = {n.ref: self._note_authored_meta(n) for n in notes}
+        hashes = {n.ref: self._note_hash(authored_meta[n.ref], n.body) for n in notes}
         changed = {
             n.ref for n in notes if existing.get(n.ref) != (hashes[n.ref], n.kind)
         }
         desired_refs = {n.ref for n in notes}
         removed = (existing.keys() | indexed_text.keys() | stored_vectors.keys()) - desired_refs
-        vector_hashes = {}
-        vectors = {}
-        if embed and retrievable:
-            model_hash = _embedding_model_hash()
-            chunk_texts = {
-                n.ref: _embedding_texts(n.title, n.body) for n in notes if n.ref in retrievable
-            }
-            vector_hashes = {
-                ref: tuple(
-                    hashlib.sha256(f"{model_hash}\0{text}".encode()).hexdigest()
-                    for text in texts
-                )
-                for ref, texts in chunk_texts.items()
-            }
-            to_embed = [
-                n.ref for n in notes if n.ref in retrievable
-                and stored_vectors.get(n.ref) != vector_hashes[n.ref]
-            ]
-            if to_embed:
-                encoded = embed_texts([text for ref in to_embed for text in chunk_texts[ref]])
-                offset = 0
-                for ref in to_embed:
-                    vectors[ref] = encoded[offset:offset + len(chunk_texts[ref])]
-                    offset += len(chunk_texts[ref])
+
+        # Only persist precomputed embeddings for notes whose content hash is
+        # still identical to the snapshot taken before HTTP encoding.
+        valid_vectors = {
+            ref: vecs
+            for ref, vecs in vectors.items()
+            if ref in retrievable and snapshot_hashes.get(ref) == hashes.get(ref)
+        }
 
         # Publish the complete replacement once. Searches retain the previous
         # complete index during encoding; an encoder failure changes no rows.
-        vectors_changed = bool(vectors) or bool(removed & stored_vectors.keys())
+        vectors_changed = bool(valid_vectors) or bool(removed & stored_vectors.keys())
         with self.lock, self.db:
             for ref in removed:
                 self.db.execute("DELETE FROM notes WHERE ref=?", (ref,))
@@ -577,27 +810,27 @@ class Index:
                     if n.ref in stored_vectors and existing.get(n.ref, (None, None))[1] != n.kind:
                         vectors_changed = True
                 old_text = indexed_text.get(n.ref)
-                new_text = (n.title, n.body) if n.ref in retrievable else None
+                new_text = _fts_fields(n.ref, n.title, authored_meta[n.ref], n.body) if n.ref in retrievable else None
                 if old_text != new_text:
                     self.db.execute("DELETE FROM notes_fts WHERE ref=?", (n.ref,))
                     if new_text is not None:
                         self.db.execute(
-                            "INSERT INTO notes_fts(ref,title,body) VALUES(?,?,?)",
+                            "INSERT INTO notes_fts(ref,title,tags,description,ref_text,body) VALUES(?,?,?,?,?,?)",
                             (n.ref, *new_text),
                         )
-                if n.ref in vectors:
+                if n.ref in valid_vectors:
                     self.db.execute("DELETE FROM embeddings WHERE ref=?", (n.ref,))
                     self.db.executemany(
                         "INSERT INTO embeddings(ref,chunk,hash,dim,vec) VALUES(?,?,?,?,?)",
                         [(n.ref, chunk, chunk_hash, len(v), v.tobytes())
                          for chunk, (chunk_hash, v) in enumerate(
-                             zip(vector_hashes[n.ref], vectors[n.ref], strict=True))],
+                             zip(vector_hashes[n.ref], valid_vectors[n.ref], strict=True))],
                     )
                 elif n.ref in stored_vectors and (
                     new_text is None
-                    or (not embed and (
+                    or ((not embed or snapshot_hashes.get(n.ref) != hashes[n.ref]) and (
                         old_text is None
-                        or _embedding_texts(*old_text) != _embedding_texts(*new_text)
+                        or _embedding_texts(old_text[0], old_text[4]) != _embedding_texts(n.title, n.body)
                     ))
                 ):
                     self.db.execute("DELETE FROM embeddings WHERE ref=?", (n.ref,))
@@ -622,34 +855,56 @@ class Index:
         eligible_refs: set[str] | None = None,
     ) -> list[tuple[str, float]]:
         # User text is literal FTS text, including dotted Tools and DP-4 names.
-        terms = [term.replace('"', '""') for term in query.split() if len(term) > 1]
-        q = " OR ".join(f'"{term}"' for term in terms)
-        if not q or eligible_refs == set():
+        terms = fts_query_terms(query)
+        if not terms or k < 1 or eligible_refs == set():
             return []
         predicates = ""
-        params: list = [q]
+        filter_params: list = []
         if kind is not None:
             predicates += "AND notes.kind=? "
-            params.append(kind)
+            filter_params.append(kind)
         if eligible_refs is not None:
             # One bounded-by-vault JSON parameter avoids SQLite's host-variable
             # limit while filtering the candidate corpus before lexical top-k.
             predicates += "AND notes.ref IN (SELECT value FROM json_each(?)) "
-            params.append(json.dumps(sorted(eligible_refs)))
-        params.append(k)
+            filter_params.append(json.dumps(sorted(eligible_refs)))
+        sql = (
+            f"SELECT notes_fts.ref, {_FTS_BM25} FROM notes_fts "
+            "JOIN notes ON notes.ref=notes_fts.ref "
+            "WHERE notes_fts MATCH ? "
+            + predicates
+            + f"ORDER BY {_FTS_BM25} LIMIT ?"
+        )
+
+        def _run(fts_expr: str, limit: int) -> list[tuple[str, float]]:
+            rows = self.db.execute(sql, [fts_expr, *filter_params, limit]).fetchall()
+            return [(str(r[0]), max(0.0, float(-r[1]))) for r in rows]
+
         try:
             with self.lock:
-                rows = self.db.execute(
-                    "SELECT notes_fts.ref, bm25(notes_fts) FROM notes_fts "
-                    "JOIN notes ON notes.ref=notes_fts.ref "
-                    "WHERE notes_fts MATCH ? "
-                    + predicates
-                    + "ORDER BY bm25(notes_fts) LIMIT ?",
-                    params,
-                ).fetchall()
+                self._ensure_fts_schema_locked()
+                if 2 <= len(terms) <= 6:
+                    and_expr = " AND ".join(f'"{term}"' for term in terms)
+                    and_hits = _run(and_expr, k)
+                    if len(and_hits) >= k:
+                        return and_hits[:k]
+                    or_expr = " OR ".join(f'"{term}"' for term in terms)
+                    or_hits = _run(or_expr, k + len(and_hits))
+                    seen = {ref for ref, _score in and_hits}
+                    or_only = [(ref, score) for ref, score in or_hits if ref not in seen]
+                    if and_hits and or_only:
+                        min_and = min(score for _ref, score in and_hits)
+                        max_or = max(score for _ref, score in or_only)
+                        # Keep exact multi-term AND matches strictly above OR-only noise.
+                        cap = min_and * 0.9
+                        if max_or > 0.0 and max_or >= cap:
+                            scale = cap / max_or
+                            or_only = [(ref, score * scale) for ref, score in or_only]
+                    return [*and_hits, *or_only][:k]
+                or_expr = " OR ".join(f'"{term}"' for term in terms)
+                return _run(or_expr, k)
         except sqlite3.OperationalError:
             return []
-        return [(r[0], -r[1]) for r in rows]
 
     def _vector_corpus(
         self,
@@ -693,11 +948,15 @@ class Index:
         *,
         eligible_refs: set[str] | None = None,
         best_chunks: dict[str, int] | None = None,
+        all_scores: dict[str, float] | None = None,
     ) -> list[tuple[str, float]]:
         """Rank Articles by their best chunk cosine (max-pooling).
 
         ``best_chunks``, when given, receives each returned Article's best chunk
         number (an index into ``embedding_chunks`` of the indexed body).
+        ``all_scores``, when given, receives max-pooled cosine similarity for
+        every Article in the corpus (used for graph-neighbor ranking without a
+        second embedding call).
         """
         refs, mat, starts, chunks = self._vector_corpus(kind)
         if not refs:
@@ -715,6 +974,9 @@ class Index:
             return []
         chunk_sims = mat @ qv
         sims = np.maximum.reduceat(chunk_sims, starts)
+        if all_scores is not None:
+            for i, ref in enumerate(refs):
+                all_scores[ref] = float(sims[i])
         order = (np.argsort(-sims)[:k] if eligible is None
                  else eligible[np.argsort(-sims[eligible])[:k]])
         if best_chunks is not None:
@@ -1337,6 +1599,17 @@ class Index:
             "model": "",
             **kw,
         }
+        task_ref = str(values.get("task_ref") or "")
+        status = str(values.get("status") or "")
+        agent = str(values.get("agent") or "")
+        disposition_key = (
+            self._extract_maintenance_no_change_key(
+                str(values.get("id") or ""), task_ref, status, agent, values.get("trace"),
+            )
+            if task_ref in _MAINTENANCE_TASK_REFS
+            and (status == "completed" or (status == "settled" and agent == "scheduler"))
+            else None
+        )
         with self.lock:
             if not commit and not self.db.in_transaction:
                 raise ValueError("controller receipt requires an active owner transaction")
@@ -1346,8 +1619,23 @@ class Index:
                 "runbook_ref,runbook_sha256,reasoning_effort,model,activation_id) VALUES("
                 ":id,:task_ref,:objective,:agent,:started,:finished,:status,:summary,:trace,"
                 ":runbook_ref,:runbook_sha256,:reasoning_effort,:model,:activation_id)", values)
+            if disposition_key is not None:
+                self._ensure_maintenance_dispositions_backfilled_locked(commit=False)
+                finished = values.get("finished")
+                updated_at = (
+                    datetime.fromtimestamp(float(finished), timezone.utc).isoformat()
+                    if isinstance(finished, (int, float))
+                    else datetime.now(timezone.utc).isoformat()
+                )
+                self.db.execute(
+                    f"INSERT OR {'REPLACE' if overwrite else 'IGNORE'} INTO maintenance_dispositions("
+                    "task_ref,candidate_key,candidate_revision,run_id,updated_at) VALUES(?,?,?,?,?)",
+                    (*disposition_key, str(values.get("id") or ""), updated_at),
+                )
             if commit:
                 self.db.commit()
+                if disposition_key is not None:
+                    self._maintenance_dispositions_backfilled = True
 
     def runs(self, limit: int = 50) -> list[dict]:
         cols = [
@@ -1476,71 +1764,125 @@ class Index:
             return None
         return task_ref, receipt["reviewed_candidate_key"], receipt["reviewed_revision"]
 
+    @classmethod
+    def _extract_maintenance_no_change_key(
+        cls,
+        run_id: str,
+        task_ref: str,
+        status: str,
+        agent: str,
+        raw_trace,
+    ) -> tuple[str, str, str] | None:
+        """Extract one controller-bound maintenance no-change key from a run row."""
+        if task_ref not in _MAINTENANCE_TASK_REFS:
+            return None
+        if status == "settled":
+            if agent != "scheduler" or not isinstance(raw_trace, str) or len(raw_trace.encode()) > 32_000:
+                return None
+        elif status != "completed":
+            return None
+        try:
+            trace = json.loads(raw_trace or "[]") if isinstance(raw_trace, str) else raw_trace
+        except (TypeError, ValueError, RecursionError):
+            return None
+        if not isinstance(trace, list):
+            return None
+        if status == "settled":
+            return cls._owner_maintenance_no_change_key(run_id, task_ref, trace)
+        activation = next(
+            (
+                item.get("maintenance_candidate")
+                for item in trace
+                if isinstance(item, dict)
+                and isinstance(item.get("maintenance_candidate"), dict)
+            ),
+            None,
+        )
+        terminal = next(
+            (
+                item
+                for item in reversed(trace)
+                if isinstance(item, dict) and item.get("tool") == "task.complete"
+            ),
+            None,
+        )
+        if not activation or not terminal or terminal.get("accepted") is not True:
+            return None
+        args = terminal.get("args")
+        evidence = args.get("evidence") if isinstance(args, dict) else None
+        if not (
+            isinstance(args, dict)
+            and args.get("status") == "completed"
+            and args.get("outcome") == "no_change"
+            and isinstance(evidence, list)
+            and any(isinstance(item, str) and item.strip() for item in evidence)
+        ):
+            return None
+        candidate_key = str(activation.get("candidate_key", ""))
+        candidate_revision = str(activation.get("candidate_revision", ""))
+        candidate_refs = activation.get("candidate_refs")
+        if not (
+            str(task_ref).startswith("Tasks/")
+            and activation.get("target_task") == task_ref
+            and candidate_key
+            and candidate_revision
+            and isinstance(candidate_refs, list)
+            and candidate_refs
+        ):
+            return None
+        return str(task_ref), candidate_key, candidate_revision
+
+    def _ensure_maintenance_dispositions_backfilled_locked(self, *, commit: bool = True) -> None:
+        """Lazily backfill ``maintenance_dispositions`` once if empty while ``runs`` has rows."""
+        if self._maintenance_dispositions_backfilled:
+            return
+        if self.db.execute("SELECT 1 FROM maintenance_dispositions LIMIT 1").fetchone() is not None:
+            self._maintenance_dispositions_backfilled = True
+            return
+        if self.db.execute("SELECT 1 FROM runs LIMIT 1").fetchone() is None:
+            if commit:
+                self._maintenance_dispositions_backfilled = True
+            return
+        rows = self.db.execute(
+            "SELECT id,task_ref,status,agent,trace,finished FROM runs "
+            "WHERE task_ref IN ('Tasks/merge','Tasks/link','Tasks/improve','Tasks/archive') "
+            "AND (status='completed' OR (status='settled' AND agent='scheduler'))"
+        ).fetchall()
+        records: list[tuple[str, str, str, str, str]] = []
+        for run_id, task_ref, status, agent, raw_trace, finished in rows:
+            key = self._extract_maintenance_no_change_key(
+                str(run_id or ""), str(task_ref or ""), str(status or ""), str(agent or ""), raw_trace,
+            )
+            if key is None:
+                continue
+            updated_at = (
+                datetime.fromtimestamp(float(finished), timezone.utc).isoformat()
+                if isinstance(finished, (int, float))
+                else datetime.now(timezone.utc).isoformat()
+            )
+            records.append((*key, str(run_id or ""), updated_at))
+        if records:
+            self.db.executemany(
+                "INSERT OR IGNORE INTO maintenance_dispositions("
+                "task_ref,candidate_key,candidate_revision,run_id,updated_at) VALUES(?,?,?,?,?)",
+                records,
+            )
+            if commit:
+                self.db.commit()
+        if commit:
+            self._maintenance_dispositions_backfilled = True
+
     def maintenance_no_change_keys(self) -> set[tuple[str, str, str]]:
         """Return only controller-bound, evidenced maintenance no-change results."""
         with self.lock:
+            self._ensure_maintenance_dispositions_backfilled_locked(commit=True)
             rows = self.db.execute(
-                "SELECT id,task_ref,status,trace FROM runs WHERE status='completed' "
-                "OR (status='settled' AND agent='scheduler')"
+                "SELECT task_ref,candidate_key,candidate_revision FROM maintenance_dispositions"
             ).fetchall()
-        completed: set[tuple[str, str, str]] = set()
-        for run_id, task_ref, status, raw_trace in rows:
-            if status == "settled" and (not isinstance(raw_trace, str) or len(raw_trace.encode()) > 32_000):
-                continue
-            try:
-                trace = json.loads(raw_trace or "[]")
-            except (TypeError, ValueError, RecursionError):
-                continue
-            if not isinstance(trace, list):
-                continue
-            if status == "settled":
-                owner_key = self._owner_maintenance_no_change_key(run_id, task_ref, trace)
-                if owner_key is not None:
-                    completed.add(owner_key)
-                continue
-            activation = next(
-                (
-                    item.get("maintenance_candidate")
-                    for item in trace
-                    if isinstance(item, dict)
-                    and isinstance(item.get("maintenance_candidate"), dict)
-                ),
-                None,
-            )
-            terminal = next(
-                (
-                    item
-                    for item in reversed(trace)
-                    if isinstance(item, dict) and item.get("tool") == "task.complete"
-                ),
-                None,
-            )
-            if not activation or not terminal or terminal.get("accepted") is not True:
-                continue
-            args = terminal.get("args")
-            evidence = args.get("evidence") if isinstance(args, dict) else None
-            if not (
-                isinstance(args, dict)
-                and args.get("status") == "completed"
-                and args.get("outcome") == "no_change"
-                and isinstance(evidence, list)
-                and any(isinstance(item, str) and item.strip() for item in evidence)
-            ):
-                continue
-            candidate_key = str(activation.get("candidate_key", ""))
-            candidate_revision = str(activation.get("candidate_revision", ""))
-            candidate_refs = activation.get("candidate_refs")
-            if not (
-                str(task_ref).startswith("Tasks/")
-                and activation.get("target_task") == task_ref
-                and candidate_key
-                and candidate_revision
-                and isinstance(candidate_refs, list)
-                and candidate_refs
-            ):
-                continue
-            completed.add((str(task_ref), candidate_key, candidate_revision))
-        return completed
+        return {
+            (str(task_ref), str(candidate_key), str(candidate_revision))
+            for task_ref, candidate_key, candidate_revision in rows
+        }
 
     # ---------- durable peer continuations ----------
 
@@ -2272,33 +2614,41 @@ class Index:
         return dict(zip(self._SOURCE_COLUMNS, row)) if row else None
 
     def source(self, source_id: str) -> dict | None:
-        row = self.db.execute(
-            f"SELECT {','.join(self._SOURCE_COLUMNS)} FROM source_evidence WHERE id=?",
-            (source_id,),
-        ).fetchone()
+        with self.lock:
+            row = self.db.execute(
+                f"SELECT {','.join(self._SOURCE_COLUMNS)} FROM source_evidence WHERE id=?",
+                (source_id,),
+            ).fetchone()
         return self._source_row(row)
 
     def source_by_material(self, material_sha256: str) -> dict | None:
-        row = self.db.execute(
-            f"SELECT {','.join(self._SOURCE_COLUMNS)} FROM source_evidence "
-            "WHERE material_sha256=?",
-            (material_sha256,),
-        ).fetchone()
+        with self.lock:
+            row = self.db.execute(
+                f"SELECT {','.join(self._SOURCE_COLUMNS)} FROM source_evidence "
+                "WHERE material_sha256=?",
+                (material_sha256,),
+            ).fetchone()
         return self._source_row(row)
-
 
     def source_by_fingerprint(
         self, lane: str, source_type: str, source_ref: str,
         media_type: str, content_sha256: str,
     ) -> dict | None:
-        row = self.db.execute(
-            f"SELECT {','.join(self._SOURCE_COLUMNS)} FROM source_evidence WHERE "
-            "source_type=? AND source_ref=? AND media_type=? AND content_sha256=? "
-            "AND path LIKE ? "
-            "ORDER BY created_at LIMIT 1",
-            (source_type, source_ref, media_type, content_sha256, f"{lane}/%"),
-        ).fetchone()
+        with self.lock:
+            row = self.db.execute(
+                f"SELECT {','.join(self._SOURCE_COLUMNS)} FROM source_evidence WHERE "
+                "source_type=? AND source_ref=? AND media_type=? AND content_sha256=? "
+                "AND path LIKE ? "
+                "ORDER BY created_at LIMIT 1",
+                (source_type, source_ref, media_type, content_sha256, f"{lane}/%"),
+            ).fetchone()
         return self._source_row(row)
+
+    def source_paths(self) -> set[str]:
+        """Return every registered Source path under the ledger lock."""
+        with self.lock:
+            rows = self.db.execute("SELECT path FROM source_evidence").fetchall()
+        return {str(row[0]) for row in rows}
 
     def changed_web_sources(self) -> list[dict]:
         """External web Sources (http[s] source_ref) captured in more than one
@@ -2309,12 +2659,13 @@ class Index:
         supersedes it. This lets the Review owner find Articles that still cite a
         stale version. System evidence is excluded (its publisher refreshes it).
         """
-        rows = self.db.execute(
-            "SELECT id,source_ref,content_sha256,captured_at,created_at FROM source_evidence "
-            "WHERE path NOT LIKE 'system/%' "
-            "AND (source_ref LIKE 'http://%' OR source_ref LIKE 'https://%') "
-            "ORDER BY source_ref,created_at"
-        ).fetchall()
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id,source_ref,content_sha256,captured_at,created_at FROM source_evidence "
+                "WHERE path NOT LIKE 'system/%' "
+                "AND (source_ref LIKE 'http://%' OR source_ref LIKE 'https://%') "
+                "ORDER BY source_ref,created_at"
+            ).fetchall()
         groups: dict[str, list] = {}
         for sid, ref, sha, captured_at, created_at in rows:
             groups.setdefault(ref, []).append((sid, sha, captured_at))
@@ -2335,12 +2686,13 @@ class Index:
         return changed
 
     def pending_source_events(self, limit: int = 100) -> list[dict]:
-        rows = self.db.execute(
-            f"SELECT {','.join(self._SOURCE_COLUMNS)} FROM source_evidence "
-            "WHERE event_key IS NOT NULL AND event_dispatched_at IS NULL "
-            "ORDER BY created_at LIMIT ?",
-            (limit,),
-        ).fetchall()
+        with self.lock:
+            rows = self.db.execute(
+                f"SELECT {','.join(self._SOURCE_COLUMNS)} FROM source_evidence "
+                "WHERE event_key IS NOT NULL AND event_dispatched_at IS NULL "
+                "ORDER BY created_at LIMIT ?",
+                (limit,),
+            ).fetchall()
         return [self._source_row(row) for row in rows]
 
     def mark_source_event_dispatched(self, source_id: str, dispatched_at: float) -> None:
@@ -2353,11 +2705,12 @@ class Index:
             self.db.commit()
 
     def sources(self, limit: int = 500) -> list[dict]:
-        rows = self.db.execute(
-            f"SELECT {','.join(self._SOURCE_COLUMNS)} FROM source_evidence "
-            "ORDER BY captured_at DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
+        with self.lock:
+            rows = self.db.execute(
+                f"SELECT {','.join(self._SOURCE_COLUMNS)} FROM source_evidence "
+                "ORDER BY captured_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
         return [self._source_row(row) for row in rows]
 
 

@@ -11,6 +11,135 @@ by the concepts of the [Golden ontology](obsidience/defaults/vault/Architecture/
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-01
+
+Single-shot cloud Knowledge synthesis via Google AI Ultra (`agy`), explicit
+subagent delegation and self-healing repair, decoupled Hindsight curation with
+high-proof observation promotion and hardened external turn bridges, upgraded
+6-column BM25 + score-aware hybrid/graph/memory retrieval and semantic
+maintenance, OKF v0.3 documentary metadata, targeted edits with 3-way rebase
+and atomic group review, Harness2 holdout gating fixes, and Voice, Camera,
+Lights, Media and TV reliability improvements.
+
+### Added
+
+#### Harness
+
+- **Autonomous Knowledge engine and cloud synthesis (`knowledge/cloud_synthesis.py`).**
+  Added single-shot, tool-less cloud Knowledge synthesis via `models/cloud.py`
+  (`antigravity:gemini-4-neon`, 1M context, strict JSON schema, zero local GPU
+  contention, dry-run validation before staging and fail-closed fallback to
+  local Gemma) supporting `Tasks/curate` (`observations.memory.ready`),
+  `Tasks/ingest`, `Tasks/improve`, `Tasks/merge` and `Tasks/link`. Extended
+  cloud session model routing in `GET/PATCH /api/tasks` beyond `Tasks/audit` to
+  all 8 cloud-capable Knowledge and Research Tasks (`Tasks/audit`,
+  `Tasks/curate`, `Tasks/ingest`, `Tasks/improve`, `Tasks/merge`, `Tasks/link`,
+  `Tasks/research/question` and `Tasks/research/learn`).
+- **Subagent delegation and specialist queries.** Made delegatable specialist
+  Tasks (`Tasks/research/{question,learn}`, `Tasks/{improve,link,merge,archive}`)
+  explicitly discoverable to the Executive through a KV-cached
+  `delegatable_tasks` catalog in `context_bindings.py`, updated `task.create`
+  schema and `Executive.md`. Enabled specialist `Tasks/query` invocation via a
+  validated optional `agent_ref` on `POST /api/tasks/{ref}/run`, synchronized
+  `TASK_TRIGGERS`, and removed the broken `task.create` trigger from
+  `Tasks/generate/runbook`.
+- **OKF v0.3 documentary metadata, targeted edits and atomic group review.**
+  Enabled safe OKF v0.3 documentary metadata (`tags`, `context_role`,
+  `review_due`, `stale_after`, `superseded_by`, `verified`) in proposals and
+  safe documentary fields in Auto-curate. Added targeted
+  `edits: [{"find", "replace"}]` on `vault.propose` (`action: update`) with
+  transparent non-overlapping 3-way rebase in `review.py` when an accepted
+  Article changes in another section. Added atomic batch review approval
+  (`POST /api/reviews/approve-group` via `approve_review_group()` and
+  `INDEX.record_review_decisions()`).
+- **Deterministic high-proof observation promotion (`memory/hindsight.py`).**
+  Added deterministic, zero-LLM promotion of newly accumulated high-proof
+  consolidated observations (`proof_count >= 3`, 6-hour cadence) into
+  `observations.memory.ready` Curate handoffs, always routed through owner
+  Review.
+- **External turn-bridge retry spools and proposal provenance.** Hardened
+  Antigravity, Codex and Claude Code completed-turn bridges with owner-only
+  (`0o600`) local retry spools, and added accurate caller provenance
+  (`antigravity`, `claude-code`, `codex`) on `POST /api/proposals`.
+
+### Changed
+
+#### Harness
+
+- **Indexing and hybrid, graph and memory retrieval.** Upgraded `notes_fts` to
+  6-column weighted BM25 (`ref UNINDEXED`, plus weighted `title`, `tags`,
+  `description`, `ref_text`, `body`) with stopword stripping, AND-then-OR
+  fallback and automatic in-place migration. Added Markdown heading breadcrumbs
+  (`[Title > H2 > H3]`) to continuation chunks, score-aware hybrid fusion with
+  bounded `context_role`, `verified`, inbound-centrality and recency priors,
+  semantic chunk passage recovery, bidirectional similarity-ranked 1-hop graph
+  expansion, Vault contextual follow-up expansion and Vault↔Hindsight memory
+  deduplication. Upgraded `GET /api/search` with `kind`, `current_only`,
+  `limit`, `include_memory` and relevance scores.
+- **Semantic maintenance and indexing concurrency.** Upgraded `vault.maintenance`
+  to EmbeddingGemma 2 matrix cosine (`mat @ mat.T`) for semantic duplicates and
+  missing links, plus `source_drift`, `orphan_knowledge`, `placeholder_slug`,
+  `missing_index` (`>= 1` child) and guardian-only `tool_description_drift`.
+  Eliminated manual hex-hash transcription in `Curate -> task.create`:
+  `vault.maintenance` now emits a 1-based `candidate_index`, and `task.create`
+  resolves `candidate_index` or unique hex prefixes directly from the controller
+  snapshot. Added an indexed `maintenance_dispositions` table (replacing full
+  30 MB `runs` JSON scans), lifted the 500-row cap in `source.list_sources()`,
+  locked `source_evidence` reads and released `NOTE_WRITE_LOCK` across
+  `git_commit()` and HTTP embedding requests.
+- **Hindsight mental-model curation and owner preferences.** Decoupled
+  Hindsight mental-model polling and `observations.memory.ready` Curate handoffs
+  from `memory_summary = false`, restoring the documented contract in
+  `obsidience/harness/memory/README.md`. Made `_curation_busy()`
+  per-mental-model with a bounded cap of 3 outstanding memory handoffs so one
+  pending model cannot block others. Allowed Alexandria to check out
+  `Agents/Executive/Preferences/` and stage strictly owner-reviewed preference
+  proposals from Hindsight's `owner-preferences` mental model while keeping
+  executable `Agents/*` definitions strictly blocked.
+- **Instruction improvement (Harness2).** Added `min_controls = 2` for rare
+  specialist Tasks (`Tasks/merge`, `Tasks/improve`, `Tasks/archive`,
+  `Tasks/link`) in `incidents.py`, and scoped case invalidation in
+  `admission.py` to subject-relevant implementation files and dependency
+  Articles instead of unrelated files or Tool/Skill Articles.
+
+### Fixed
+
+#### Harness
+
+- **Cloud CLI parsing (`models/cloud.py`).** Fixed `agy 1.5.21` `stream-json`
+  `step_update` parsing so tool-call rejection remains strictly fail-closed.
+- **Self-healing repair and scheduling (`execution/repair.py`, `scheduler.py`,
+  `routes/tasks.py`).** Recognized cleanly rejected `vault.propose` calls (zero
+  staging files written) as uncommitted effects in `repair.py` and
+  `scheduler.py`, automatically resolving the 40-day `Tasks/link` deadlock.
+  Fixed cron scheduling in `scheduler.py` and `routes/tasks.py` to evaluate in
+  the local timezone instead of UTC.
+- **Instruction improvement holdout gating (`execution/optimization/scenario.py`).**
+  Switched holdout control gating to relative non-regression plus a
+  healthy-control floor (baseline-healthy controls `>= 0.80` must stay
+  `>= max(0.75, baseline - 0.05)` and overall holdout mean must not drop below
+  `min(0.75, baseline)`), so broken-at-baseline hidden controls no longer make
+  valid fixes unpassable.
+- **External turn bridges and Knowledge validation.** Fixed Claude Code's
+  `missing_prompt_id` fallback from the transcript tail, fixed Codex's
+  empty-turn guard, and fixed dead validation indentation in `format.py`.
+- **Voice, session refresh and camera guard.** Fixed the `sessions.refresh()`
+  TOCTOU view-cache race on concurrent window rebases, added graceful
+  `SpeechPreparationError` fallback in `adk/plugin.py`, fixed the Executive
+  camera refusal guard (`_camera_inability_error`), and improved voice-switch
+  ASR alias handling.
+
+#### Shell
+
+- **Application recognition (`computer/applications.py`).** Fixed Edge YouTube
+  PWA class (`msedge-www.youtube.com__watch-default`) recognition.
+
+#### Media and Home
+
+- **TV and lights reliability.** Fixed TV power-on default view, 550 ms Snapcast
+  voice sync and fast-turn `accepted` cue preemption, plus the WiZ 2200K warm
+  light preset and HassIL `warm` reflex recognition.
+
 ## [0.2.0] - 2026-11-30
 
 Local inference rebase onto `llama.cpp v1.1.0` (`b12774`), Open Knowledge Format
@@ -327,6 +456,7 @@ harness and Linux desktop shell. Everything below is new in this release.
 - 2026-10-18 to 2026-10-19: Harness2 instruction improvement and speculative
   speech admission.
 
-[Unreleased]: https://github.com/Resource-Hacker/obsidience/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Resource-Hacker/obsidience/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Resource-Hacker/obsidience/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Resource-Hacker/obsidience/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Resource-Hacker/obsidience/releases/tag/v0.1.0

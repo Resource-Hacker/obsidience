@@ -16,6 +16,7 @@ obsidience:
   - '[[Projects/Projects]]'
   - '[[Websites/Websites]]'
   - '[[News & Research/News & Research]]'
+  - '[[Agents/Executive/Preferences/Preferences]]'
   auto_curate: false
 ---
 
@@ -30,8 +31,7 @@ honest no-change result over filler.
 
 - **Ingest** transforms one source-backed handoff from `obsidience/evidence/inbox/` into the
   smallest coherent set of wiki Article creates or updates, preserving Darwin’s finding and provenance while resolving placement, duplicates and context. Darwin owns research summaries; Ingest does not repeat research or perform a second factual verification pass.
-- **Curate** performs one bounded scheduled inspection and may activate the
-  accepted Merge or Link Task through its Runbook.
+- **Curate** processes new Hindsight observation handoffs or one bounded scheduled wiki inspection, requesting justified maintenance Tasks and proposing durable wiki recommendations through Review.
 - **Merge** confirms and safely consolidates one exact duplicate candidate set
   through its own Task and Runbook.
 - **Link** confirms and adds one missing, meaningful Article relationship

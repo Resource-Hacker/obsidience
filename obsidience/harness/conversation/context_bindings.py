@@ -7,14 +7,77 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from ..knowledge.dependencies import assigned_tasks, dependency_resolver
-from ..knowledge.tasks import task_triggers
+from ..capabilities.task.create import RESEARCH_TARGETS
+from ..knowledge.dependencies import assigned_tasks, dependency_resolver, task_taxonomy_path
+from ..knowledge.links import metadata_ref
+from ..knowledge.tasks import TASK_SUMMARIES, task_triggers
 from ..knowledge.vault import Note, Resolver
 
 EXECUTIVE_REF = "Agents/Executive/Executive"
 MAX_TASKS = 8
+MAX_DELEGATABLE_TASKS = 12
 MAX_TOOLS = 12
 MAX_DESCRIPTION = 300
+MAX_DELEGATABLE_SUMMARY = 160
+_EXCLUDED_DELEGATABLE_REFS = frozenset({"Tasks/generate/runbook"})
+
+
+def _is_enabled(value: object) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() not in {"false", "no", "off", "0"}
+    return value is not False
+
+
+def _delegatable_summary(task: Note, assignee: str) -> str:
+    taxonomy = task_taxonomy_path(task) or ""
+    raw = (
+        TASK_SUMMARIES.get(taxonomy)
+        or str(task.meta.get("description") or "").strip()
+        or _description(task.body)["description"]
+    )
+    text = " ".join(str(raw).split())
+    if assignee and text.startswith(assignee + " "):
+        text = text[len(assignee) + 1:]
+        if text:
+            text = text[0].upper() + text[1:]
+    if len(text) > MAX_DELEGATABLE_SUMMARY:
+        text = text[:MAX_DELEGATABLE_SUMMARY - 1].rsplit(" ", 1)[0] + "…"
+    return text
+
+
+def _delegatable_tasks(accepted: Resolver) -> list[dict]:
+    """Compact catalog of accepted, enabled Tasks callable via task.create."""
+    rows = []
+    for task in sorted(accepted.by_ref.values(), key=lambda item: item.ref):
+        if len(rows) >= MAX_DELEGATABLE_TASKS:
+            break
+        if (task.kind != "task" or task.children
+                or task.meta.get("article_status") == "deprecated"
+                or not _is_enabled(task.meta.get("enabled", True))
+                or task.ref in _EXCLUDED_DELEGATABLE_REFS
+                or not _bounded_name(task.ref, 256)
+                or not _bounded_name(task.title, 256)):
+            continue
+        triggers = task_triggers(task.meta)
+        if "task.create" not in triggers or "task.assigned" in triggers:
+            continue
+        assignee_ref = metadata_ref(str(task.meta.get("assignee", "")))
+        assignee_note = accepted.resolve(assignee_ref) if assignee_ref else None
+        assignee = (
+            assignee_note.title
+            if assignee_note and assignee_note.kind == "agent" and _bounded_name(assignee_note.title, 64)
+            else assignee_ref
+        )
+        rows.append({
+            "ref": task.ref,
+            "title": task.title,
+            "assignee": assignee,
+            "wait_for_result_supported": task.ref in RESEARCH_TARGETS,
+            "summary": _delegatable_summary(task, assignee),
+        })
+    return rows
 
 
 def local_clock() -> dict[str, str]:
@@ -86,4 +149,5 @@ def executive_context(
             "catalog_only": True, "grants_authority": False,
             "tasks": tasks, "omitted_task_count": len(assigned) - len(tasks),
         },
+        "delegatable_tasks": _delegatable_tasks(accepted),
     }

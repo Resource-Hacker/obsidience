@@ -16,6 +16,9 @@ from . import AUDITOR, store
 
 SUPPORTED = {'task.complete', 'vault.propose'}
 DEPENDENCY_CHANGED = 'Captured decision dependency changed: '
+CONTROL_HISTORY_LIMIT = 12
+MIN_CONTROLS_RARE = 2
+RARE_CONTROL_TASKS = frozenset({'Tasks/merge', 'Tasks/improve', 'Tasks/archive', 'Tasks/link'})
 CONTEXT_FIELDS = {
     'task', 'agent', '_agent_ref', 'objective', 'event', 'params', 'interactive',
     '_source_reads', '_article_reads', '_vault_searches', '_created_tasks',
@@ -38,15 +41,38 @@ def snapshot(dispatch, name: str, args: dict, refused: bool = False) -> dict | N
     try:
         # No partial transcript, image, private lease, cancellation object or
         # live mutable context is admitted as a complete replay input.
+        prompt_tokens = dispatch.ctx.get('prompt_tokens')
         raw = json.dumps({'context': context, 'messages': messages,
                           'prompt_format': getattr(dispatch, 'prompt_format', 'activation'),
                           'args': args, 'tool': name, 'allowed': dispatch.allowed,
+                          **({'prompt_tokens': int(prompt_tokens)}
+                             if isinstance(prompt_tokens, int) and prompt_tokens > 0 else {}),
                           **({'refused': True} if refused else {})}, ensure_ascii=False)
         if len(raw.encode()) > 160_000:
             return None
         return json.loads(raw)
     except (ValueError, TypeError):
         return None
+
+
+def _sample_prompt_tokens(sample: dict) -> int:
+    """Recorded prompt_tokens when available, falling back to a bounded message-size estimate."""
+    value = sample.get('prompt_tokens')
+    if isinstance(value, int) and value > 0:
+        return value
+    ctx_val = (sample.get('context') or {}).get('prompt_tokens')
+    if isinstance(ctx_val, int) and ctx_val > 0:
+        return ctx_val
+    return sum(len(str(row.get('content', ''))) for row in (sample.get('messages') or [])
+               if isinstance(row, dict)) // 4
+
+
+def _min_controls_for_task(task_ref: str) -> int:
+    """Keep 4 controls for high-volume tasks; allow down to 2 for rare specialist Knowledge tasks."""
+    from . import admission
+    if task_ref in RARE_CONTROL_TASKS:
+        return MIN_CONTROLS_RARE
+    return admission.DECISION_CASE_COUNT - 1
 
 
 def record(sample: dict | None, run_id: str, step: int, result: object, status: str) -> None:
@@ -93,8 +119,8 @@ def record(sample: dict | None, run_id: str, step: int, result: object, status: 
         previous = json.loads(path.read_text()) if path.exists() else []
         previous = [row for row in previous if row['run_id'] != run_id]
         _atomic_write(path, json.dumps(
-            [*previous[-(admission.DECISION_CASE_COUNT - 1):], sample], ensure_ascii=False))
-        admission.INSPECTED_RUNS.clear()  # New independent controls can unblock an incident.
+            [*previous[-(CONTROL_HISTORY_LIMIT - 1):], sample], ensure_ascii=False))
+        admission.reinspect(task.ref)  # New independent controls can unblock this Task's incidents.
 
 
 def receipt_matches(sample: dict) -> bool:
@@ -127,9 +153,9 @@ def _refusal_recorded(sample: dict) -> bool:
         and entry.get('not_dispatched') is True and entry.get('obs') == expected for entry in entries)
 
 
-def check_current(sample: dict) -> None:
+def check_current(sample: dict, *, implementation_ok: bool = False) -> None:
     from . import admission
-    if sample.get('validation_revision', sample['implementation']) != admission.implementation_revision():
+    if not implementation_ok and sample.get('validation_revision', sample['implementation']) != admission.implementation_revision():
         raise ValueError('Captured decision predates the current implementation')
     _check_evidence(sample)
 
@@ -196,7 +222,7 @@ def _current_instructions(sample: dict) -> dict:
     return {**sample, 'messages': messages, 'subject_sha256': current, 'captured_subject_sha256': sample['subject_sha256']}
 
 
-def revalidate(sample: dict, current_instructions: bool = False) -> dict:
+def revalidate(sample: dict, current_instructions: bool = False, res=None) -> dict:
     """Derive a current contract case without rewriting the historical capture.
 
     Only unchanged, receipt-attested text inputs can be used. This is a new
@@ -213,7 +239,8 @@ def revalidate(sample: dict, current_instructions: bool = False) -> dict:
     task = load_note(sample['context']['task'] + '.md')
     if task is None:
         raise ValueError('Captured decision Task no longer exists')
-    spine = executor.resolve_spine(task, resolver())
+    # One prepared case shares one Vault snapshot (each resolver() walks the whole Vault).
+    spine = executor.resolve_spine(task, res if res is not None else resolver())
     if spine.get('error') or set(sample['allowed']) - (set(spine['tools']) | {'task.complete'}):
         raise ValueError('Captured decision Tool authority changed')
     return {**deepcopy(sample), 'validation_revision': admission.implementation_revision(),
@@ -232,10 +259,11 @@ def prepare(run_id: str, current_instructions: bool = False) -> dict:
         raise ValueError('This historical execution has no complete decision evidence; retain its receipts for implementation review')
     samples = [store.load('decisions', identity) for identity in json.loads(path.read_text())]
     selected, errors = None, []
+    res = resolver()
     # The unrecovered rejection is the run's last; it corrected the earlier ones itself.
     for sample in samples[-1:]:
         try:
-            current = revalidate(sample, current_instructions)
+            current = revalidate(sample, current_instructions, res)
             valid, _reason = validate_decision(current, current['tool'], current['args'])
             if valid:
                 errors.append('Captured arguments satisfy the current contract; the original operational outcome is not an instruction grade')
@@ -248,32 +276,51 @@ def prepare(run_id: str, current_instructions: bool = False) -> dict:
         raise ValueError(errors[0] if errors else 'No captured rejection is eligible for isolated evaluation')
     # A refused call has no accepted decisions of its own; the Task's accepted completions are its controls.
     lane = 'task.complete' if selected.get('refused') else selected['tool']
-    key = store.sha256((selected['context']['task'] + ':' + lane).encode())
+    task_ref = selected['context']['task']
+    key = store.sha256((task_ref + ':' + lane).encode())
     controls_path = store.root() / 'controls' / (key + '.json')
     controls = json.loads(controls_path.read_text()) if controls_path.exists() else []
-    eligible = []
+    selected_tokens = _sample_prompt_tokens(selected)
+    selected_format = selected.get('prompt_format', 'activation')
+    eligible: list[tuple[tuple, dict]] = []
     seen_runs = {selected['run_id']}
-    for control in reversed(controls):
+    for recency, control in enumerate(reversed(controls)):
         if control['run_id'] in seen_runs:
             continue
         try:
-            control = revalidate(control, current_instructions)
+            control = revalidate(control, current_instructions, res)
             valid, _reason = validate_decision(control, control['tool'], control['args'])
             if valid:
-                eligible.append(control)
+                control_tokens = _sample_prompt_tokens(control)
+                token_gap = abs(control_tokens - selected_tokens)
+                rel_gap = token_gap / max(selected_tokens, control_tokens, 1)
+                tokens_clean = control_tokens > 0 and (rel_gap <= 0.35 or token_gap <= 2000)
+                # Prefer recent live captures with matching tool, prompt format, and prompt size.
+                rank = (
+                    1 if control.get('reconstructed') else 0,
+                    0 if control.get('tool') == selected.get('tool') else 1,
+                    0 if control.get('prompt_format', 'activation') == selected_format else 1,
+                    0 if tokens_clean else 1,
+                    recency,
+                    round(rel_gap, 4),
+                )
+                eligible.append((rank, control))
                 seen_runs.add(control['run_id'])
         except ValueError:
             continue
-    required = admission.DECISION_CASE_COUNT - 1
-    if len(eligible) < required:
-        raise ValueError(f'Awaiting independent accepted decisions for the five-case evaluation '
-                         f'({len(eligible)}/{required} held-out controls available)')
+    eligible.sort(key=lambda item: item[0])
+    target_controls = admission.DECISION_CASE_COUNT - 1
+    min_controls = _min_controls_for_task(task_ref)
+    if len(eligible) < min_controls:
+        raise ValueError(f'Awaiting independent accepted decisions for evaluation '
+                         f'({len(eligible)}/{min_controls} held-out controls available)')
+    selected_controls = [control for _rank, control in eligible[:target_controls]]
     cases = []
-    for index, sample in enumerate([selected, *eligible[:required]]):
+    for index, sample in enumerate([selected, *selected_controls]):
         cases.append({'id': f'decision-{index}', 'split': 'train' if index == 0 else 'holdout',
                       'objective': sample['context'].get('objective', 'Continue the bound procedure'),
                       'sample': sample})
-    return admission.prepare_decisions(selected, cases)
+    return admission.prepare_decisions(selected, cases, min_controls=min_controls)
 
 
 def recover_capture(run_id: str) -> None:
@@ -537,9 +584,11 @@ def _replacement_reports(row: dict, baseline_failure: bool) -> list[dict]:
             if path.is_symlink() or path.stat().st_size > 16_000 or path.parent.name == row['key']:
                 continue
             result = json.loads(path.read_text())
-            if result.get('comparison', {}).get('counts', {}).get('total') != admission.DECISION_CASE_COUNT * admission.EVALUATION_REPETITIONS:
-                continue
             current = store.load('executive/cases', path.parent.name)
+            suite = current.get('suite') or {}
+            expected_total = len(suite.get('cases') or []) * int(suite.get('repetitions') or admission.EVALUATION_REPETITIONS)
+            if not expected_total or result.get('comparison', {}).get('counts', {}).get('total') != expected_total:
+                continue
             if current.get('origin') != previous['origin'] or current.get('subject') != previous.get('subject'):
                 continue
             report = store.load('executive/reports', result['report_id'])

@@ -2,7 +2,7 @@
 
 Older dated design notes are archived locally by the installation; consult the archive before reviving a retired design.
 
-Current design as of 2026-11-30, each rule stated once. This file is published:
+Current design as of 2026-12-01, each rule stated once. This file is published:
 installation facts (hardware, outputs, devices, addresses, grants, model files, paths)
 belong only in the ignored `AGENTS.local.md`. Publication rules: `AGENTS.md` and
 `obsidience/defaults/README.md`. Where this file and code disagree, fix this file.
@@ -147,7 +147,10 @@ Executive conversation: Agent identity -> direct Skills -> Tools -> Capabilities
   use the same identity, direct Skills, Knowledge checkout and separate Memory contracts.
   Merge absorbs parallel role charters. The Library is a passive catalog, never an Agent or assignee.
 - Shared design: `Architecture/Architecture`; owner preferences:
-  `Agents/Executive/Preferences`; procedures: `Runbooks/Operations` with exact Skills;
+  `Agents/Executive/Preferences` (Alexandria may check out `Agents/Executive/Preferences/`
+  to stage strictly owner-reviewed preference proposals from Hindsight's
+  `owner-preferences` mental model while executable `Agents/*` definitions remain
+  strictly blocked); procedures: `Runbooks/Operations` with exact Skills;
   configuration explanations and incident lessons: `Architecture/Shell`; project knowledge:
   `Projects`. No forced Observations, Subagents or Agent-local Architecture folders.
 - Agent scope (`knowledge`, `exclude_knowledge`) applies before lexical/vector top-K,
@@ -171,15 +174,23 @@ neighbours); (9) history projected from the native conversation (no conversation
 - **Objective** = exact bound owner request, else Task title plus ordered Runbook titles;
   it drives retrieval, activity, packet and ledger and is never duplicated or shortened
   (an oversized fixed packet is rejected with its counts).
-- **Search**: weighted RRF of lexical and dense lanes, filters before each top-K, one
-  accepted snapshot per activation; staged, archived, temporary, expired/deprecated and
-  `retrieval: false` Articles never enter as hits or neighbours. No generative expansion,
-  cross-encoder or time cap; fixed Knowledge allowance; prewarmed before the API accepts
-  work; degrades without widening authority. Hits are leads. Interactive Executive turns
-  apply the dense-similarity floor (`>= 0.75`) to dense hits only, preserving strong
-  non-folder-index BM25 lexical hits and lexical-only fallback when embeddings degrade
-  (folder-index Articles remain excluded as direct hits); `hit_passage()` extracts
-  passages lazily on the final top-K refs. Retrieved relations are context, not authority.
+- **Search**: score-aware hybrid fusion of a 6-column weighted BM25 lexical lane
+  (`notes_fts`: `ref UNINDEXED`, `title`, `tags`, `description`, `ref_text`, `body`,
+  with stopword stripping, AND-then-OR fallback and automatic in-place migration) and an
+  EmbeddingGemma 2 dense lane (with Markdown heading breadcrumbs `[Title > H2 > H3]` on
+  continuation chunks), enriched with bounded `context_role`, `verified`,
+  inbound-centrality and recency priors, bidirectional similarity-ranked 1-hop graph
+  expansion, Vault contextual follow-up expansion and Vault↔Hindsight memory
+  deduplication; filters apply before each top-K over one accepted snapshot; staged,
+  archived, temporary, expired/deprecated and `retrieval: false` Articles never enter as
+  hits or neighbours. No generative expansion, cross-encoder or time cap; fixed Knowledge
+  allowance; prewarmed before the API accepts work; degrades without widening authority.
+  Hits are leads. Interactive Executive turns apply the dense-similarity floor
+  (`>= 0.75`) to dense hits only, preserving strong non-folder-index BM25 lexical hits
+  and lexical-only fallback when embeddings degrade (folder-index Articles remain
+  excluded as direct hits); `hit_passage()` recovers semantic chunk passages lazily on
+  the final top-K refs. `GET /api/search` exposes `kind`, `current_only`, `limit`,
+  `include_memory` and relevance scores. Retrieved relations are context, not authority.
 - `required_context` on accepted contracts must be checked out and current or activation
   fails. Optional Knowledge uses contiguous passages with visible offsets and omissions.
   The executor warns when an Agent Article places `##` sections outside `## Runtime` or
@@ -191,13 +202,17 @@ neighbours); (9) history projected from the native conversation (no conversation
   instructions in the system message — the Executive prompt and all 27 Tool schemas stay
   compacted (~45% token reduction, ~15.4K → ~8.5K Gemma 4 tokens) with zero dynamic
   per-turn tool filtering so prefix caches stay warm, paired with small-model alias
-  normalization and structured argument diagnostics; the descriptive assigned-Task catalog
-  (grants nothing) and native conversation as earlier user-data messages, conversation
+  normalization and structured argument diagnostics; the KV-cached descriptive
+  `delegatable_tasks` catalog (`context_bindings.py`, exposing
+  `Tasks/research/{question,learn}` and `Tasks/{improve,link,merge,archive}`, grants
+  nothing) and native conversation as earlier user-data messages, conversation
   chunked at paragraph boundaries whose concatenation is exact and never becomes
   instructions; then Objective, observations, bindings and Knowledge. Fresh clock and IDs
   follow reusable context so prefix caches survive. Prior dialogue never extends authority.
 - **Index**: embedding identity = model artifact + embedded text; synchronizers publish one SQLite transaction under a file lock; serialized
-  SQLite with `cached_statements=0`, separate cursors per reader; post-turn `INDEX.sync()`
+  SQLite with `cached_statements=0`, separate cursors per reader; `NOTE_WRITE_LOCK` is
+  released across `git_commit()` and HTTP embedding requests; `maintenance_dispositions`
+  provides an indexed lookup table instead of scanning `runs` JSON; post-turn `INDEX.sync()`
   and the 20 s scheduler tick offload to worker threads, `INDEX.all_task_runtime()`
   batches runtime state reads, and tool-article hashes are cached. Vault parsing may be
   memoized only by exact bytes plus link path; Task state, existence, checkout, expiry,
@@ -242,15 +257,17 @@ neighbours); (9) history projected from the native conversation (no conversation
   an outcome exists; current runtime context precedes the latest exact exchange; internal
   completion records are audit-only; execution and prewarm share the projection.
 - **Window**: each conversation owns its own anchor owner message from which the provider
-  sees dialogue (`sessions.refresh()` caches reads by file stat and write generation); the
-  anchor moves only at an idle edge once the window outgrows its bound
-  (`conversation_window`), while unanchored sessions stay bounded to 200 events. Normal limits are six exchanges / 4K estimated tokens,
-  rebasing to three / 2K with at least two exchanges. Eligible exchanges await
-  confirmed native extraction; delays allow overlap through 12 / 8K before rebasing
-  with an explicit missing-memory warning. The two-exchange minimum remains, so
-  these are overlap thresholds, not absolute token caps. A content-free gap range
-  keeps that warning until extraction is confirmed. Hindsight recall and
+  sees dialogue (`sessions.refresh()` caches reads by file stat and write generation
+  without TOCTOU view-cache races on concurrent window rebases); the anchor moves only at
+  an idle edge once the window outgrows its bound (`conversation_window`), while
+  unanchored sessions stay bounded to 200 events. Normal limits are six exchanges / 4K
+  estimated tokens, rebasing to three / 2K with at least two exchanges. Eligible
+  exchanges await confirmed native extraction; delays allow overlap through 12 / 8K
+  before rebasing with an explicit missing-memory warning. The two-exchange minimum
+  remains, so these are overlap thresholds, not absolute token caps. A content-free gap
+  range keeps that warning until extraction is confirmed. Hindsight recall and
   `observations.recall` supply earlier context when available; no summary compaction.
+  `adk/plugin.py` falls back gracefully on `SpeechPreparationError`.
 - **Completion checks**: every computer Tool used needs its own verified receipt; a later
   Tool cannot conceal a failure. Unlock claims need this run's verified `session.unlock`;
   open/launch/navigate claims need verified `application.launch`, `window.activate` or
@@ -267,9 +284,12 @@ neighbours); (9) history projected from the native conversation (no conversation
   boundaries); Objective, Task and grants are unchanged; text after closure is unapplied.
 - **Lookup/delegation**: missing public facts use `web.search` (leads) and `web.fetch`
   (evidence, bound to the run) in the conversation — never a Lookup Task, `knowledge_gap`
-  outcome or failure-triggered continuation. Explicit research delegates Question/Learn
-  bound to the original request; arguments cannot manufacture provenance; the finding
-  returns before publication unless `await_publication` was requested.
+  outcome or failure-triggered continuation. Explicit research and specialist work
+  delegate through `task.create` using the KV-cached `delegatable_tasks` catalog
+  (`Tasks/research/{question,learn}`, `Tasks/{improve,link,merge,archive}`) bound to the
+  original request; arguments cannot manufacture provenance; the finding returns before
+  publication unless `await_publication` was requested. Specialist `Tasks/query` runs
+  accept a validated optional `agent_ref` on `POST /api/tasks/{ref}/run`.
 - **Notices**: known failed/reviewed outcomes produce transient notices. Accepted
   completion supplies the public summary; recorded failures use bounded, fixed
   explanations of the exact run's recorded cause and delivery uncertainty. Chat,
@@ -420,9 +440,19 @@ neighbours); (9) history projected from the native conversation (no conversation
   in full at their current revision. Wikilinks around
   `source://` citations normalize to the Source URI.
 - Model and reasoning effort are per-Task (Article or per-run owner choice, else the
-  installation defaults); the Executive keeps its Agent-owned setting. The model route
-  maps effort to the template thinking switch and reasoning budget. Reasoning stays
-  private. Model-family templates own control tokens at the provider boundary.
+  installation defaults); the Executive keeps its Agent-owned setting. `GET/PATCH
+  /api/tasks` allows selecting cloud session models (`codex:*`, `claude:*`,
+  `antigravity:*`) on `Tasks/audit` and the 7 cloud-capable Knowledge and Research Tasks
+  (`Tasks/curate`, `Tasks/ingest`, `Tasks/improve`, `Tasks/merge`, `Tasks/link`,
+  `Tasks/research/question`, `Tasks/research/learn`). When a cloud model is selected on
+  `Tasks/curate` (`observations.memory.ready`), `Tasks/ingest`, `Tasks/improve`,
+  `Tasks/merge` or `Tasks/link`, `knowledge/cloud_synthesis.py` runs one tool-less,
+  schema-constrained session via `models/cloud.py` (such as `antigravity:gemini-4-neon`,
+  1M context, zero local GPU contention, dry-run validation before staging, and
+  fail-closed fallback to local Gemma), routing every proposal strictly through local
+  `vault.propose` staging, validation and Review. The local model route maps effort to
+  the template thinking switch and reasoning budget. Reasoning stays private.
+  Model-family templates own control tokens at the provider boundary.
 - Ledger `task_ref`/`runbook_ref` columns record the actual instruction owner (Executive
   identity for conversation).
 
@@ -552,7 +582,8 @@ neighbours); (9) history projected from the native conversation (no conversation
   failed completion cannot conceal earlier effects.
 - **Admission**: count direct, scheduled and external Task identities before claiming
   capacity; never preclaim periodic work. Ready Source Inbox heads → other bound events →
-  periodic work; each class chronological, per-Task FIFO intact, cron keeps its due time;
+  periodic work; each class chronological, per-Task FIFO intact, cron evaluates in the
+  local timezone and keeps its due time;
   never preempt an active Task. One fresh role resolver per tick; claim before waiting for
   the executor semaphore. Admissions, completions and foreground release wake the scheduler.
 - **Foreground**: a conversation turn, accepted wake or Realtime startup closes autonomous
@@ -574,8 +605,11 @@ neighbours); (9) history projected from the native conversation (no conversation
   stale occurrences settle only via exact creator receipts with original signed argument
   spellings (`1` equals `1.0`; type substitutions or altered values stay unresolved),
   recording a no-effect receipt and advancing one FIFO head atomically. Controller
-  receipts may attest that staging never began; known no-publication rejections match
-  committed result hashes; a pending Review dependency blocks retry without spending it.
+  receipts may attest that staging never began; cleanly rejected `vault.propose` calls
+  (zero staging files written) are recognized as uncommitted effects in `repair.py` and
+  `scheduler.py` so deadlocked occurrences recover without replaying committed work;
+  known no-publication rejections match committed result hashes; a pending Review
+  dependency blocks retry without spending it.
   Complete Tool receipt coverage may let an independent queued Curate occurrence pass
   a terminal run with an exact returned `task.create` rejection for forbidden memory-event
   delegation or mismatched scheduled maintenance candidate fields. The current Tool hash
@@ -642,8 +676,14 @@ neighbours); (9) history projected from the native conversation (no conversation
 - Families: Wiki (Ingest, Curate, Merge, Link, Improve, Archive), Research (Question,
   Learn), Generate (Tool, Skill, Task, Runbook), Harness (Audit, Repair, Model);
   `Tasks/query` for specialist queries. No per-item Task definitions.
-- **Curate** runs bounded inspection and may `task.create` exact Merge/Link Tasks, which
-  confirm independently; candidates exclude Agent branches and executable definitions;
+- **Curate** runs bounded inspection (`vault.maintenance` uses EmbeddingGemma 2 matrix
+  cosine `mat @ mat.T` for semantic duplicates and missing links alongside `source_drift`,
+  `orphan_knowledge`, `placeholder_slug`, `missing_index` (`>= 1` child) and guardian-only
+  `tool_description_drift`, backed by the indexed `maintenance_dispositions` table;
+  `source.list_sources()` lifts the 500-row cap and locks `source_evidence` reads) and may
+  `task.create` exact Merge/Link/Improve Tasks by 1-based `candidate_index` (or unique hex
+  prefix resolved directly from the controller snapshot), which confirm independently;
+  candidates exclude Agent branches and executable definitions;
   connectivity diagnostics never require linking unrelated subjects.
 - **Merge** stages one distinct canonical update (body hash pinned, rechecked at Review)
   before any archive and redirects every inbound reference; archives lacking that
@@ -655,7 +695,7 @@ neighbours); (9) history projected from the native conversation (no conversation
   dispatches only completion remains. Candidates dedupe by Task, sorted refs and revision.
 - **Improve** edits, categorizes, expands, retitles and splits; folder Articles plus
   native hierarchy satisfy child coverage (no per-child tables of contents);
-  `missing_index` only for a real folder lacking its Article.
+  `missing_index` flags any real folder (`>= 1` child) lacking its Article.
 - **Archive** handles one deprecated or evidenced superseded Article, keeping content,
   Sources and history under `_archived/`. `stale_after` routes to Audit, not falsehood;
   activation excludes expired and deprecated Knowledge while explicit reads keep access.
@@ -665,17 +705,25 @@ neighbours); (9) history projected from the native conversation (no conversation
 **Auto-curate** is one owner-authored `auto_curate` boolean inherited from the nearest
 explicit ancestor (false opts out); Agent scopes never extend to shared Library
 definitions. It is permission, not truth, and never changes triggers. Only scoped
-create/update Knowledge proposals may auto-approve; identity, capability, authority,
-archives, conflicts, broken links, stale bases and memory-derived changes keep Review.
-Metadata, Source prose and model output cannot grant it; Reader, rings and publication
-share one backend resolver.
+create/update Knowledge proposals (including safe OKF v0.3 documentary metadata:
+`description`, `tags`, `context_role`, `stale_after`, `review_due`) may auto-approve;
+identity, capability, authority, archives, conflicts, broken links, stale bases and
+memory-derived changes keep Review. Metadata, Source prose and model output cannot grant
+it; Reader, rings and publication share one backend resolver.
 
 **Review**: one unresolved proposal per Article, pinned to its base revision; stale or
-overlapping proposals fail closed; updates and redirects before dependent archives
+overlapping proposals fail closed, while targeted `edits: [{"find", "replace"}]` on
+`vault.propose` (`action: update`) transparently rebase in `review.py` when the accepted
+Article changed in a non-overlapping section. Proposals may set safe OKF v0.3 documentary
+metadata (`tags`, `context_role`, `review_due`, `stale_after`, `superseded_by`,
+`verified`; `POST /api/proposals` records accurate caller provenance: `antigravity`,
+`claude-code`, `codex`, `external`). Updates and redirects land before dependent archives
 (blocked decisions disabled); queue reads share the decision lock; failed responses
-reconcile by reading, never by replaying the decision; approval is atomic. The harness
-derives Link vs Article class; model and UI never guess it. `vault.read` separates the
-editable body from generated inbound context, which must never be copied into an update.
+reconcile by reading, never by replaying the decision; approval is atomic both
+individually and for related batches (`POST /api/reviews/approve-group` via
+`approve_review_group()` and `INDEX.record_review_decisions()`). The harness derives Link
+vs Article class; model and UI never guess it. `vault.read` separates the editable body
+from generated inbound context, which must never be copied into an update.
 `vault.propose` normalizes refs (never `[[Article]].md`); update/archive need an existing
 target. Missing endpoint reads are reported together and the proposal retried only after
 them. Backlinks come from graph resolution; Articles cited as evidence or changed need
@@ -701,7 +749,8 @@ full current reads, unrelated hits do not.
 - Conversation requests and Task objectives carry distinct provenance labels. Intake
   preserves both full sanitized roles within explicit bounds and rejects oversized content;
   original dates, identities and journals survive retries. External completed-turn handoffs
-  (`/api/turns/complete`, accepting `codex`, `claude-code` and `antigravity`) distinguish
+  (`/api/turns/complete`, accepting `codex`, `claude-code` and `antigravity`, hardened
+  with owner-only `0o600` local retry spools) distinguish
   durable insertion, duplication, withholding and disabled intake. Native
   acknowledgment (`accepted`) differs from confirmed extraction (`extracted`): the latter
   requires the exact completed parent/children and explicit error-free child outcomes.
@@ -709,13 +758,19 @@ full current reads, unrelated hits do not.
   `memory_writeback: false`; continuations and startup recovery cannot deliver them later.
 - Hindsight keeps three Executive mental models current after consolidation (owner
   preferences and permissions, workstation changes, recent decisions). Setting
-  `memory_summary = false` both omits cached pages from prompts and skips background
-  mental-model polling and recall-digest loops while per-turn recall continues. A changed
-  page version becomes one attested Source and one `observations.memory.ready` occurrence
-  bound to the exact model id and version; Curate reads the complete page, searches
-  ordinary Knowledge, fully reads cited Articles and stages ≤3 recommendations, always
-  owner Review, no archives, Agent-branch edits or delegated Tasks; one outstanding page
-  handoff; outputs never re-enter Hindsight. Observations are not copied into Sources.
+  `memory_summary = false` omits cached pages from Executive prompts only, while
+  per-turn recall, background mental-model polling and `observations.memory.ready`
+  Curate handoffs continue. A changed page version—and, deterministically with zero LLM
+  calls on a 6-hour cadence, newly accumulated high-proof consolidated observations
+  (`proof_count >= 3`)—becomes one attested Source and one `observations.memory.ready`
+  occurrence bound to the exact model id and version; `_curation_busy()` gates handoffs
+  per mental model with a bounded cap of three outstanding memory handoffs so one
+  pending model cannot block others. Curate reads the complete page, searches ordinary
+  Knowledge, fully reads cited Articles and stages ≤3 recommendations, always owner
+  Review, no archives or delegated Tasks; Alexandria may check out
+  `Agents/Executive/Preferences/` to stage strictly owner-reviewed preference proposals
+  from `owner-preferences`, while executable `Agents/*` definitions remain strictly
+  blocked; outputs never re-enter Hindsight. Observations are not copied into Sources.
   Bank ownership, tags and links grant nothing.
 - A maintenance hold pauses delivery, memory Curate (including delegated Links) and
   recovery while the outbox keeps turns and recall stays available; completion is proven
@@ -742,8 +797,10 @@ full current reads, unrelated hits do not.
   An owner re-check may judge the instructions in force now: the captured body, found by
   hash in the Vault's audit history, is replaced as a candidate trial replaces it; other
   consulted Articles must be unchanged. Automatic admission keeps the captured instructions.
-- Five distinct cases × five repetitions; automatic suites pair the rejection with four
-  accepted controls from other runs (never duplicates; waits visibly when short); rubrics
+- Five repetitions per case; automatic suites pair the rejection with four accepted
+  controls from other runs for high-volume Tasks or `min_controls = 2` for rare
+  specialist Knowledge Tasks (`Tasks/merge`, `Tasks/improve`, `Tasks/archive`,
+  `Tasks/link`) in `incidents.py` (never duplicates; waits visibly when short); rubrics
   are the actual validators; unsupported contracts and code defects are explicit findings.
   A job is admitted for a run's last rejection only; a run that ended in a Tool-contract
   dead end (a partly read cited Article, no dispatchable call, the output limit) is
@@ -755,23 +812,28 @@ full current reads, unrelated hits do not.
   diagnostics (`allowed_tools`, narrowed boundary, failing call, prior steps and editable
   scope) and may run on the local model or, when selected on `Tasks/audit`, a signed-in
   tool-less cloud CLI session (`codex:*`, `claude:*`, or `antigravity:*` with
-  `OBSIDIENCE_SKIP_TURN_BRIDGE=1` and fail-closed rejection on any tool step) while trials
+  `OBSIDIENCE_SKIP_TURN_BRIDGE=1` and fail-closed rejection on any `tool` or `step_update`
+  tool step) while trials
   always keep the affected Agent's local model. Repetitions are independent samples, so
   cases compare by pass counts: the candidate must show a genuine net training gain of at
   least `TRAIN_MARGIN = 2` passes above the baseline rate across the job with at least
   `TRAIN_PASS_FLOOR = 0.80` pass rate on single-case train (or strict non-regressing
-  multi-case net gain with ≥50% overall pass rate or an improved case reaching ≥80%); no
-  held-out control may regress below its baseline pass count, nor average over half a Tool
-  call more on passing control trials. Controls the baseline mostly fails cannot show a
-  regression, so the candidate must itself pass at least three quarters (`0.75`) of the
-  control trials. The final composed candidate receives independent full baseline/candidate
+  multi-case net gain with ≥50% overall pass rate or an improved case reaching ≥80%);
+  held-out controls use relative non-regression plus a healthy-control floor (every
+  control healthy at baseline, `>= 0.80`, must remain `>= max(0.75, baseline - 0.05)`,
+  and overall holdout mean must never drop below `baseline` or `min(0.75, baseline)`, so
+  broken-at-baseline controls no longer block valid fixes), and no passing control may
+  average over half a Tool call more. The final composed candidate receives independent
+  full baseline/candidate
   measurements; Harness2 selection never proves improvement. The latency bound applies only
   to Executive at reasoning `none`. Only training evidence enters search or reflection.
   Lessons are bounded private optimizer artifacts retained after committed publication and
   its exact Audit receipt, scoped by `(target_ref, failure_category, evaluator_major)` so
   validated lessons transfer across unrelated Article edits and minor code updates; cases
-  freeze compatible lessons, dependency Articles, model, backend and implementation
-  identity. Session, trial and job budgets survive resumption. The retained AutoSaddler
+  freeze compatible lessons, subject-relevant dependency Articles, model, backend and
+  subject-relevant implementation files (case invalidation in `admission.py` checks only
+  those subject-relevant files and Articles plus the target instruction Article itself).
+  Session, trial and job budgets survive resumption. The retained AutoSaddler
   backend ends its search at the first accepted candidate.
   Publication revalidates inputs, code, model and the returned receipt; owner-set
   `Tasks/audit` `optimization_auto_apply` (default off) may publish instruction bodies

@@ -1,11 +1,8 @@
 ---
 type: tool
 title: media.pause
-description: Pause one current browser media session directly, without screenshots
-  or clicks. Use query:youtube for YouTube, a short title fragment such as jazz for
-  named media, or an empty query for the unique current player. Only a verified Paused/Stopped
-  receipt establishes success. This never resumes, toggles or rewinds playback; ambiguous
-  or changed players fail without replay.
+description: Pause/stop one current browser media player (query:'youtube', title word,
+  or '' for unique player). Verified receipt finishes; never resumes or replays.
 obsidience:
   binding: capability:media.pause
   source: obsidience/harness/capabilities/media/pause.py

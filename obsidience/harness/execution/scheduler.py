@@ -90,7 +90,12 @@ _PROPOSAL_ARGUMENT_REJECTIONS = frozenset({
 })
 
 
-def _preflight_rejection(call: dict, note: Note) -> str | None:
+def _next_cron_time(schedule: str, base: float) -> float:
+    """Evaluate cron schedules in the workstation's local timezone."""
+    return croniter(schedule, datetime.fromtimestamp(base).astimezone()).get_next(float)
+
+
+def _preflight_rejection(call: dict, note: Note, *, run_id: str = "") -> str | None:
     """Attest exact adapter rejections before proposal or Inbox creation."""
     tool = call.get("tool")
     if (call.get("status") != "returned" or call.get("tool_ref") != "Tools/" + str(tool)
@@ -102,7 +107,7 @@ def _preflight_rejection(call: dict, note: Note) -> str | None:
                 return None
         except OSError:
             return None
-        entries = _retry_trace(INDEX.run(str(note.meta.get("last_run") or "")) or {})
+        entries = _retry_trace(INDEX.run(run_id or str(note.meta.get("last_run") or "")) or {})
         for entry in entries or []:
             args, text = entry.get("args"), entry.get("obs")
             if (entry.get("tool") != tool or entry.get("completion_rejected") is not True
@@ -120,9 +125,12 @@ def _preflight_rejection(call: dict, note: Note) -> str | None:
                 return text
         return None
     if tool == "vault.propose":
+        from .repair import verified_rejected_proposal
+        if (rejected := verified_rejected_proposal(call, note, run_id=run_id)) is not None:
+            return rejected
         candidates = set(_PROPOSAL_ARGUMENT_REJECTIONS)
         # An exact target collision is rejected before _stage writes anything.
-        entries = _retry_trace(INDEX.run(call.get("run_id") or str(note.meta.get("last_run") or "")) or {})
+        entries = _retry_trace(INDEX.run(run_id or call.get("run_id") or str(note.meta.get("last_run") or "")) or {})
         for entry in entries or []:
             if entry.get("tool") != tool or entry.get("sig") != call.get("signature"):
                 continue
@@ -459,9 +467,11 @@ def retry_blocked_reason(note: Note, run: dict | None = None, *, allow_source_ca
         from .repair import verified_source_captures, verified_retained_effects
         captures = verified_source_captures(note, last_run) if allow_source_captures else {}
         retained = verified_retained_effects(note, last_run) if allow_retained_effects else {}
-        rejected = {(call["tool"], call["signature"]): reason
-                    for call in (coverage or {}).get("calls", [])
-                    if (reason := _preflight_rejection(call, note)) is not None}
+        rejected: dict[tuple[str, str], set[str]] = {}
+        for call in (coverage or {}).get("calls", []):
+            reason = _preflight_rejection(call, note, run_id=last_run)
+            if reason is not None:
+                rejected.setdefault((call["tool"], call["signature"]), set()).add(reason)
         for entry in entries:
             if (coverage is not None and set(entry) == {"trace_truncated", "trace_sha256"}
                     and type(entry["trace_truncated"]) is int and entry["trace_truncated"] > 0
@@ -481,16 +491,16 @@ def retry_blocked_reason(note: Note, run: dict | None = None, *, allow_source_ca
                         and not set(entry) - {"tool", "args", "obs", "sig", "not_dispatched", "repeat_blocked"}):
                     continue
                 if (entry.get("tool") == "task.complete" and entry.get("completion_rejected") is True
-                        and entry.get("obs") in {text for (tool, _sig), text in rejected.items() if tool == "task.complete"}):
+                        and any(entry.get("obs") in reasons
+                                for (tool, _sig), reasons in rejected.items() if tool == "task.complete")):
                     continue
                 if entry.get("tool") == "web.fetch" and entry.get("sig") in captures:
                     continue
                 if entry.get("sig") in retained:
                     continue
-                rejection = rejected.get((entry.get("tool"), entry.get("sig")))
-                if (rejection is not None and entry.get("obs") in {
-                        rejection,
-                        "You have repeated this exact call three times; the result will not change. Vary your approach or call task.complete now with your best status."}):
+                reasons = rejected.get((entry.get("tool"), entry.get("sig")))
+                if (reasons and (entry.get("obs") in reasons or entry.get("obs") ==
+                        "You have repeated this exact call three times; the result will not change. Vary your approach or call task.complete now with your best status.")):
                     continue
                 if entry is entries[-1] and coverage is not None and _failed_completion(run, entries):
                     continue
@@ -776,10 +786,34 @@ def _maintenance_creator_evidence(note: Note, params: dict) -> dict | None:
     for entry in trace:
         if entry.get("tool") != "task.create" or entry.get("interrupted") or entry.get("must_not_replay"):
             continue
-        args = _maintenance_recorded_args(entry.get("args"), params["candidate_signals"])
+        raw_entry_args = entry.get("args")
+        sig = entry.get("sig", "")
+        if (isinstance(raw_entry_args, dict) and set(raw_entry_args) == {"task", "params"}
+                and raw_entry_args["task"] == note.ref
+                and isinstance(raw_entry_args.get("params"), dict)
+                and "candidate_signals" not in raw_entry_args["params"]
+                and bool(set(raw_entry_args["params"]) & {"candidate_index", "candidate_key"})
+                and set(raw_entry_args["params"]) <= {
+                    "candidate_index", "candidate_key", "candidate_revision",
+                    "candidate_refs", "candidate_kind",
+                }
+                and sig == "task.create:sha256:" + hashlib.sha256(
+                    json.dumps(raw_entry_args, sort_keys=True).encode()).hexdigest()):
+            try:
+                result = json.loads(entry.get("obs", ""))
+            except (ValueError, TypeError):
+                continue
+            activation = INDEX.activation(str(result.get("activation_id", ""))) if isinstance(result, dict) else None
+            if (isinstance(result, dict) and result.get("task") == note.ref
+                    and result.get("created_by") == params["created_by_task_ref"]
+                    and result.get("state") in {"started", "queued", "processed"}
+                    and activation and activation["task_ref"] == note.ref
+                    and activation["params"] == params):
+                matches.append(hashlib.sha256(json.dumps(raw_entry_args, sort_keys=True).encode()).hexdigest())
+            continue
+        args = _maintenance_recorded_args(raw_entry_args, params["candidate_signals"])
         if args is None:
             continue
-        sig = entry.get("sig", "")
         expected_legacy = "task.create:" + json.dumps(args, sort_keys=True)
         if sig == _bounded_trace_value(expected_legacy):
             # A bounded legacy signature includes the hash of its complete
@@ -1368,7 +1402,7 @@ def _receipt_retry_blocked_reason(note: Note, run_id: str, *, allow_source_captu
                 and call.get("result_chars") == len(encoded_error)
                 and call.get("result_sha256") == hashlib.sha256(encoded_error).hexdigest()):
             continue
-        if _preflight_rejection(call, note) is not None:
+        if _preflight_rejection(call, note, run_id=run_id) is not None:
             continue
         if call["signature"] in retained:
             continue
@@ -2071,7 +2105,7 @@ def due_tasks(notes: list[Note] | None = None) -> list:
                     if previous else 0,
                 )
             try:
-                nxt = croniter(str(schedule), base).get_next(float)
+                nxt = _next_cron_time(str(schedule), base)
             except (ValueError, KeyError):
                 continue
             if (
@@ -2120,7 +2154,7 @@ async def _run(note, **run_kwargs) -> None:
             and not ephemeral):
         previous = INDEX.run(str(note.meta.get("last_run", "")))
         base = _last_fired.get(note.ref, max(note.mtime, float((previous or {}).get("started") or 0)))
-        firing = croniter(str(note.meta["schedule"]), base).get_next(float)
+        firing = _next_cron_time(str(note.meta["schedule"]), base)
         enqueue_event(note, {"event": "schedule", "activation_key": f"schedule:{note.ref}:{firing}"})
         note = load_note(note.path) or note
         if note.meta.get("status") != "pending":

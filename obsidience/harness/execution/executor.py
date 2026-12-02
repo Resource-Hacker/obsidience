@@ -472,14 +472,19 @@ def _activation_packet(task: Note, agent: Note | None, spine: dict,
         provider_bindings = dict(activation.bindings)
         runtime_context = dict(provider_bindings.get("runtime_context") or {})
         catalog = runtime_context.pop("assigned_task_catalog", None)
+        delegatable = runtime_context.pop("delegatable_tasks", None)
         reference = ""
-        if catalog is not None:
-            # An empty catalog tells the model nothing; the trace keeps it.
-            if catalog.get("tasks") or catalog.get("omitted_task_count"):
-                reference = "## Bindings\n" + json.dumps(
-                    {"runtime_context": {"assigned_task_catalog": catalog}},
-                    default=str, sort_keys=True,
-                )
+        static_runtime: dict = {}
+        if catalog is not None and (catalog.get("tasks") or catalog.get("omitted_task_count")):
+            static_runtime["assigned_task_catalog"] = catalog
+        if delegatable:
+            static_runtime["delegatable_tasks"] = delegatable
+        if static_runtime:
+            reference = "## Bindings\n" + json.dumps(
+                {"runtime_context": static_runtime},
+                default=str, sort_keys=True,
+            )
+        if catalog is not None or delegatable is not None:
             provider_bindings["runtime_context"] = runtime_context
         volatile_bindings = {}
         if task.kind == "agent":
@@ -513,7 +518,7 @@ def _activation_packet(task: Note, agent: Note | None, spine: dict,
                 else:
                     del provider_bindings["runtime_context"]
         provider_binding_text = ("## Bindings\n" + json.dumps(provider_bindings, default=str, sort_keys=True)
-                                 if catalog is not None or task.kind == "agent" else sections["bindings"])
+                                 if catalog is not None or delegatable is not None or task.kind == "agent" else sections["bindings"])
         provider_sections.update({
             # A real user-message boundary after the stable spine lets the
             # runtime retain an SWA checkpoint across changing Objectives.
@@ -634,6 +639,17 @@ async def compile_activation(
         activation = ActivationBinding(objective=activation.objective,
             bindings={**activation.bindings, "working_context": working["context"]})
     retrieval_query = activation.objective
+    if interactive and bound_params.get("conversation_id"):
+        try:
+            from .native_turn import recall_query as _recall_query
+            from ..memory.hindsight import _needs_contextual_recall
+            conv_id = str(bound_params["conversation_id"])
+            _turn = INDEX.conversation_turn(bound_params.get("reply_to_turn_id") or "") or {}
+            _rq_cur, _rq_prev = _recall_query(retrieval_query, conv_id, _turn.get("sequence"))
+            if _rq_prev and _needs_contextual_recall(_rq_cur, _rq_prev):
+                retrieval_query = f"{_rq_cur}\n{_rq_prev}"[:3000]
+        except Exception:
+            pass
     exclude = {task.ref, *(part.ref for part in runbooks)} | {skill.ref for skill in skills}
     preferred_context = set(source.article_refs_for_trees(
         requested_agent.meta.get("source_trees")
@@ -1210,6 +1226,10 @@ async def _run_execution(task: Note, depth: int = 0, reasoning_effort: str | Non
                 and not params.get("observation_source") and _is_agent_identity(agent)):
             from ..memory.hindsight import MEMORY
             recalled = await MEMORY.recall(agent.ref, objective)
+            vault_brief = str(activation.get("brief") or "")
+            if recalled.get("memories") and vault_brief:
+                deduped = retrieval.deduplicate_memories_against_vault(recalled["memories"], [vault_brief])
+                recalled = {**recalled, "memories": deduped}
             if recalled.get("memories"):
                 messages.insert(1, {"role": "user", "content": json.dumps(recalled, ensure_ascii=False)})
                 from . import activity
@@ -1231,6 +1251,7 @@ async def _run_execution(task: Note, depth: int = 0, reasoning_effort: str | Non
         from ..knowledge.scope import revision as scope_revision
         ctx = {
             "_working_context_ref": activation.get("working_context_ref", ""),
+            "_vault_brief": str(activation.get("brief") or ""),
             "_context_refs": list(packet_refs),
             "_scope_revision": scope_revision(agent) if _is_agent_identity(agent) else "",
             "_activation_id": activation_id,
@@ -1276,15 +1297,40 @@ async def _run_execution(task: Note, depth: int = 0, reasoning_effort: str | Non
             if source_id:
                 INDEX.bind_continuation_ingest(source_id, run_id)
 
-        # Transfer the same-model lease to the existing Tool loop. It releases
-        # before model-resource Tools and on every terminal or cancellation path.
-        session_lease, pending_lease = pending_lease, None
-        from .adk.runner import run_adk_session
-        trace, status, summary = await run_adk_session(
-            task, model_spec, messages, allowed, ctx, agent_name, effort,
-            interruption_event=interruption_event,
-            initial_lease=session_lease, prepared_speech=prepared_speech,
-        )
+        # Optional single-shot cloud Knowledge synthesis (e.g. antigravity:gemini-4-neon)
+        # for supported Alexandria Tasks. Uses zero local GPU lease; falls back seamlessly
+        # to local ADK execution if unavailable or rejected before staging.
+        cloud_result = None
+        if task.kind == "task":
+            from ..knowledge.cloud_synthesis import SUPPORTED_TASKS as CLOUD_SYNTHESIS_TASKS, run_cloud_knowledge_task
+            session_spec = model_runtime.resolve_session_model(
+                model if model is not None else task.meta.get("model"),
+                agent.ref if _is_agent_identity(agent) else "Agents/Executive/Executive",
+            )
+            if task.ref in CLOUD_SYNTHESIS_TASKS and model_runtime.is_cloud(session_spec.id):
+                if pending_lease is not None:
+                    await pending_lease.__aexit__(None, None, None)
+                    pending_lease = None
+                cloud_result = await run_cloud_knowledge_task(task.ref, params, ctx, session_spec, effort)
+        if cloud_result is not None:
+            status = str(cloud_result["status"])
+            summary = str(cloud_result["summary"])
+            trace.append({
+                "cloud_synthesis": cloud_result.get("cloud_metrics") or {},
+                "outcome": cloud_result.get("outcome") or "",
+                "proposals": cloud_result.get("proposals") or [],
+                "evidence": cloud_result.get("evidence") or [],
+            })
+        else:
+            # Transfer the same-model lease to the existing Tool loop. It releases
+            # before model-resource Tools and on every terminal or cancellation path.
+            session_lease, pending_lease = pending_lease, None
+            from .adk.runner import run_adk_session
+            trace, status, summary = await run_adk_session(
+                task, model_spec, messages, allowed, ctx, agent_name, effort,
+                interruption_event=interruption_event,
+                initial_lease=session_lease, prepared_speech=prepared_speech,
+            )
         _publish_working_progress(ctx, status)
         runtime_only_reply = _runtime_only_answer(task, params, interactive, status, trace)
         prompt_tokens_estimate = ctx.get("prompt_tokens", prompt_tokens_estimate)

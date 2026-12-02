@@ -712,6 +712,7 @@ class AgentPlugin(BasePlugin):
         if self.voice is not None:
             self.voice.progressive = self._progressive_text
         if self.prepared_speech is not None:
+            from ..speech_admission import SpeechPreparationError
             prepared, self.prepared_speech = self.prepared_speech, None
             if self.voice is not None:
                 # The admitted answer streams to early speech as an ordinary
@@ -723,24 +724,46 @@ class AgentPlugin(BasePlugin):
                 # voices nothing early.
                 self.voice.begin_step(eligible=self.ctx.get('_reflex_command_verified') is not True,
                                       advertised=self.advertised)
+            response = None
             try:
                 response = await prepared.consume(self, self.voice.feed if self.voice is not None else None)
+            except SpeechPreparationError as exc:
+                # A stale or superseded speculative first step must not crash an
+                # otherwise valid owner turn: retract early audio, release any
+                # generating stream, and fall back to the normal model step unless
+                # this turn itself was already superseded.
+                superseded = (prepared._bound_generation is not None
+                              and prepared._runtime._generation != prepared._bound_generation)
+                if self.voice is not None:
+                    with contextlib.suppress(Exception):
+                        await self.voice.retract(halt=superseded)
+                with contextlib.suppress(Exception):
+                    await prepared.close()
+                if superseded:
+                    raise
+                self.emit('measurement', 'Prepared speech discarded; running normal model step', [str(exc)[:300]])
+                if self.boundary():
+                    await self._close_evidence()
+                    return LlmResponse()
             except BaseException:
                 if self.voice is not None:
                     with contextlib.suppress(Exception):
                         await self.voice.retract(halt=True)
+                with contextlib.suppress(Exception):
+                    await prepared.close()
                 raise
-            fields = {'step': self.ex.step + 1, 'call_id': f'{self.run}:model:{self.model_steps}'}
-            self.emit_model(f'{self.agent_name} prepared model step admitted', 'started', fields,
-                            engine=sessions.BACKEND)
-            metrics = deepcopy(prepared.metrics)
-            metrics['speech_prepared_first_step'] = True
-            self._step = {'fields': fields, 'metrics': metrics, 'started': time.monotonic(), 'menu': None}
-            self.ex.decision_messages[:] = deepcopy(prepared.wire)
-            # The model already generated this exact response. ADK appends its
-            # sanitized content and dispatches native calls through normal hooks.
-            await self._finish_step(response, from_choice=True)
-            return self._take_replacement() or response
+            if response is not None:
+                fields = {'step': self.ex.step + 1, 'call_id': f'{self.run}:model:{self.model_steps}'}
+                self.emit_model(f'{self.agent_name} prepared model step admitted', 'started', fields,
+                                engine=sessions.BACKEND)
+                metrics = deepcopy(prepared.metrics)
+                metrics['speech_prepared_first_step'] = True
+                self._step = {'fields': fields, 'metrics': metrics, 'started': time.monotonic(), 'menu': None}
+                self.ex.decision_messages[:] = deepcopy(prepared.wire)
+                # The model already generated this exact response. ADK appends its
+                # sanitized content and dispatches native calls through normal hooks.
+                await self._finish_step(response, from_choice=True)
+                return self._take_replacement() or response
         await self.hold_model(self.adopt_lease)
         fields = {'step': self.ex.step + 1, 'call_id': f'{self.run}:model:{self.model_steps}'}
         self.emit_model(f'{self.agent_name} model started', 'started', fields, engine=sessions.BACKEND)

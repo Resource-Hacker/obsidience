@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter, HTTPException
 
+from ....config import CONFIG
 from ....execution import activity as knowledge_activity
 from ....knowledge import projection, retrieval, system as system_knowledge
 from ....knowledge.index import INDEX
@@ -131,5 +134,49 @@ def get_note(ref: str):
 
 
 @router.get("/api/search")
-def search(q: str):
-    return retrieval.search(q)
+async def search(
+    q: str,
+    kind: str | None = None,
+    current_only: bool = False,
+    limit: int = 10,
+    include_memory: bool = False,
+):
+    bounded_limit = max(1, min(30, limit))
+    normalized_kind = kind.strip().lower() if isinstance(kind, str) and kind.strip() else None
+    if normalized_kind == "all":
+        normalized_kind = None
+    scope: dict | None = None
+    if normalized_kind is not None or current_only:
+        raw_scope: dict = {"current_only": current_only}
+        if normalized_kind is not None:
+            raw_scope["kind"] = normalized_kind
+        try:
+            scope = retrieval.normalize_search_scope(raw_scope)
+        except ValueError as cause:
+            raise HTTPException(400, str(cause)) from cause
+
+    async def _vault_search() -> list[dict]:
+        return await asyncio.to_thread(
+            retrieval.search,
+            q,
+            max(CONFIG.search_k, bounded_limit),
+            scope=scope,
+            limit=bounded_limit,
+        )
+
+    if not include_memory:
+        return await _vault_search()
+
+    async def _memory_search() -> list[dict]:
+        try:
+            from ....memory.hindsight import EXECUTIVE, MEMORY
+
+            if not MEMORY.enabled:
+                return []
+            recalled = await MEMORY.recall(EXECUTIVE, q, timeout=1.5, budget="low")
+            return list(recalled.get("memories") or [])
+        except Exception:
+            return []
+
+    results, memories = await asyncio.gather(_vault_search(), _memory_search())
+    return {"results": results, "memories": memories}

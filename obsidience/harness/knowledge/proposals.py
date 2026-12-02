@@ -13,9 +13,20 @@ import time
 
 from obsidience.harness.config import CONFIG
 
-DOCUMENTARY_METADATA_FIELDS = {
+DOCUMENTARY_ROOT_METADATA_FIELDS = {
     "description", "resource", "sources", "generated", "status", "stale_after",
+    "tags", "superseded_by", "verified",
 }
+DOCUMENTARY_OBSIDIENCE_METADATA_FIELDS = {
+    "context_role", "review_due",
+}
+DOCUMENTARY_METADATA_FIELDS = (
+    DOCUMENTARY_ROOT_METADATA_FIELDS | DOCUMENTARY_OBSIDIENCE_METADATA_FIELDS
+)
+MEMORY_PROMOTION_METADATA_FIELDS = frozenset({
+    "kind", "description", "tags", "context_role", "stale_after", "review_due",
+})
+MAX_BODY_EDITS = 64
 AGENT_DEFINITION_METADATA_FIELDS = {
     "tasks", "knowledge", "exclude_knowledge", "required_context", "role", "name",
 }
@@ -55,7 +66,10 @@ def _authored_metadata(value: object) -> dict:
     extension = value.get("obsidience", {})
     if not isinstance(extension, dict):
         raise ValueError("metadata obsidience must be an object")
-    extension_fields = PROPOSAL_METADATA_FIELDS - DOCUMENTARY_METADATA_FIELDS - {"kind", "type", "obsidience", "article_status"}
+    extension_fields = (
+        PROPOSAL_METADATA_FIELDS - DOCUMENTARY_ROOT_METADATA_FIELDS
+        - {"kind", "type", "obsidience", "article_status"}
+    )
     unknown_extension = sorted(set(extension) - extension_fields)
     if unknown_extension:
         raise ValueError("invalid metadata fields: " + ", ".join(
@@ -78,16 +92,56 @@ def _authored_metadata(value: object) -> dict:
         not isinstance(projected["kind"], str) or projected["kind"] not in ARTICLE_TYPES
     ):
         raise ValueError("metadata type must be one of: " + ", ".join(sorted(ARTICLE_TYPES)))
-    documentary = {key: value[key] for key in DOCUMENTARY_METADATA_FIELDS if key in value}
-    profile = {"type": projected.get("kind", "knowledge"), **documentary,
-               "obsidience": {key: projected[key] for key in
-                              AGENT_DEFINITION_METADATA_FIELDS | {"skills"} if key in projected}}
+    documentary = {key: value[key] for key in DOCUMENTARY_ROOT_METADATA_FIELDS if key in value}
+    profile = {
+        "type": projected.get("kind", "knowledge"),
+        **documentary,
+        "obsidience": {
+            key: projected[key]
+            for key in AGENT_DEFINITION_METADATA_FIELDS | DOCUMENTARY_OBSIDIENCE_METADATA_FIELDS | {"skills"}
+            if key in projected
+        },
+    }
     errors = validate_profile(profile)
     if errors:
         raise ValueError("invalid Article metadata: " + "; ".join(errors))
     if "status" in projected:
         projected["article_status"] = projected.pop("status")
     return projected
+
+
+def apply_body_edits(base_body: str, edits: object) -> tuple[str, list[dict[str, str]]]:
+    """Apply exact single-match substring replacements deterministically."""
+    if not isinstance(edits, list) or not 1 <= len(edits) <= MAX_BODY_EDITS:
+        raise ValueError(f"edits must be a list of 1-{MAX_BODY_EDITS} {{find, replace}} objects")
+    normalized: list[dict[str, str]] = []
+    total_chars = 0
+    current = base_body
+    for idx, entry in enumerate(edits):
+        if not isinstance(entry, dict) or set(entry) != {"find", "replace"}:
+            raise ValueError(f"edit[{idx}] must be an object with exact keys find and replace")
+        find = entry["find"]
+        replace = entry["replace"]
+        if not isinstance(find, str) or not find:
+            raise ValueError(f"edit[{idx}].find must be a nonempty string")
+        if not isinstance(replace, str):
+            raise ValueError(f"edit[{idx}].replace must be a string")
+        if "\x00" in find or "\x00" in replace:
+            raise ValueError(f"edit[{idx}] cannot contain NUL characters")
+        total_chars += len(find) + len(replace)
+        if total_chars > 128 * 1024:
+            raise ValueError("edits exceed the 128 KiB proposal size limit")
+        count = current.count(find)
+        if count == 0:
+            raise ValueError(f"edit[{idx}].find was not found in the current Article body")
+        if count > 1:
+            raise ValueError(
+                f"edit[{idx}].find matched {count} times in the current Article body; "
+                "provide more surrounding context for a unique match"
+            )
+        current = current.replace(find, replace, 1)
+        normalized.append({"find": find, "replace": replace})
+    return current, normalized
 
 
 def _definition_ref(value: object) -> str:
@@ -466,7 +520,15 @@ def stage_proposal(args: dict, context: dict, *, validate_only: bool = False) ->
     if "contextual_links" in args:
         raise ValueError("contextual_links is not a proposal field; use ordinary Article links")
     existing_target = validate_proposal_target(target, action)
-    if "body" in args:
+    base_edits: list[dict[str, str]] | None = None
+    if "edits" in args and args["edits"] is not None:
+        if action != "update" or existing_target is None:
+            raise ValueError("edits is only supported for action: update on an existing Article")
+        if args.get("body"):
+            raise ValueError("specify either body or edits, not both")
+        patched_body, base_edits = apply_body_edits(existing_target.body, args["edits"])
+        args = {**args, "body": patched_body}
+    elif "body" in args:
         args = {**args, "body": editable_proposal_body(str(args["body"]), existing_target, context)}
     if any(line.strip() in {ARTICLE_BODY_END, INBOUND_REFERENCES_HEADING}
            for line in str(args.get("body", "")).splitlines()):
@@ -477,8 +539,14 @@ def stage_proposal(args: dict, context: dict, *, validate_only: bool = False) ->
         )
     if context.get("event") == "observations.memory.ready":
         from obsidience.harness.memory.hindsight import promotion_source
-        if target.startswith("Agents/"):
-            raise ValueError("Memory promotion recommends ordinary Knowledge, not Agent branches or Observations")
+        if (target.startswith("Agents/")
+                and (not target.startswith("Agents/Executive/Preferences/")
+                     or any(part.startswith(("_", ".")) for part in target.split("/"))
+                     or any("observations" in part.casefold() for part in target.split("/")[2:]))):
+            raise ValueError(
+                "Memory promotion recommends ordinary Knowledge or Agents/Executive/Preferences/, "
+                "not Agent identities, other Agent branches, or Observations"
+            )
         source = promotion_source({**(context.get("params") or {}),
                                    "origin_task_ref": context.get("task"), "event": context.get("event")})
         receipt = context.get("_source_reads", {}).get(source["citation"], {})
@@ -487,8 +555,15 @@ def stage_proposal(args: dict, context: dict, *, validate_only: bool = False) ->
             raise ValueError("Read the complete bound Hindsight Source before recommending Knowledge")
         if action not in {"create", "update"} or (existing_target and existing_target.kind != "knowledge"):
             raise ValueError("Memory promotion creates or updates Knowledge recommendations; it cannot archive or change executable definitions")
-        if args.get("metadata"):
-            raise ValueError("Memory promotion authors documentary bodies, not Agent or capability metadata")
+        if args.get("metadata") is not None:
+            memory_meta = _authored_metadata(args["metadata"])
+            if (set(memory_meta) - MEMORY_PROMOTION_METADATA_FIELDS
+                    or memory_meta.get("kind", "knowledge") != "knowledge"):
+                raise ValueError(
+                    "Memory promotion allows only safe documentary metadata "
+                    "(description, tags, context_role, stale_after, review_due), "
+                    "not Agent or capability metadata"
+                )
         # A valid page citation in the reason cannot mask a new foreign URI.
         citations = _memory_source_citations(
             str(args.get("body", "")) + "\n" + str(args.get("reason", "")))
@@ -534,7 +609,8 @@ def stage_proposal(args: dict, context: dict, *, validate_only: bool = False) ->
         body += "\n"
     if len(body) > 128 * 1024:
         raise ValueError("proposal body must contain 1-131072 characters")
-    authored_meta = _authored_metadata(args.get("metadata", {}))
+    raw_metadata = args.get("metadata")
+    authored_meta = _authored_metadata({} if raw_metadata is None else raw_metadata)
     merge_retention = _merge_retention(target, action, body, context)
     from obsidience.harness.execution.optimization.admission import proposal_binding
     optimization = proposal_binding(context, target, action, proposal_title, body, authored_meta)
@@ -553,6 +629,7 @@ def stage_proposal(args: dict, context: dict, *, validate_only: bool = False) ->
             and isinstance(pending_fields, list)
             and all(isinstance(key, str) for key in pending_fields)
             and {key: pending.meta.get(key) for key in pending_fields} == authored_meta
+            and pending.meta.get("base_edits") == base_edits
             and pending.meta.get("optimization") == optimization
             and pending.meta.get("merge_retained") == (merge_retention if action == "archive" else None)
         )
@@ -600,6 +677,8 @@ def stage_proposal(args: dict, context: dict, *, validate_only: bool = False) ->
     accepted_path = CONFIG.vault_dir / target
     if action in {"update", "archive"} and accepted_path.is_file():
         proposal_meta["base_sha256"] = hashlib.sha256(accepted_path.read_bytes()).hexdigest()
+    if base_edits is not None:
+        proposal_meta["base_edits"] = base_edits
     proposal_meta["authored_fields"] = sorted(authored_meta)
     if review_class == "link":
         if action != "update" or authored_meta:
@@ -708,7 +787,7 @@ def stage_proposal(args: dict, context: dict, *, validate_only: bool = False) ->
         "review_class": review_class,
     }
     from obsidience.harness.knowledge.curation import try_auto_approve
-    result = try_auto_approve(result, {**args, "metadata": authored_meta}, context)
+    result = try_auto_approve(result, {**args, "body": body, "metadata": authored_meta}, context)
     if not result.get("auto_approved"):
         from pathlib import Path
         from obsidience.harness.knowledge.review import notify_link_review

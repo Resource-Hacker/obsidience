@@ -123,6 +123,50 @@ def _reviewed_tool(call: dict) -> bool:
         return False
 
 
+def verified_rejected_proposal(call: dict, note: Note, *, run_id: str = "") -> str | None:
+    """Attest a pre-write vault.propose rejection with zero staged or decided effects."""
+    from yaml import YAMLError
+    from ..config import CONFIG
+    from ..knowledge.format import loads
+    from .scheduler import _retry_trace
+
+    if (call.get("tool") != "vault.propose" or call.get("status") != "returned"
+            or call.get("tool_ref") != "Tools/vault.propose" or not call.get("tool_sha256")):
+        return None
+    call_id = str(call.get("call_id") or "")
+    resolved_run_id = (
+        run_id
+        or str(call.get("run_id") or "")
+        or (call_id.rsplit(":", 1)[0] if ":" in call_id else "")
+        or str(note.meta.get("last_run") or "")
+    )
+    if not resolved_run_id:
+        return None
+    with INDEX.lock:
+        if INDEX.db.execute(
+            "SELECT 1 FROM review_decisions WHERE run_id=? LIMIT 1", (resolved_run_id,),
+        ).fetchone():
+            return None
+    try:
+        for path in CONFIG.staging_dir.glob("*.md"):
+            meta, _body = loads(path.read_text(encoding="utf-8"))
+            if meta.get("run_id") == resolved_run_id:
+                return None
+    except (OSError, ValueError, YAMLError):
+        return None
+    entries = _retry_trace(INDEX.run(resolved_run_id) or {})
+    for entry in entries or []:
+        if entry.get("tool") != "vault.propose" or entry.get("sig") != call.get("signature"):
+            continue
+        if entry.get("not_dispatched") is True:
+            continue
+        text = entry.get("obs")
+        if (isinstance(text, str) and text.startswith("Proposal rejected:")
+                and _result_matches(call, text)):
+            return text
+    return None
+
+
 def _verified_memory_repair_dispositions(note: Note, run_id: str, coverage: dict, entries: list[dict]) -> dict:
     """Retain exact native recovery or pre-mutation refusals, never replay them."""
     if note.ref != REPAIR_TASK or coverage.get("run_id") != run_id:
@@ -272,13 +316,47 @@ def verified_retained_effects(note: Note, run_id: str) -> dict:
                     or activation["task_ref"] != result.get("task")):
                 continue
             child = activation["params"]
-            args = _maintenance_recorded_args(args, child.get("candidate_signals", {}))
-            if (args is None or set(args) != {"task", "params"} or args["task"] != activation["task_ref"]
-                    or child.get("created_by_run_id") != run_id or child.get("created_by_task_ref") != note.ref
-                    or child != {**args["params"], "event": "task.create", "target_task": args["task"],
-                                 "created_by_run_id": run_id, "created_by_task_ref": note.ref,
-                                 "activation_key": child.get("activation_key")}):
-                continue
+            raw_params = args.get("params") if isinstance(args, dict) else None
+            shorthand = (
+                set(args) == {"task", "params"}
+                and args["task"] == activation["task_ref"]
+                and isinstance(raw_params, dict)
+                and "candidate_signals" not in raw_params
+                and bool(set(raw_params) & {"candidate_index", "candidate_key"})
+                and set(raw_params) <= {
+                    "candidate_index", "candidate_key", "candidate_revision",
+                    "candidate_refs", "candidate_kind",
+                }
+                and child.get("created_by_run_id") == run_id
+                and child.get("created_by_task_ref") == note.ref
+                and child.get("event") == "task.create"
+                and child.get("target_task") == args["task"]
+                and set(child) == {
+                    "candidate_key", "candidate_revision", "candidate_refs",
+                    "candidate_kind", "candidate_signals", "event", "target_task",
+                    "created_by_run_id", "created_by_task_ref", "activation_key",
+                }
+                and ("candidate_index" not in raw_params or (
+                    type(raw_params["candidate_index"]) is int and raw_params["candidate_index"] >= 1
+                ))
+                and ("candidate_key" not in raw_params or (
+                    isinstance(raw_params["candidate_key"], str)
+                    and str(child.get("candidate_key", "")).startswith(raw_params["candidate_key"].strip().lower())
+                ))
+                and all(
+                    raw_params[field] == child.get(field)
+                    for field in ("candidate_revision", "candidate_refs", "candidate_kind")
+                    if field in raw_params
+                )
+            )
+            if not shorthand:
+                args = _maintenance_recorded_args(args, child.get("candidate_signals", {}))
+                if (args is None or set(args) != {"task", "params"} or args["task"] != activation["task_ref"]
+                        or child.get("created_by_run_id") != run_id or child.get("created_by_task_ref") != note.ref
+                        or child != {**args["params"], "event": "task.create", "target_task": args["task"],
+                                     "created_by_run_id": run_id, "created_by_task_ref": note.ref,
+                                     "activation_key": child.get("activation_key")}):
+                    continue
             evidence = {"disposition": "handoff_retained", "activation_id": activation["id"],
                         "child_task": activation["task_ref"], "child_status": activation["status"]}
         elif note.ref == "Tasks/research/model" and call["tool"] in {"model.inspect", "model.source", "model.benchmark"}:

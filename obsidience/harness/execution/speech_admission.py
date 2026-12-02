@@ -50,7 +50,9 @@ STAGED_CONTINUATION = (
     'is C on its own line, followed by the continuation of your reply or a native Tool call. '
     'Emit C and the newline before any native Tool call. '
     'You already said this opener out loud: {opener}. '
-    'Continue the SAME reply in one natural flow, starting after the opener.')
+    'Continue the SAME reply in one natural flow, starting after the opener—unless a native Tool '
+    '(such as camera.observe or computer.observe) is needed to answer accurately, in which case '
+    'call the Tool now instead of repeating an inability claim.')
 
 
 _TOOL_NAMESPACES = frozenset({

@@ -80,10 +80,10 @@ ACCEPTED_TAIL = 0.06
 # this long without one was opened inside a sentence and has none.
 CHIRP_GRACE = 0.2
 # The Snapcast server's buffer (voice/snapserver.conf): sound on that path comes out this much later.
-BUFFER = 0.3
+BUFFER = 0.55
 # In step, sound into the chain with none reaching the desk speakers for this long is a dead
 # Snapcast path.
-DEAD_AFTER = 0.9
+DEAD_AFTER = 1.15
 # An exchange ends with its closing chirp, however long the Executive works before it speaks.
 # Should that chirp never come, the exchange ends once the line has been closed and nothing has
 # played or been said for this long.
@@ -102,6 +102,7 @@ class State:
         self.speaking = False      # The owner is speaking.
         self.opened_at = None      # Monotonic time the line opened, until this exchange's route is decided.
         self.chirping = False      # The opening chirp is being written.
+        self.accepted_active = False  # The accepted chirp is currently being written.
         self.clear_at = 0.0        # Monotonic time the opening chirp's tail has left the worker's buffer.
         self.exchange = False      # This exchange takes the Snapcast route.
         self.quiet_since = None    # Monotonic time since which the line is closed and nothing plays.
@@ -115,12 +116,26 @@ class State:
                 self.chirping = edge == 'started'
                 if edge == 'finished':
                     self.clear_at = now + DRAIN
-            elif name == 'accepted' and edge == 'finished' and not self.exchange:
-                # A command spoken over the opening chirp left no moment of speech to switch in.
-                # The reply follows this chirp by a tenth of a second or more (measured 0.12-0.9 s).
-                self.exchange, self.opened_at, self.move_after = True, None, now + ACCEPTED_TAIL
+            elif name == 'accepted':
+                if edge == 'started':
+                    self.accepted_active = True
+                elif edge == 'finished':
+                    self.accepted_active = False
+                    if not self.exchange:
+                        # A command spoken over the opening chirp left no moment of speech to switch in.
+                        # The reply follows this chirp (or even preempts it when fast; playback_gaps marks its end).
+                        self.exchange, self.opened_at, self.move_after = True, None, max(self.clear_at, now + ACCEPTED_TAIL)
             elif name in CLOSING and edge == 'finished':
+                self.accepted_active = False
                 self.exchange, self.opened_at, self.move_after = False, None, now + DRAIN
+        self.changed.set()
+
+    def voice_request(self):
+        """A voice turn was admitted: switch to Snapcast if no accepted chirp is draining first."""
+        with self.lock:
+            now = time.monotonic()
+            if not self.exchange and not self.accepted_active:
+                self.exchange, self.opened_at, self.move_after = True, None, max(self.clear_at, now)
         self.changed.set()
 
     def voice_state(self, state):
@@ -133,7 +148,7 @@ class State:
             self.line_open = line_open
             self.speaking = running and bool(state.get('user_speaking'))
             if not running:
-                self.exchange, self.opened_at = False, None  # No voice at all: nothing to keep in step.
+                self.exchange, self.opened_at, self.accepted_active = False, None, False  # No voice at all: nothing to keep in step.
             # The line also closes when a command is taken, with the reply still to come.
             self.playing = running and (state.get('playback') or {}).get('status', 'idle') != 'idle'
             quiet = not line_open and not self.speaking and not self.playing
@@ -166,6 +181,22 @@ class State:
             return not (self.line_open or self.speaking or self.playing or self.exchange or self.chirping)
 
 
+def _accepted_cue_ended(entry):
+    """Whether a trace entry reports the accepted chirp ended (including when preempted by a fast reply)."""
+    line = str(entry.get('line', ''))
+    if not (line.startswith('Playback gaps:') and line.endswith('in cue')):
+        return False
+    for item in entry.get('detail') or ():
+        try:
+            payload = json.loads(item) if isinstance(item, str) else item
+        except (TypeError, ValueError):
+            continue
+        if (isinstance(payload, dict) and payload.get('event') == 'speech.playback_gaps'
+                and payload.get('unit') == 'cue' and payload.get('name') == 'accepted'):
+            return True
+    return False
+
+
 def follow_trace(state, stopping):
     """The Harness's action trace: chirps starting and finishing."""
     cursor = None
@@ -185,9 +216,14 @@ def follow_trace(state, stopping):
                             continue  # History: only chirps from now on matter.
                     entries = [message['entry']] if message.get('type') == 'entry' else message.get('entries', [])
                     for entry in entries:
-                        found = CUE.fullmatch(str(entry.get('line', '')))
+                        line = str(entry.get('line', ''))
+                        found = CUE.fullmatch(line)
                         if found:
                             state.cue(found[1], found[2])
+                        elif _accepted_cue_ended(entry):
+                            state.cue('accepted', 'finished')
+                        elif line == 'Voice request received':
+                            state.voice_request()
         except Exception as error:  # noqa: BLE001 - the Harness restarts; the voice then stays direct.
             log.debug('trace: %s', type(error).__name__)
         stopping.wait(2)
@@ -210,8 +246,8 @@ def follow_voice(state, stopping):
         except Exception as error:  # noqa: BLE001
             log.debug('voice state: %s', type(error).__name__)
         with state.lock:
-            state.harness, state.line_open, state.speaking, state.exchange, state.opened_at, state.quiet_since = (
-                False, False, False, False, None, None)
+            state.harness, state.line_open, state.speaking, state.exchange, state.opened_at, state.quiet_since, state.accepted_active = (
+                False, False, False, False, None, None, False)
         state.changed.set()
         stopping.wait(2)
 

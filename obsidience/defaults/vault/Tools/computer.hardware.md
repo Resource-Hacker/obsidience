@@ -1,11 +1,8 @@
 ---
 type: tool
 title: computer.hardware
-description: 'Read this computer''s hardware right now: CPU and memory, and each GPU''s
-  load, free VRAM, temperature, power and video encoder/decoder use. Pass {}. You
-  are this computer, so call it when asked what you can do or how fast right now,
-  such as how fast you can render or encode video or how busy the GPUs are, and answer
-  as the computer from these readings and your recorded hardware knowledge.'
+description: Read live CPU, RAM, and per-GPU load, free VRAM, temp, power, and encoder/decoder
+  use. Pass {}.
 obsidience:
   binding: capability:computer.hardware
   source: obsidience/harness/capabilities/computer/hardware.py

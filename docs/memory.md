@@ -38,22 +38,25 @@ flowchart LR
     H -->|"extraction, consolidation"| B[("Per-Agent bank")]
     B -->|"automatic recall<br/>(750 ms, ≤3 memories)"| E["Executive turn"]
     B -->|"observations.recall<br/>(explicit, 6 s)"| E
-    B -->|"mental model page changed"| S["Attested Source"]
+    B -->|"mental model changed or<br/>high-proof observations"| S["Attested Source"]
     S -->|observations.memory.ready| C["Alexandria · Curate"]
     C -->|"≤3 recommendations"| R{"Owner Review"}
 ```
 
-- **Delivery.** Accepted conversation turns and completed specialist reports
-  enter a durable outbox with stable operation ids, so upstream acceptance is
-  idempotent. `accepted` (native acknowledgement) is distinct from `extracted`
-  (the exact completed extraction with error-free children).
+- **Delivery.** Accepted conversation turns (including Antigravity, Codex and
+  Claude Code completed-turn bridges backed by owner-only `0o600` local retry
+  spools) and completed specialist reports enter a durable outbox with stable
+  operation ids, so upstream acceptance is idempotent. `accepted` (native
+  acknowledgement) is distinct from `extracted` (the exact completed extraction
+  with error-free children).
 - **Automatic recall.** Each owner turn takes one bounded recall under a
   750 ms deadline. Standalone requests run one query on the current request;
   short utterances, follow-up/anaphoric cues or recent follow-ups add a second
-  concurrent query joining the request with the one it follows. A failed query
-  leaves the successful results with a compact `partial` notice; if all fail,
-  the model receives an `unavailable` notice. Each memory shows its local
-  recording time and age.
+  concurrent query joining the request with the one it follows. Returned
+  memories are deduplicated against accepted Vault context before packing. A
+  failed query leaves the successful results with a compact `partial` notice;
+  if all fail, the model receives an `unavailable` notice. Each memory shows
+  its local recording time and age.
 - **Explicit recall and notes.** `observations.recall` allows six seconds for a
   scoped query; `observations.retain` adds an unverified note to the Agent's own
   bank. Neither publishes Knowledge.
@@ -70,15 +73,28 @@ flowchart LR
 ## Mental models and curation
 
 The Executive bank carries three native mental models: owner preferences and
-standing permissions, workstation state changes, and recent decisions and
-commitments. Hindsight regenerates them after consolidation. When a page's
-content changes, it becomes one immutable Source and one
-`observations.memory.ready` occurrence for Alexandria's Curate Task, which reads
-the whole page, compares accepted Knowledge and stages at most three
-recommendations, always through owner Review. Curation output never re-enters
-Hindsight. `memory_summary = false` keeps the cached pages out of the prompt and
-skips background mental-model polling and recall-digest loops while per-turn
-recall continues ([Configuration](configuration.md#conversation)).
+standing permissions (`owner-preferences`), workstation state changes
+(`workstation-changes`), and recent decisions and commitments
+(`recent-decisions`). Hindsight regenerates them after consolidation. When a
+page's content changes, it becomes one immutable Source and one
+`observations.memory.ready` occurrence for Alexandria's Curate Task, which
+reads the whole page, compares accepted Knowledge and stages at most three
+recommendations, always through owner Review.
+
+In addition, newly accumulated high-proof consolidated observations
+(`proof_count >= 3`) are batched deterministically with zero LLM calls on a
+6-hour cadence (`high-proof-observations`) into the same
+`observations.memory.ready` Curate handoff, always routed through owner Review.
+`_curation_busy()` gates outstanding handoffs per mental model with a bounded
+cap of three pending/active/in-review memory handoffs so one awaiting Review
+cannot stall other models. Alexandria may check out
+`Agents/Executive/Preferences/` to stage strictly owner-reviewed preference
+proposals from `owner-preferences`, while executable `Agents/*` definitions
+remain strictly blocked. Curation output never re-enters Hindsight.
+`memory_summary = false` omits cached mental-model pages from the Executive
+prompt only; per-turn recall, background mental-model polling, high-proof
+observation promotion and Curate handoffs continue
+([Configuration](configuration.md#conversation)).
 
 ## The Memory view
 

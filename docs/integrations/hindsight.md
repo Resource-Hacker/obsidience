@@ -59,26 +59,33 @@ flowchart LR
 ```
 
 - **Delivery.** Accepted public conversation turns (including Codex, Claude Code
-  and Antigravity handoffs via `POST /api/turns/complete`) and completed
-  specialist reports enter a durable outbox in the Harness ledger. Stable
-  operation and document IDs make acceptance idempotent; a row becomes
-  `accepted` only when Hindsight acknowledges the exact operation, and
-  `extracted` only when the native batch and every child completed without
-  extraction errors.
+  and Antigravity handoffs via `POST /api/turns/complete`, hardened with
+  owner-only `0o600` local retry spools) and completed specialist reports enter
+  a durable outbox in the Harness ledger. Stable operation and document IDs make
+  acceptance idempotent; a row becomes `accepted` only when Hindsight
+  acknowledges the exact operation, and `extracted` only when the native batch
+  and every child completed without extraction errors.
 - **Recall.** The Executive loop takes one bounded automatic recall per owner
-  turn (750 ms deadline, at most three memories). Standalone requests fire a
-  single recall; short utterances, follow-up/anaphoric cues or recent follow-ups
-  run a second concurrent query joining the request with the one it follows. The
-  explicit `observations.recall` Tool allows six seconds. Neither calls
-  generative Reflect, and memory is never treated as current screen evidence.
-- **Mental models and incremental refresh.** The Executive bank keeps three
-  native mental models (owner preferences and permissions, workstation changes,
-  recent decisions). A changed page becomes one attested Source and one Curate
-  occurrence for Alexandria, which stages at most three recommendations for
-  owner Review. Setting `memory_summary = false` both omits cached pages from
-  the prompt and skips background mental-model polling and recall-digest loops.
-  Bank `refresh()` fetches incremental deltas from the bank's `updated_at`
-  watermark instead of rescanning the full bank.
+  turn (750 ms deadline, at most three memories), deduplicated against accepted
+  Vault context before packing. Standalone requests fire a single recall; short
+  utterances, follow-up/anaphoric cues or recent follow-ups run a second
+  concurrent query joining the request with the one it follows. The explicit
+  `observations.recall` Tool allows six seconds. Neither calls generative
+  Reflect, and memory is never treated as current screen evidence.
+- **Mental models, high-proof promotion and incremental refresh.** The Executive
+  bank keeps three native mental models (owner preferences and permissions,
+  workstation changes, recent decisions). A changed page—and, deterministically
+  with zero LLM calls on a 6-hour cadence, newly accumulated high-proof
+  consolidated observations (`proof_count >= 3`)—becomes one attested Source and
+  one `observations.memory.ready` Curate occurrence for Alexandria, which stages
+  at most three recommendations for owner Review (including strictly
+  owner-reviewed preference proposals under `Agents/Executive/Preferences/` from
+  `owner-preferences`, while executable `Agents/*` definitions stay blocked).
+  Outstanding handoffs are gated per mental model with a bounded cap of three.
+  Setting `memory_summary = false` omits cached pages from the Executive prompt
+  only; background mental-model polling and Curate handoffs continue. Bank
+  `refresh()` fetches incremental deltas from the bank's `updated_at` watermark
+  instead of rescanning the full bank.
 - **Dedicated worker.** The API process serves requests only; upstream's
   `hindsight-worker` runs retain, consolidation and refresh in its own process,
   so background model work cannot stall voice-time recall. One SIGTERM drains it

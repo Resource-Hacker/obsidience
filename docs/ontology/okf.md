@@ -44,7 +44,7 @@ admits exactly six:
 
 | `type` | Meaning | Usual place | Typical `obsidience` fields |
 | --- | --- | --- | --- |
-| `knowledge` | Useful context; the default | anywhere | `context_role`, `required_context`, `auto_curate` |
+| `knowledge` | Useful context; the default | anywhere | `context_role`, `review_due`, `required_context`, `auto_curate` |
 | `agent` | One accountable executor | `Agents/<Name>/<Name>.md` | `role`, `tasks`, `knowledge`, `exclude_knowledge`, `skills` |
 | `task` | A reusable outcome and its acceptance condition | `Tasks/` | `assignee`, `runbook`, `triggers`, `subtasks`, `acceptance` |
 | `runbook` | Ordered or branching operating instructions | `Runbooks/` | `task`, `for_agent`, `skills`, `subrunbooks` |
@@ -291,6 +291,28 @@ for finding in okf.check_bundle(Path("obsidience/defaults/vault")):
 target or a checkout-relative source. The starter Vault (164 Articles) has no
 errors or warnings; its infos are the checkout-relative sources and the absent
 `okf_version` declaration.
+
+## Proposals, targeted edits and group Review
+
+Agents stage Article changes through `vault.propose` (or `POST /api/proposals`
+for external agents, which records accurate caller provenance: `antigravity`,
+`claude-code`, `codex` or `external`):
+
+- **Safe OKF v0.3 documentary metadata.** Proposals may set safe documentary
+  fields—`tags`, `context_role`, `review_due`, `stale_after`, `superseded_by`
+  and `verified`—without widening authority; Auto-curate admits the safe
+  documentary subset (`description`, `tags`, `context_role`, `stale_after`,
+  `review_due`). `verified` remains advisory documentary metadata, never Review
+  approval.
+- **Targeted edits and 3-way rebase.** `vault.propose` with `action: update`
+  accepts targeted `edits: [{"find", "replace"}]` (mutually exclusive with full
+  `body`). If the accepted Article changes in a non-overlapping section before
+  approval, `review.py` transparently rebases the targeted edits onto the
+  current accepted text while failing closed on any overlapping conflict.
+- **Atomic group Review.** Related proposals (such as a canonical update,
+  inbound link redirects and dependent archive) can be approved atomically via
+  `POST /api/reviews/approve-group` (`approve_review_group()` and
+  `INDEX.record_review_decisions()`).
 
 ## Writing an Article by hand
 

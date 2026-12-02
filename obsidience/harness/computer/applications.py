@@ -30,7 +30,7 @@ APPLICATIONS = {
         "aliases": ("edge",),
         "desktop_id": "microsoft-edge.desktop",
         "accepts_web_url": True,
-        "window_app_ids": ("microsoft-edge",),
+        "window_app_ids": ("microsoft-edge", "msedge-www.youtube.com__watch-default"),
         "window_needles": ("microsoft edge", "microsoft-edge"),
     },
 }

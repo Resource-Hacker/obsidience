@@ -49,6 +49,11 @@ TASK_TAXONOMY: Tree = {
 TASK_TRIGGERS = {
     "wiki/curate": ("observations.memory.ready",),
     "wiki/ingest": ("source.inbox",),
+    "wiki/merge": ("task.create",),
+    "wiki/link": ("task.create",),
+    "wiki/improve": ("task.create",),
+    "wiki/archive": ("task.create",),
+    "harness/audit": ("executive.optimize", "harness.rejected"),
     "harness/repair": ("harness.degraded",),
     "research/question": ("task.create",),
     "research/learn": ("source.added", "task.create"),

@@ -18,6 +18,11 @@ from .source import get_source, validate_source_citations
 from .vault import Note, Resolver, folder_article_path, iter_notes, load_note
 from .links import body_links
 
+AUTO_CURATE_METADATA_FIELDS = frozenset({
+    "kind", "type", "description", "tags", "context_role",
+    "stale_after", "review_due", "sources",
+})
+
 
 def selection(note: Note | None) -> bool | None:
     if note is None:
@@ -107,8 +112,8 @@ def try_auto_approve(result: dict, args: dict, context: dict) -> dict:
     existing = load_note(result["target"])
     if (
         not isinstance(metadata, dict)
-        or set(metadata) - {"kind"}
-        or metadata.get("kind", "knowledge") != "knowledge"
+        or set(metadata) - AUTO_CURATE_METADATA_FIELDS
+        or metadata.get("type", metadata.get("kind", "knowledge")) != "knowledge"
         or existing
         and (existing.kind != "knowledge" or existing.runtime_observation)
     ):
@@ -198,7 +203,7 @@ def _approve_scoped_knowledge(result: dict, args: dict, context: dict) -> dict:
         or str(task.meta.get("assignee", "")).strip("[]") != f"Agents/{agent}/{agent}"
         or (agent != "Alexandria" and not target.startswith(f"Agents/{agent}/"))
         or target.split("/", 1)[0] in {"Tools", "Skills", "Tasks", "Runbooks"}
-        or not isinstance(metadata, dict) or set(metadata) - {"kind", "type"}
+        or not isinstance(metadata, dict) or set(metadata) - AUTO_CURATE_METADATA_FIELDS
         or metadata.get("type", metadata.get("kind", "knowledge")) != "knowledge"
         or existing and (existing.kind != "knowledge" or existing.runtime_observation)
     ):

@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 from ...config import CONFIG
+from ...knowledge import format as article_format
 from ...knowledge.index import INDEX
 from ...knowledge.vault import Resolver, load_note, resolver
 from .. import revision
@@ -20,15 +21,59 @@ from . import AUDITOR, EXECUTIVE, HEIMDALL, backend, cases, store
 
 UPSTREAM_REVISION = backend.upstream_revision()
 DECISION_CASE_COUNT = 5
+MIN_DECISION_CASE_COUNT = 3
 EVALUATION_REPETITIONS = 5
+RARE_CONTROL_TASKS = frozenset({'Tasks/merge', 'Tasks/improve', 'Tasks/archive', 'Tasks/link'})
+_CORE_IMPLEMENTATION_FILES = frozenset({
+    'execution/optimization/__init__.py', 'execution/optimization/admission.py',
+    'execution/optimization/scenario.py', 'execution/optimization/backend.py',
+    'execution/optimization/harness2.py', 'execution/optimization/incidents.py',
+    'execution/optimization/evaluation.py', 'execution/optimization/cases.py',
+    'execution/optimization/store.py', 'execution/adk/runner.py',
+    'execution/adk/plugin.py', 'execution/adk/model.py', 'execution/adk/tools.py',
+    'execution/adk/sessions.py', 'execution/native.py', 'execution/native_turn.py',
+    'execution/capability_core.py', 'execution/completion.py',
+    'capabilities/task/complete.py', 'capabilities/registry.py',
+    'capabilities/harness/optimize.py', 'models/llm.py', 'models/context.py',
+})
+_KNOWLEDGE_PROPOSAL_FILES = frozenset({
+    'capabilities/vault/propose.py', 'knowledge/proposals.py', 'knowledge/links.py',
+    'knowledge/format.py', 'knowledge/okf.py', 'knowledge/review.py',
+    'knowledge/scope.py', 'knowledge/curation.py',
+})
+_KNOWLEDGE_TASKS = frozenset({
+    'Tasks/curate', 'Tasks/improve', 'Tasks/merge', 'Tasks/link', 'Tasks/archive', 'Tasks/ingest',
+})
 _ACTIVE: set[str] = set()
 INSPECTED_RUNS: set[str] = set()
+# Task of each run reconcile_rejections has looked at, so a new control re-opens
+# only that Task's incidents (see reinspect).
+RUN_TASKS: dict[str, str] = {}
+
+
+def reinspect(task_ref: str) -> None:
+    """New independent controls for one Task can unblock only that Task's incidents.
+
+    Clearing every inspected run on each accepted decision made the next scheduler
+    pass re-prepare all held incidents synchronously on the event loop after every
+    Executive turn (2026-11-12: ~10 s Harness stalls that froze speech mid-reply).
+    """
+    INSPECTED_RUNS.difference_update([run_id for run_id, task in RUN_TASKS.items() if task == task_ref])
+# A job's seed candidate is the unchanged captured body. When that body already
+# exceeds the budget no candidate is admissible, so its case settles like a stale one.
+BUDGET_ERROR = 'Candidate identity body exceeds its compact instruction budget'
+# Absolute ceiling for an optimized identity/Runbook body. The real guard is growth:
+# a candidate may add at most IDENTITY_BODY_GROWTH characters to the accepted body.
+# Owner, 2026-11-12: bodies over 16k are fine (the Executive's is ~18.4k).
+IDENTITY_BODY_MAX = 64_000
+IDENTITY_BODY_GROWTH = 2000
 STALE_CASE_ERRORS = frozenset({
     'Executive optimizer implementation changed; prepare a fresh case',
     'An accepted Executive dependency changed; prepare a fresh case',
     'Execution model configuration changed; prepare a fresh case',
     'Audit model configuration changed; prepare a fresh case',
     'Captured decision predates the current implementation',
+    BUDGET_ERROR,
 })
 
 
@@ -88,10 +133,13 @@ def reconcile_rejections(notes: list) -> None:
     if executive:
         runs.add(executive['id'])
     INSPECTED_RUNS.intersection_update(runs)
+    for run_id in [run_id for run_id in RUN_TASKS if run_id not in runs]:
+        del RUN_TASKS[run_id]
     for run_id in sorted(runs - INSPECTED_RUNS):
         run = INDEX.run(run_id)
         if not run or run['status'] not in {'completed', 'review', 'failed', 'blocked'}:
             continue
+        RUN_TASKS[run_id] = run['task_ref']
         if run['task_ref'] in {AUDITOR, 'Tasks/repair'}:
             INSPECTED_RUNS.add(run_id)
             continue
@@ -178,6 +226,7 @@ def reconcile_rejections(notes: list) -> None:
             INSPECTED_RUNS.add(run_id)
             continue
         receipt_id = 'autosaddler-incident-' + identity
+        incident = identity
         # Jobs admitted before the identity became the validator's text hashed the
         # run's first rejected result verbatim; they stay deduplicated.
         prior = INDEX.run(receipt_id) or (legacy and INDEX.run(
@@ -198,18 +247,28 @@ def reconcile_rejections(notes: list) -> None:
             occurrences = [row for row in INDEX.activations(AUDITOR)
                            if row['params'].get('optimization_case') == previous_case]
             finished_comparison = state.get('report') and state['report'].get('verdict') != 'incomplete'
+            # Every preparation of this incident carries its rejection_case. One that is
+            # still waiting, or is the unresolved (failed/blocked) head, already holds it:
+            # another would only queue behind it (2026-10-26..30: 48 for one incident).
+            audit = load_note(AUDITOR + '.md')
+            held = [*(audit.meta.get('event_queue') or []),
+                    *([audit.meta.get('params')] if audit.meta.get('status') not in {'completed', 'cancelled'} else [])
+                    ] if audit else []
             if (not previous_case or finished_comparison or state.get('active')
-                    or state.get('stale_reason') not in STALE_CASE_ERRORS
+                    or state.get('stale_reason') not in stale_case_errors(previous_case)
+                    or any(isinstance(item, dict) and item.get('rejection_case') == incident for item in held)
                     or not occurrences or any(row['status'] not in {'completed', 'failed', 'blocked', 'cancelled'}
                                               for row in occurrences)):
                 INSPECTED_RUNS.add(run_id)
                 continue
-            identity = hashlib.sha256(store.canonical_json([identity, IMPLEMENTATION_AT_IMPORT]).encode()).hexdigest()
+            identity = hashlib.sha256(
+                store.canonical_json([identity, IMPLEMENTATION_AT_IMPORT, previous_case]).encode()
+            ).hexdigest()
             receipt_id = 'autosaddler-incident-' + identity
             if INDEX.run(receipt_id) is not None:
                 INSPECTED_RUNS.add(run_id)
                 continue
-        params = {'activation_key': receipt_id, 'rejection_case': identity,
+        params = {'activation_key': receipt_id, 'rejection_case': incident,
                   'origin_run_id': run_id, 'subject_task': run['task_ref'],
                   'subject_definition': subject.ref, 'definition_sha256': definition,
                   'request': 'Improve ' + subject.ref + ': ' + rejected['reason'],
@@ -279,15 +338,95 @@ def _file_digest(name: str) -> str:
 
 
 def implementation_revision() -> str:
-    return store.sha256(store.canonical_json({name: _file_digest(name)
-                                             for name in revision.OPTIMIZATION}).encode())
+    core = sorted(_CORE_IMPLEMENTATION_FILES & set(revision.OPTIMIZATION))
+    return store.sha256(store.canonical_json({name: _file_digest(name) for name in core}).encode())
 
 
-def _validate_suite_size(suite: dict) -> None:
-    if (not isinstance(suite, dict) or not isinstance(suite.get('cases'), list)
-            or len(suite['cases']) != DECISION_CASE_COUNT
+def _case_used_tools(document: dict) -> set[str]:
+    """Tools directly exercised by this case's train/holdout suite."""
+    tools: set[str] = {'task.complete'}
+    for case in (document.get('suite') or {}).get('cases') or []:
+        if not isinstance(case, dict):
+            continue
+        sample = case.get('sample')
+        if isinstance(sample, dict):
+            if isinstance(sample.get('tool'), str) and sample['tool']:
+                tools.add(sample['tool'])
+            trace = (sample.get('context') or {}).get('trace') or []
+            for entry in trace if isinstance(trace, list) else ():
+                if isinstance(entry, dict) and isinstance(entry.get('tool'), str) and entry['tool']:
+                    tools.add(entry['tool'])
+        for row in case.get('responses') or []:
+            if isinstance(row, dict) and isinstance(row.get('tool'), str) and row['tool']:
+                tools.add(row['tool'])
+        expected = case.get('expected') or {}
+        if isinstance(expected, dict):
+            for field in ('required_tools', 'forbidden_tools', 'exact_arguments'):
+                for name in expected.get(field) or []:
+                    if isinstance(name, str) and name:
+                        tools.add(name)
+    return tools
+
+
+def _relevant_implementation_files(document: dict) -> set[str]:
+    """Source files that actually govern this subject's optimization and decision contracts."""
+    known = set(revision.OPTIMIZATION)
+    files = set(_CORE_IMPLEMENTATION_FILES & known)
+    used_tools = _case_used_tools(document)
+    task_ref = str(document.get('task') or EXECUTIVE)
+    if document.get('evaluation_mode') != 'contract':
+        files.add('execution/executor.py')
+    if (document.get('optimizer_contract') or {}).get('spec', {}).get('provider', 'local') != 'local':
+        files.add('models/cloud.py')
+    if 'vault.propose' in used_tools or task_ref in _KNOWLEDGE_TASKS:
+        files.update(_KNOWLEDGE_PROPOSAL_FILES)
+    if 'vault.read' in used_tools:
+        files.add('capabilities/vault/read.py')
+    if 'vault.search' in used_tools:
+        files.add('capabilities/vault/search.py')
+    if 'vault.validate' in used_tools:
+        files.add('capabilities/vault/validate.py')
+    events = set()
+    has_obs_source = False
+    for case in (document.get('suite') or {}).get('cases') or []:
+        ctx = (case.get('sample') or {}).get('context') if isinstance(case, dict) else None
+        if isinstance(ctx, dict):
+            if ctx.get('event'):
+                events.add(str(ctx['event']))
+            if isinstance(ctx.get('params'), dict) and ctx['params'].get('observation_source'):
+                has_obs_source = True
+    if 'source.read' in used_tools or events & {'observations.memory.ready', 'source.inbox', 'source.added'}:
+        files.update({'capabilities/source/read.py', 'knowledge/source.py'})
+    if ('observations.memory.ready' in events or has_obs_source
+            or any(tool.startswith('observations.') for tool in used_tools)):
+        files.add('memory/hindsight.py')
+    return files & known
+
+
+def _relevant_article_refs(document: dict) -> set[str]:
+    """Accepted Articles that belong to this case's subject and exercised Tool/Skill contracts."""
+    subject_name = subject_ref(document)
+    articles = document.get('articles') or {}
+    refs = {subject_name, str(document.get('agent') or EXECUTIVE), str(document.get('task') or EXECUTIVE)}
+    used_tools = _case_used_tools(document)
+    for ref in articles:
+        if ref.startswith('Runbooks/'):
+            refs.add(ref)
+        elif ref.startswith(('Tools/', 'Skills/')) and ref.split('/', 1)[1] in used_tools:
+            refs.add(ref)
+    return refs & set(articles)
+
+
+def _validate_suite_size(suite: dict, *, task_ref: str = '') -> None:
+    min_cases = MIN_DECISION_CASE_COUNT if task_ref in RARE_CONTROL_TASKS else DECISION_CASE_COUNT
+    cases_list = suite.get('cases') if isinstance(suite, dict) else None
+    if (not isinstance(suite, dict) or not isinstance(cases_list, list)
+            or not min_cases <= len(cases_list) <= DECISION_CASE_COUNT
             or suite.get('repetitions') != EVALUATION_REPETITIONS):
-        raise ValueError('Instruction optimizer requires five distinct decision cases repeated five times')
+        if min_cases == DECISION_CASE_COUNT:
+            raise ValueError('Instruction optimizer requires five distinct decision cases repeated five times')
+        raise ValueError(f'Instruction optimizer requires {min_cases} to {DECISION_CASE_COUNT} '
+                         'distinct decision cases repeated five times')
 
 
 def prepare(specification: dict) -> dict:
@@ -298,7 +437,7 @@ def prepare(specification: dict) -> dict:
         return prepare_incident(str(specification['origin_run_id']), current_instructions=True)
     from .evaluation import validate_suite
     from ..executor import resolve_spine
-    _validate_suite_size(specification.get('suite', {}))
+    _validate_suite_size(specification.get('suite', {}), task_ref=str(specification.get('task') or ''))
     if 'task' in specification:
         registered = cases.prepare_case(specification)
         document = cases.current_case(registered['case_id'])
@@ -335,6 +474,8 @@ def prepare(specification: dict) -> dict:
                 'backend_contract': backend.contract(),
                 'origin': {key: origin.get(key) for key in ('id', 'task_ref', 'status', 'summary')},
                 'scope': 'Frozen Tool reconstruction through the ADK Executive loop; no live effects.'}
+    document['relevant_implementation'] = {name: _file_digest(name)
+                                           for name in sorted(_relevant_implementation_files(document))}
     from .experience import freeze
     document['experience'] = freeze(document)
     case_id = store.save('executive/cases', document)
@@ -343,7 +484,7 @@ def prepare(specification: dict) -> dict:
 
 def adopt_runbook_case(document: dict) -> dict:
     """Use registered specialist cases with the same upstream optimization engine."""
-    _validate_suite_size(document['suite'])
+    _validate_suite_size(document['suite'], task_ref=str(document.get('task') or ''))
     res = resolver(include_system=False)
     subject = res.resolve(document['runbook'])
     if subject is None:
@@ -355,6 +496,8 @@ def adopt_runbook_case(document: dict) -> dict:
                 'evaluator_revision': implementation_revision(), 'upstream_revision': UPSTREAM_REVISION,
                 'backend_contract': backend.contract(),
                 'scope': 'Specialist execution with frozen Tool results; no live effects.'}
+    document['relevant_implementation'] = {name: _file_digest(name)
+                                           for name in sorted(_relevant_implementation_files(document))}
     from .experience import freeze
     document['experience'] = freeze(document)
     case_id = store.save('executive/cases', document)
@@ -369,10 +512,10 @@ def subject_ref(document: dict) -> str:
     return document.get('subject', EXECUTIVE)
 
 
-def prepare_decisions(sample: dict, decision_cases: list[dict]) -> dict:
+def prepare_decisions(sample: dict, decision_cases: list[dict], *, min_controls: int | None = None) -> dict:
     from ..executor import resolve_spine
     suite = {'cases': decision_cases, 'repetitions': EVALUATION_REPETITIONS}
-    _validate_suite_size(suite)
+    _validate_suite_size(suite, task_ref=str(sample['context']['task']))
     res = resolver(include_system=False)
     task = res.resolve(sample['context']['task'])
     agent = task if task.kind == 'agent' else res.resolve(task.meta.get('assignee', ''))
@@ -382,11 +525,14 @@ def prepare_decisions(sample: dict, decision_cases: list[dict]) -> dict:
         raise ValueError('Incident dependencies are not executable')
     if subject.kind not in {'agent', 'runbook'} or subject.ref in {'Runbooks/audit', 'Runbooks/repair'}:
         raise ValueError('The optimizer cannot rewrite its own authority or recovery procedure')
+    # The unchanged body is every job's seed candidate; refuse a job none can pass.
+    validate_body(subject.body, subject.body, subject.ref)
     notes = [agent, task, subject, *spine.get('runbooks', []), *spine['skills'], *spine['tool_articles']]
     document = {'schema_version': 2, 'evaluation_mode': 'contract', 'subject': subject.ref,
                 'task': task.ref, 'agent': agent.ref,
                 'problem': 'Correct the receipt-proven contract rejection: ' + str(sample['result'])[:1500],
                 'suite': suite,
+                **({'min_controls': min_controls} if min_controls is not None else {}),
                 'articles': {note.ref: (CONFIG.vault_dir / note.path).read_text() for note in notes},
                 'model_contract': model_contract(task, agent.ref),
                 'optimizer_contract': model_contract(res.resolve(AUDITOR), HEIMDALL, session=True),
@@ -394,6 +540,8 @@ def prepare_decisions(sample: dict, decision_cases: list[dict]) -> dict:
                 'backend_contract': backend.contract(),
                 'origin': {'id': sample['run_id'], 'task_ref': task.ref},
                 'scope': 'Captured decision contracts and independent accepted controls; no live action replay.'}
+    document['relevant_implementation'] = {name: _file_digest(name)
+                                           for name in sorted(_relevant_implementation_files(document))}
     from .experience import freeze
     document['experience'] = freeze(document)
     case_id = store.save('executive/cases', document)
@@ -401,21 +549,48 @@ def prepare_decisions(sample: dict, decision_cases: list[dict]) -> dict:
 
 
 def current(case_id: str, accepted_resolver=None) -> dict:
+    from ..executor import resolve_spine
     document = store.load('executive/cases', case_id)
     implementation = implementation_revision()
-    if implementation != IMPLEMENTATION_AT_IMPORT:
+    relevant_files = _relevant_implementation_files(document)
+    if (implementation != IMPLEMENTATION_AT_IMPORT
+            or any(_file_digest(name) != _IMPORT_FILE_DIGESTS.get(name) for name in relevant_files)):
         raise ValueError('Reload the changed Harness before preparing or running optimization')
-    if (document['evaluator_revision'] != implementation
+    saved_impl = document.get('relevant_implementation')
+    impl_changed = (
+        document['evaluator_revision'] != implementation
+        or (isinstance(saved_impl, dict) and (
+            set(saved_impl) != relevant_files
+            or any(_file_digest(name) != digest for name, digest in saved_impl.items())
+        ))
+    )
+    if (impl_changed
             or document['upstream_revision'] != UPSTREAM_REVISION
             or document.get('backend_contract') != backend.contract()):
         raise ValueError('Executive optimizer implementation changed; prepare a fresh case')
-    _validate_suite_size(document['suite'])
+    task_ref = str(document.get('task', EXECUTIVE))
+    _validate_suite_size(document['suite'], task_ref=task_ref)
     res = accepted_resolver or resolver(include_system=False)
-    for ref, raw in document['articles'].items():
+    # Fail closed unconditionally whenever the target instruction Article itself changed.
+    subject_name = subject_ref(document)
+    subject_raw = document['articles'].get(subject_name)
+    subject_note = res.resolve(subject_name)
+    if subject_raw is None or subject_note is None or (CONFIG.vault_dir / subject_note.path).read_text() != subject_raw:
+        raise ValueError('An accepted Executive dependency changed; prepare a fresh case')
+    # Re-check only the subject's own contract/dependencies, not unrelated Tool/Skill Articles.
+    for ref in sorted(_relevant_article_refs(document)):
         note = res.resolve(ref)
-        if note is None or (CONFIG.vault_dir / note.path).read_text() != raw:
+        if note is None or (CONFIG.vault_dir / note.path).read_text() != document['articles'][ref]:
             raise ValueError('An accepted Executive dependency changed; prepare a fresh case')
-    task = res.resolve(document.get('task', EXECUTIVE))
+    # Before any optimizer work: the job validates this seed candidate first.
+    baseline = article_format.loads(subject_raw)[1]
+    validate_body(baseline, baseline, subject_name)
+    task = res.resolve(task_ref)
+    if task is None:
+        raise ValueError('An accepted Executive dependency changed; prepare a fresh case')
+    live_spine = resolve_spine(task, res)
+    if live_spine.get('error') or not (_case_used_tools(document) <= set(live_spine['tools']) | {'task.complete'}):
+        raise ValueError('An accepted Executive dependency changed; prepare a fresh case')
     if model_contract(task, document['agent']) != document['model_contract']:
         raise ValueError('Execution model configuration changed; prepare a fresh case')
     if model_contract(res.resolve(AUDITOR), HEIMDALL, session=True) != document['optimizer_contract']:
@@ -423,7 +598,10 @@ def current(case_id: str, accepted_resolver=None) -> dict:
     if document.get('evaluation_mode') == 'contract':
         from .incidents import check_current
         for case in document['suite']['cases']:
-            check_current(case['sample'])
+            sample = case['sample']
+            check_current(sample, implementation_ok=(
+                sample.get('validation_revision', sample['implementation']) == document['evaluator_revision']
+            ))
     return document
 
 
@@ -440,8 +618,9 @@ def queue(case_id: str) -> dict:
 
 def validate_body(body: str, baseline: str, subject: str = EXECUTIVE) -> None:
     from ...knowledge.links import body_links
-    if not isinstance(body, str) or not body.strip() or len(body) > min(16_000, len(baseline) + 2000):
-        raise ValueError('Candidate identity body exceeds its compact instruction budget')
+    if (not isinstance(body, str) or not body.strip()
+            or len(body) > min(IDENTITY_BODY_MAX, len(baseline) + IDENTITY_BODY_GROWTH)):
+        raise ValueError(BUDGET_ERROR)
     if body.lstrip().startswith('---'):
         raise ValueError('Candidate must contain an Article body without metadata')
     if set(body_links(body, subject + '.md')) != set(body_links(baseline, subject + '.md')):
@@ -670,4 +849,5 @@ def publish_validated() -> None:
 
 
 # Disk edits cannot attest a still-running process as the new implementation.
+_IMPORT_FILE_DIGESTS: dict[str, str] = {name: _file_digest(name) for name in revision.OPTIMIZATION}
 IMPLEMENTATION_AT_IMPORT = implementation_revision()

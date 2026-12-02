@@ -1,16 +1,10 @@
 ---
 type: tool
 title: computer.observe
-description: >-
-  Read a fresh image of one exact target without changing focus or placement. Required in
-  the current turn before answering about current window contents, people present, counts or
-  other visible state; earlier conversation and observations are historical. For what the
-  owner is looking at now, use target kind focused. For what just happened (the recent
-  past), use computer.replay. Optional region:{left,top,right,bottom} on the complete image
-  0-999 grid supplies native detail and bounded CPU OCR; read:false disables OCR.
-  read_mode:line reads an explicitly selected complete text row without detection (default
-  detect). Region images and text are read-only supplements; input coordinates always refer
-  to the complete image.
+description: Fresh image of one target without changing focus/placement (required
+  this turn for screen state). target:{kind:'focused'} sees active app (last app if
+  Obsidience focused); query never selects target. Optional region/read/read_mode
+  adds read-only detail/OCR.
 obsidience:
   binding: capability:computer.observe
   source: obsidience/harness/capabilities/computer/observe.py

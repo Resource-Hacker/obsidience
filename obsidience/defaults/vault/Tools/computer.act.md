@@ -1,10 +1,9 @@
 ---
 type: tool
 title: computer.act
-description: Deliver one requested click to the immediately observed application.
-  target is a short control label, at most 128 characters. This capability only clicks;
-  move or resize windows and panes with window.place. A delivered click verifies input,
-  not a change of application state or placement.
+description: Click one control in the immediately preceding computer.observe image
+  (0-999 point, consumed once). scope:'input' for 1 requested click; 'state' for <=8
+  observed workflow steps. Never replay delivered/uncertain clicks.
 obsidience:
   binding: capability:computer.act
   source: obsidience/harness/capabilities/computer/act.py

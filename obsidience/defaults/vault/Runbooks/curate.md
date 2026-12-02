@@ -19,7 +19,7 @@ obsidience:
 ---
 
 
-Curate maintains ordinary wiki Knowledge only. Agent branches and executable definitions belong to Heimdall.
+Curate maintains ordinary wiki Knowledge and checked-out Executive Preferences (`Agents/Executive/Preferences/`). Agent definitions (including `Agents/Executive/Executive.md`) and executable definitions belong to Heimdall.
 
 Current-event claims require fresh direct-source research requested by the owner.
 
@@ -53,23 +53,28 @@ Hindsight mental-model page. Use this procedure instead of the maintenance scan 
    Skip recommendations solely about Agent architecture, executable definitions
    or runtime maintenance; those belong to Heimdall. Do not invent an Executive
    directory or move such content into an unrelated wiki Article to bypass scope.
-   Accepted owner preferences live in Executive Preferences
-   (`Agents/Executive/Preferences`), an Agent branch outside this checkout: no
-   search or read here reaches it, so do not look for it. Page items that belong
-   there are not Curate recommendations.
+   Standing owner preferences from Hindsight mental models (such as
+   `owner-preferences`) are in Alexandria's checkout under
+   `Agents/Executive/Preferences/`. Route durable standing preferences into the
+   matching `Agents/Executive/Preferences/*.md` Article (always owner-reviewed;
+   never touch `Agents/Executive/Executive.md` or any other Agent definition).
    Search result refs are readable; links inside their snippets may be outside
    checkout. An unavailable linked path is not evidence that a new Article is
-   needed. File knowledge under its actual subject and purpose; do not create a
-   generic Observations folder or an Article per page item. Use an
-   existing incident Article only for useful dated history, and an existing
-   ordinary preference or configuration Article in the checkout for an
-   established standing requirement. A page with no useful ordinary-wiki
-   recommendation, including one whose durable items all belong in Executive
-   Preferences, finishes no change; say so in the summary.
+   needed. File knowledge under its actual subject folder (`Games/`, `Projects/`,
+   `Websites/`, `Agents/Executive/Preferences/`, etc.) and purpose; do not
+   create a generic Observations folder or an Article per page item, and never
+   dump unrelated updates into unrelated historical log files. Use an existing
+   incident or history Article only for matching dated history, and an existing
+   subject or preference Article in the checkout for an established standing
+   requirement. A page with no useful Knowledge or preference recommendation
+   finishes no change; say so in the summary.
 3. If the evidence warrants durable wiki content, stage at most three
    highest-value minimal `vault.propose` create/update recommendations in existing owned
-   Knowledge branches. Preserve useful prose, links, qualifiers and dates; omit
-   metadata. Cite the exact page `source_citation` in the body or reason; it is
+   Knowledge branches (preferring targeted `edits: [{"find": "...", "replace": "..."}]`
+   on existing Articles when making small updates, and setting safe documentary
+   metadata `description`, `tags`, `context_role`, `stale_after`, or `review_due`
+   only when grounded). Preserve useful prose, links, qualifiers and dates.
+   Cite the exact page `source_citation` in the body or reason; it is
    the only new Source citation allowed, and existing valid citations of the
    revised Article may remain. All such recommendations require Review, even in
    Auto-curate branches.
@@ -105,22 +110,31 @@ job summary is historical context, not an additional objective.
 2. If no unclaimed candidate exists, complete with the checked Article count
    and a clean no-change result. A disconnected-vault summary alone never
    activates Link.
-3. Select only the first ranked candidate and map its exact recommendation:
+3. Select up to three ranked candidates whose target `refs` are disjoint (skip
+   any later candidate whose `refs` overlap an earlier lead selected in this
+   run) and map each exact recommendation:
    - `Merge` → `Tasks/merge`;
    - `Link` → `Tasks/link`;
    - `Improve` → `Tasks/improve` for a broken reference, missing folder Article, elapsed `stale_after` or due evidence review;
    - `Archive` → `Tasks/archive` for explicit native `status: deprecated` or supersession.
-   Call `task.create` exactly once with:
-   `{"task":"<mapped exact Task ref>","params":{"candidate_key":"<exact key>","candidate_revision":"<exact revision>","candidate_refs":["<exact returned refs>"],"candidate_kind":"<kind>","candidate_signals":{<exact signals>}}}`.
-   Do not add an objective, acceptance test, Runbook, Agent, model, or title;
-   those belong to the accepted destination Task and its Runbook.
-4. Complete Curate after `task.create` returns `started` or `queued`. If it
-   returns `deferred` with reason `target_awaiting_review`, complete Curate with
-   an honest deferred/no-change result: the destination remains responsible for
-   its own review, and Curate owns no proposal. Never mark Curate `review` for a
-   destination's state, activate more than one Task in a single execution, or
-   perform the destination's work inside Curate. A queued activation is not a
-   completed repair; report any failed destination as blocked work.
+   For each selected lead, call `task.create` with its 1-based
+   `candidate_index`, for example:
+   `{"task":"<mapped exact Task ref>","params":{"candidate_index":1}}`.
+   The controller automatically fills `candidate_key`, `candidate_revision`,
+   `candidate_refs`, `candidate_kind`, and `candidate_signals` from the same-run
+   `vault.maintenance` snapshot—do not manually transcribe hex keys or
+   revisions. Do not add an objective, acceptance test, Runbook, Agent, model,
+   or title; those belong to the accepted destination Task and its Runbook.
+4. Complete Curate after the selected `task.create` calls (at most three
+   disjoint leads per daily scheduled run) return `started` or `queued`. If a
+   call returns `deferred` with reason `target_awaiting_review`, treat that
+   destination honestly without marking Curate `review`: the destination remains
+   responsible for its own review, and Curate owns no proposal. If all selected
+   leads are deferred, complete Curate with an honest deferred/no-change result.
+   Never mark Curate `review` for a destination's state, activate overlapping
+   leads or more than three leads in a single execution, or perform the
+   destination's work inside Curate. A queued activation is not a completed
+   repair; report any failed destination as blocked work.
 
 The Tool suppresses only an explicit completed no-change verdict for the same
 candidate revision in the existing execution ledger. Changed inputs become

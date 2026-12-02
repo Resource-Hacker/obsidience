@@ -392,6 +392,11 @@ async def run_adk_session(task, model, messages, allowed, ctx, agent_name, effor
             elif not continuation and not plugin.task_mode:
                 recalled = await turn_recall(ctx, query, emit=plugin.emit, run=run, evaluation=evaluation,
                                              context_text=messages[1]['content'] if len(messages) > 1 else '')
+                vault_brief = str(ctx.get('_vault_brief') or '')
+                if recalled.get('memories') and vault_brief:
+                    from ...knowledge.retrieval import deduplicate_memories_against_vault
+                    recalled = {**recalled, 'memories': deduplicate_memories_against_vault(
+                        recalled['memories'], [vault_brief])}
                 if memory := memory_message(recalled):
                     parts.append(sessions.part(memory, 'plugin:obsidience.memory', run=run))
             agent = LlmAgent(name=sessions.agent_id(session_id),

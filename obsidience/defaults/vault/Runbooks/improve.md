@@ -34,10 +34,15 @@ obsidience:
    it only with evidence of its intended target; otherwise report the gap.
 4. Preserve meaning, provenance, qualifiers, and useful links. Do not alter raw
    Source material or silently invent missing facts.
-5. Stage one complete `update` or `create` proposal with exact evidence in the
-   reason. Duplicate consolidation belongs to Merge, and a
-   missing relationship belongs to Link rather than this general editorial
-   procedure.
+5. Stage one complete `update` or `create` proposal via `vault.propose` with
+   exact evidence in the reason. For clean section updates on existing Articles,
+   prefer optional targeted `edits: [{"find": "...", "replace": "..."}]` on
+   `vault.propose` instead of rewriting long unchanged bodies (full `body`
+   remains available for creates or full rewrites; supply either `edits` or
+   `body`, not both). Set appropriate grounded OKF documentary metadata (`tags`,
+   `context_role`, `stale_after`, `review_due`) in `metadata` where useful.
+   Duplicate consolidation belongs to Merge, and a missing relationship belongs
+   to Link rather than this general editorial procedure.
 6. Finish with `review` when a proposal exists; otherwise complete with the
    exact scope checked and reason no safe improvement was available. Use
    `outcome: no_change` only after inspecting the exact candidate and confirming

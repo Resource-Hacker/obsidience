@@ -20,11 +20,11 @@ bounded structural maintenance leads.
   plus a bounded connectivity summary and at most eight ranked candidates.
   Each candidate's `recommended_task`, `candidate_key`, `candidate_revision`, `refs`, score, and
   signals form one inseparable result record.
-- Forward the exact candidate identity, revision, kind and signals when the
-  active Runbook authorizes a peer Task. Never recompute or guess these fields.
-  `unchanged_no_change_count` reports previously inspected unchanged leads,
-  not new repairs. Broken references and missing folder Articles route to Improve; explicit
-  elapsed native `stale_after` and review dates route to Audit; native
+- Forward the exact `candidate_index` (or exact candidate identity fields) when
+  the active Runbook authorizes a peer Task. Never recompute or guess these
+  fields. `unchanged_no_change_count` reports previously inspected unchanged
+  leads, not new repairs. Broken references, missing folder Articles, and
+  explicit elapsed native `stale_after` or review dates route to Improve; native
   `status: deprecated` and explicit supersession route to Archive. Each
   destination independently verifies its lead.
 - `missing_index` means the folder Article is absent. Existing folder Articles

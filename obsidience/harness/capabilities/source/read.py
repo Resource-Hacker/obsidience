@@ -22,12 +22,6 @@ def required_source(context: dict) -> dict | None:
         except ValueError as exc:
             raise SourceError(str(exc)) from exc
         return {"citation": source["citation"], "content_sha256": source["content_sha256"]}
-    if context.get("task") == "Tasks/link" and params.get("observation_source"):
-        from obsidience.harness.memory.hindsight import observation_source
-        evidence = observation_source(params["observation_source"])
-        if not evidence or evidence["endpoint_sha256"] != params.get("observation_source_sha256"):
-            raise SourceError("Link observation Source does not match its activation")
-        return {"citation": evidence["source_citation"], "content_sha256": evidence["endpoint_sha256"]}
     if context.get("task") != "Tasks/research/learn":
         return None
     return research_source_binding({**params, "event": context.get("event") or params.get("event")})

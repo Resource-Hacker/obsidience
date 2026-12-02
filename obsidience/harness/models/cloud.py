@@ -456,10 +456,15 @@ def _antigravity_reply(code: int, stdout: bytes, stderr: bytes) -> CloudReply:
             continue
         kind = event.get("event")
         if kind == "step_update":
-            step = event.get("step") if isinstance(event.get("step"), dict) else {}
+            step = (event.get("step_update") if isinstance(event.get("step_update"), dict)
+                    else event.get("step") if isinstance(event.get("step"), dict) else {})
             step_type = event.get("step_type") or step.get("step_type")
-            if step_type == "tool":
-                tools.append(str(event.get("tool") or event.get("name") or step.get("tool") or "tool"))
+            tool_name = event.get("tool") or event.get("name") or step.get("tool") or step.get("tool_name")
+            if step_type in {"tool", "tool_call", "tool_use", "function_call"} or tool_name:
+                tools.append(str(tool_name or step_type or "tool"))
+            if step.get("state") == "ERROR":
+                detail = step.get("error") or step.get("message") or "step_update error"
+                errors.append(str(detail)[:500])
         elif kind == "error":
             detail = event.get("error") if isinstance(event.get("error"), dict) else event
             errors.append(str(detail.get("message") or detail)[:500])
@@ -547,3 +552,19 @@ async def complete(provider: str, cli_model: str, system: str, prompt: str, sche
                                   effort=_resolved_effort(provider, cli_model, effort),
                                   generation_ms=round((time.monotonic() - started) * 1000))
     return reply
+
+
+async def session(model, system: str, prompt: str, schema: dict, effort: str = "medium", *,
+                  timeout_seconds: float | None = None) -> CloudReply:
+    """Run one bounded structured cloud session from a ModelSpec or `provider:model` id."""
+    if isinstance(model, str):
+        info = describe(model)
+        provider, cli_model = info["provider"], info["cli_model"]
+    else:
+        provider = getattr(model, "provider", "")
+        cli_model = getattr(model, "cli_model", "")
+        if provider not in PROVIDERS:
+            raise ValueError(f"not a cloud session model: {getattr(model, 'id', model)}")
+    deadline = SESSION_SECONDS if timeout_seconds is None else timeout_seconds
+    async with asyncio.timeout(deadline):
+        return await complete(provider, cli_model, system, prompt, schema, effort)

@@ -132,10 +132,15 @@ OPTIMIZER_MAX_TOKENS = 12_288
 # a genuine net gain on train (>= TRAIN_MARGIN passes above the baseline's rate
 # across the job) while achieving >= TRAIN_PASS_FLOOR on single-case train or
 # strict non-regressing improvement on multi-case train (2-3 training cases).
-# Controls must suffer zero per-case regression and stay above CONTROL_FLOOR.
+# Controls use relative non-regression plus a healthy floor: controls that passed
+# at baseline (>= HEALTHY_CONTROL_FLOOR) must stay >= max(CONTROL_FLOOR, baseline - 0.05),
+# and overall holdout mean must never drop below baseline or min(CONTROL_FLOOR, baseline).
 TRAIN_MARGIN = 2
 TRAIN_PASS_FLOOR = 0.80
 CONTROL_FLOOR = 0.75
+HEALTHY_CONTROL_FLOOR = 0.80
+HEALTHY_CONTROL_TOLERANCE = 0.05
+_FLOAT_EPS = 1e-9
 
 
 def _train_improved(before, after) -> bool:
@@ -185,16 +190,67 @@ def _case_passes(before, after) -> dict:
     return cases
 
 
-def _holdout_regressed(cases: dict) -> bool:
-    """Zero holdout regression: no held-out control may pass less often than baseline."""
-    held = [case['passed'] for case in cases.values() if case['split'] == 'holdout']
-    return not held or any(new < old for old, new in held)
+def _holdout_details(baseline, candidate) -> dict[str, dict]:
+    """Per-control baseline vs candidate pass rates and healthy-floor checks."""
+    counts: dict[str, dict] = {}
+    for side, rows in (('baseline', baseline), ('candidate', candidate)):
+        for row in rows:
+            if row.get('split') != 'holdout':
+                continue
+            entry = counts.setdefault(row['case_id'], {'baseline': [0, 0], 'candidate': [0, 0]})
+            entry[side][0] += int(bool(row.get('passed')))
+            entry[side][1] += 1
+    details: dict[str, dict] = {}
+    for case_id in sorted(counts):
+        b_pass, b_total = counts[case_id]['baseline']
+        c_pass, c_total = counts[case_id]['candidate']
+        b_rate = (b_pass / b_total) if b_total else 0.0
+        c_rate = (c_pass / c_total) if c_total else 0.0
+        healthy = b_total > 0 and b_rate + _FLOAT_EPS >= HEALTHY_CONTROL_FLOOR
+        required = max(CONTROL_FLOOR, b_rate - HEALTHY_CONTROL_TOLERANCE) if healthy else None
+        regressed = bool(healthy and c_total > 0 and c_rate + _FLOAT_EPS < required)
+        details[case_id] = {
+            'baseline_passed': b_pass,
+            'baseline_total': b_total,
+            'baseline_rate': round(b_rate, 4),
+            'candidate_passed': c_pass,
+            'candidate_total': c_total,
+            'candidate_rate': round(c_rate, 4),
+            'baseline_healthy': healthy,
+            'required_rate': round(required, 4) if required is not None else None,
+            'regressed': regressed,
+        }
+    return details
 
 
-def _controls_pass(candidate) -> bool:
-    """The candidate passes at least CONTROL_FLOOR of its control trials."""
-    held = [row['passed'] for row in candidate if row['split'] == 'holdout']
-    return bool(held) and sum(held) >= CONTROL_FLOOR * len(held)
+def _holdout_rates(baseline, candidate) -> tuple[float, float, int]:
+    """Overall holdout mean pass rate for baseline and candidate, plus candidate trial count."""
+    b_held = [bool(row['passed']) for row in baseline if row['split'] == 'holdout']
+    c_held = [bool(row['passed']) for row in candidate if row['split'] == 'holdout']
+    if not b_held or not c_held:
+        return 0.0, 0.0, 0
+    return sum(b_held) / len(b_held), sum(c_held) / len(c_held), len(c_held)
+
+
+def _holdout_regressed(holdout_details: dict[str, dict], baseline_rate: float, candidate_rate: float) -> bool:
+    """Reject if controls are missing, any healthy baseline control regressed, or overall holdout mean regressed."""
+    if not holdout_details:
+        return True
+    if any(item['regressed'] for item in holdout_details.values()):
+        return True
+    return candidate_rate + _FLOAT_EPS < baseline_rate
+
+
+def _controls_pass(baseline, candidate, holdout_details: dict[str, dict] | None = None) -> bool:
+    """Relative non-regression + healthy floor: never regress below baseline or a healthy control's floor."""
+    details = _holdout_details(baseline, candidate) if holdout_details is None else holdout_details
+    baseline_rate, candidate_rate, count = _holdout_rates(baseline, candidate)
+    if not count or not details:
+        return False
+    if any(item['regressed'] for item in details.values()):
+        return False
+    floor = min(CONTROL_FLOOR, baseline_rate)
+    return candidate_rate + _FLOAT_EPS >= baseline_rate and candidate_rate + _FLOAT_EPS >= floor
 
 
 class JobBudget:
@@ -703,9 +759,19 @@ def comparison(document, rows, seed_id, selected_id, search=None):
     result['baseline_train_passed'] = [sum(row['passed'] for row in trained), len(trained)]
     if result['verdict'] != 'incomplete':
         result['cases'] = _case_passes(baseline, candidate)
+        holdout_details = _holdout_details(baseline, candidate)
+        baseline_holdout, candidate_holdout, _ = _holdout_rates(baseline, candidate)
+        result['holdout_details'] = holdout_details
+        result['holdout_summary'] = {
+            'baseline_rate': round(baseline_holdout, 4),
+            'candidate_rate': round(candidate_holdout, 4),
+            'floor': round(min(CONTROL_FLOOR, baseline_holdout), 4),
+            'healthy_controls': sum(1 for item in holdout_details.values() if item['baseline_healthy']),
+            'broken_controls': sum(1 for item in holdout_details.values() if not item['baseline_healthy']),
+        }
         net_total_gain = sum(row['passed'] for row in candidate) > sum(row['passed'] for row in baseline)
-        result['verdict'] = ('regressed' if _holdout_regressed(result['cases']) else
-                             'passed' if (_controls_pass(candidate) and net_total_gain
+        result['verdict'] = ('regressed' if _holdout_regressed(holdout_details, baseline_holdout, candidate_holdout) else
+                             'passed' if (_controls_pass(baseline, candidate, holdout_details) and net_total_gain
                                           and _train_improved(
                                               trained, [row for row in candidate if row['split'] == 'train']))
                              else 'not_improved')

@@ -296,17 +296,34 @@ def publish(session) -> dict:
 
 
 async def refresh(conversation_id: str) -> dict | None:
-    stamp = _store_stamp(conversation_id)
-    if _view_stamps.get(conversation_id) == stamp and conversation_id in _views:
-        return _views[conversation_id]
-    session = await service().get_session(app_name=APP, user_id=user_id(conversation_id), session_id=conversation_id)
+    for _ in range(3):
+        stamp = _store_stamp(conversation_id)
+        if _view_stamps.get(conversation_id) == stamp and conversation_id in _views:
+            return _views[conversation_id]
+        session = await service().get_session(
+            app_name=APP, user_id=user_id(conversation_id), session_id=conversation_id
+        )
+        if _store_stamp(conversation_id) != stamp:
+            # A concurrent write or window rebase happened while get_session was
+            # reading; never publish or stamp a stale snapshot as current.
+            _view_stamps.pop(conversation_id, None)
+            continue
+        if session is None:
+            _views.pop(conversation_id, None)
+            _view_stamps.pop(conversation_id, None)
+            return None
+        published = publish(session)
+        _view_stamps[conversation_id] = stamp
+        return published
+    session = await service().get_session(
+        app_name=APP, user_id=user_id(conversation_id), session_id=conversation_id
+    )
     if session is None:
         _views.pop(conversation_id, None)
         _view_stamps.pop(conversation_id, None)
         return None
-    published = publish(session)
-    _view_stamps[conversation_id] = _store_stamp(conversation_id)
-    return published
+    _view_stamps.pop(conversation_id, None)
+    return publish(session)
 
 
 async def reconcile(conversation) -> None:
@@ -336,7 +353,10 @@ def prefill_messages(conversation_id: str, compiled: list[dict], text: str, *,
 
 def rebase_window(conversation_id: str) -> str | None:
     value = view(conversation_id)
-    return native_rebase_window(conversation_id, value['messages'] if value else None)
+    anchor = native_rebase_window(conversation_id, value['messages'] if value else None)
+    if anchor is not None:
+        _invalidate_view(conversation_id)
+    return anchor
 
 
 async def open_session(conversation_id: str, turn_id: str | None):

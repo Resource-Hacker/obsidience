@@ -1,9 +1,8 @@
 ---
 type: tool
 title: session.unlock
-description: Unlock the current desktop session through its native lock owner using
-  {}. Available even when the Shell scene is locked; no screenshot or password prerequisite.
-  Call once. After verified success, answer directly in text from the returned receipt.
+description: Unlock the active desktop session via native lock owner with {} (works
+  while locked; call once, confirm receipt).
 obsidience:
   binding: capability:session.unlock
   source: obsidience/harness/capabilities/session/unlock.py

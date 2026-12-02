@@ -163,18 +163,26 @@ describes the runtime.
 - **A knowledge graph you review.** Knowledge follows the
   [LLM-wiki pattern](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f):
   immutable Sources, an agent-maintained Open Knowledge Format v0.3 Markdown
-  wiki and its schema are plain files. Agents stage proposals; accepted changes
-  land through Review and a local Git audit trail, then flow into hybrid
-  retrieval and the graph.
+  wiki and its schema are plain files. Agents stage proposals (including safe
+  OKF v0.3 documentary metadata and targeted `find`/`replace` edits with
+  transparent non-overlapping 3-way rebase); accepted changes land through
+  atomic single or group Review and a local Git audit trail, then flow into
+  6-column weighted BM25 + dense score-aware hybrid and bidirectional 1-hop
+  graph retrieval.
 - **Specialist Agents and self-improvement.** Darwin researches and hands off
-  cited Sources, Alexandria curates and links Articles, and Heimdall checks
-  evidence, performs receipt-safe recovery and improves Agent or Runbook
-  instructions through Harness2 Audit (with local or signed-in Codex, Claude
-  Code or Antigravity cloud proposers while trials keep the local model). They
-  orbit the Executive in the graph.
+  cited Sources, Alexandria curates and links Articles (supporting both the
+  local model and optional single-shot tool-less cloud Knowledge synthesis via
+  signed-in Codex, Claude Code or Antigravity CLIs, always validated locally
+  and routed through Review), and Heimdall checks evidence, performs
+  receipt-safe self-healing recovery and improves Agent or Runbook
+  instructions through Harness2 Audit (with local or cloud proposers while
+  trials keep the local model). Delegatable specialist Tasks are explicitly
+  catalogued for the Executive, and specialists orbit the Executive in the graph.
 - **Hindsight memory.** Optional per-Agent memory banks hold facts, experiences
-  and consolidated observations with original dates. Recall is bounded, and
-  memory stays separate from accepted knowledge.
+  and consolidated observations with original dates. Recall is bounded and
+  deduplicated against Vault hits, mental-model updates and high-proof
+  consolidated observations feed owner-reviewed Curate handoffs, and memory
+  stays separate from accepted knowledge.
 - **Code graph.** An optional view over codebase-memory-mcp's index of a
   repository, with a Follow mode that zooms into a saved file and unfolds its
   symbols.

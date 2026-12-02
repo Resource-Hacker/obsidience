@@ -1,13 +1,8 @@
 ---
 type: tool
 title: application.launch
-description: Open a registered application with application:<registered identifier>.
-  To open a web page, video or YouTube search, use application:microsoft_edge and
-  url:<absolute HTTP/HTTPS URL>. This opens the URL even when the browser is already
-  running. Observe the page after dispatch. Opening is complete when the requested
-  page is visible; playing is complete when playback is visibly active. Finish with
-  task.complete verification when that requested outcome is established. Do not click
-  an already playing video or add playback to an open-only request.
+description: Open a registered app, or a URL in Edge (application:'microsoft_edge',
+  url:<http/https>). Observe page after dispatch and verify requested state via task.complete.
 obsidience:
   binding: capability:application.launch
   source: obsidience/harness/capabilities/application/launch.py

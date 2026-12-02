@@ -28,8 +28,16 @@ Harness2's preference for a final candidate is not acceptance. Publication still
 requires the existing repeated baseline/control comparison: a genuine net
 training gain (`TRAIN_MARGIN = 2` passes above baseline rate, with
 `TRAIN_PASS_FLOOR = 0.80` on single-case train or strict non-regressing net gain
-on multi-case train), zero per-case control regression with at least a 75%
-control pass floor, Tool-count check and applicable Executive latency check.
+on multi-case train), relative non-regression plus a healthy-control floor on
+held-out controls (controls healthy at baseline, `>= 80%`, must stay
+`>= max(75%, baseline - 5%)`, and overall holdout mean must never drop below
+`baseline` or `min(75%, baseline)`, so already-broken baseline controls do not
+block valid fixes), Tool-count check and applicable Executive latency check.
+Automatic suites pair the rejection with four accepted controls for high-volume
+Tasks and `min_controls = 2` for rare specialist Knowledge Tasks
+(`Tasks/merge`, `Tasks/improve`, `Tasks/archive`, `Tasks/link`). Case
+invalidation in `admission.py` is scoped to subject-relevant implementation
+files and dependency Articles plus the target instruction Article itself.
 Missing evidence and execution errors cannot become success. The incumbent
 instructions remain when no candidate qualifies.
 A stage whose one correction retry still returns an edit the validator refuses
@@ -65,11 +73,19 @@ model of each family when it runs (`fable` is Anthropic's most capable family),
 and `antigravity:<model>` for every model `agy models` lists for the Google AI
 Ultra login (such as `antigravity:gemini-4-neon` or effort-suffixed slugs), plus
 `antigravity:default` (the effort-adjusted default Gemini family).
-Only the Audit Task can select one. Then every proposal, composition and
-reflection session runs through that CLI with the same system text, input and
-JSON schema the local model receives; the output still passes the whole-unit
-mutation validator, and the selected model is part of the optimizer contract,
-so changing it invalidates prepared cases.
+In `GET/PATCH /api/tasks`, cloud session models may be selected on `Tasks/audit`
+and the 7 cloud-capable Knowledge and Research Tasks (`Tasks/curate`,
+`Tasks/ingest`, `Tasks/improve`, `Tasks/merge`, `Tasks/link`,
+`Tasks/research/question` and `Tasks/research/learn`). On `Tasks/audit`, every
+proposal, composition and reflection session runs through that CLI with the same
+system text, input and JSON schema the local model receives; the output still
+passes the whole-unit mutation validator, and the selected model is part of the
+optimizer contract, so changing it invalidates prepared cases. For Knowledge
+synthesis (`Tasks/curate` on `observations.memory.ready`, `Tasks/ingest`,
+`Tasks/improve`, `Tasks/merge`, `Tasks/link`), `knowledge/cloud_synthesis.py`
+uses the same tool-less `models/cloud.py` transport (strict JSON schema, zero
+local GPU contention, dry-run validation before staging and fail-closed fallback
+to local Gemma).
 
 Each session is one structured answer with no tools: `codex exec` with
 `--ignore-user-config`, a read-only sandbox, an empty working directory, shell,
@@ -81,7 +97,8 @@ a per-session `--max-budget-usd` estimate cap; or headless `agy` with
 `--disable-slash-commands`, a generated deny-all `--settings` file
 (`permissions.deny: ["*"]`, `allowNonWorkspaceAccess: false`),
 `OBSIDIENCE_SKIP_TURN_BRIDGE=1` (preventing completed-turn handoff recursion)
-and fail-closed rejection if any `tool` step appears in the stream. For Codex
+and fail-closed rejection if any `tool` step or `step_update` tool call appears
+in the stream (updated for `agy 1.5.21`). For Codex
 and Claude Code, Audit's reasoning maps none/low, medium, high to the same CLI
 levels and xhigh to `max`, the deepest level without delegation (Codex `ultra`
 adds sub-agent delegation, which a tool-less session cannot use); for

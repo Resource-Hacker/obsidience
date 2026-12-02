@@ -6,6 +6,7 @@ obsidience:
   model: auto
   reasoning_effort: medium
   runbook: '[[Runbooks/curate]]'
+  schedule: 0 4 * * *
   taxonomy_path: wiki/curate
   triggers:
   - observations.memory.ready

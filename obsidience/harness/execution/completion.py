@@ -385,6 +385,33 @@ def _screen_claim_error(summary: str, context: dict) -> str | None:
     return None
 
 
+# A granted camera.observe capability must be tried before claiming that
+# no active camera feed is available or that nobody can be seen.
+_CAMERA_INABILITY = re.compile(
+    r"\b(?:can(?:no|['’])?t|unable to|don['’]t have (?:access|a way) to)\s+"
+    r"(?:see|view|look (?:at|through)|check)\b[^.!?]{0,50}?"
+    r"\b(?:anyone|anybody|people|who(?:['’]s| is)|you|the room|in front of (?:me|the camera)|(?:the |my |your )?camera)\b"
+    r"|\b(?:don['’]t have|have no|without)\s+(?:an?\s+)?(?:active\s+)?(?:camera(?:\s+feed)?|video\s+feed|visual\s+(?:access|feed)|access to (?:the |a )?camera)\b"
+    r"|\b(?:the |my )?camera(?:\s+feed)?\s+is(?:\s+not|n['’]t)\s+(?:currently\s+)?(?:active|on|enabled|available|connected|turned on)\b"
+    r"|\b(?:turn|switch)\s+(?:the camera|it)\s+on\s+so\s+i\s+can\s+see\b",
+    re.I,
+)
+
+
+def _camera_inability_error(summary: str, context: dict) -> str | None:
+    """Reject a false camera-inability claim when this execution may call camera.observe and has not."""
+    if "camera.observe" not in context.get("_tool_receipt_articles", {}):
+        return None
+    if any(isinstance(item, dict) and item.get("tool") == "camera.observe"
+           for item in context.get("trace", [])):
+        return None
+    if _CAMERA_INABILITY.search(summary):
+        return ("camera.observe is available and active in this execution, so you can see through the room camera. "
+                "Do not say you cannot see anyone or lack a camera feed, and do not ask to turn it on: "
+                "call camera.observe with the owner's visual question as query now, then answer from that image.")
+    return None
+
+
 # A final reply that only promises a lookup ends the turn without doing it.
 _PROMISED_ACTION = re.compile(
     r"^\W*(?:ok(?:ay)?[,.]?\s+|sure[,.]?\s+|alright[,.]?\s+)?"
@@ -475,7 +502,8 @@ def public_claim_error(summary: str, context: dict) -> str | None:
         return "TV verification failed. State that the requested outcome could not be verified; do not report unqualified playback success."
     return (_unlock_claim_error(summary, context) or _effect_claim_error(summary, context)
             or _playback_claim_error(summary, context)
-            or _camera_turn_claim_error(summary, context) or _screen_claim_error(summary, context)
+            or _camera_turn_claim_error(summary, context) or _camera_inability_error(summary, context)
+            or _screen_claim_error(summary, context)
             or _promised_action_error(summary, context))
 
 

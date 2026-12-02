@@ -112,16 +112,24 @@ See [Realtime voice](modules/harness/voice.md) for how the speech path works.
   clock commands with zero model calls.
 - **A knowledge graph you review.** Immutable Sources, an agent-maintained Open
   Knowledge Format v0.3 Markdown wiki and its schema are plain files. Agents
-  stage proposals; accepted changes land through Review and a local Git audit
-  trail, then flow into hybrid retrieval and the graph.
+  stage proposals (with safe OKF v0.3 documentary metadata and targeted edits
+  that rebase transparently across non-overlapping changes); accepted changes
+  land through atomic single or group Review and a local Git audit trail, then
+  flow into weighted hybrid and bidirectional 1-hop graph retrieval.
 - **Specialist Agents and self-improvement.** Darwin researches and hands off
-  cited Sources, Alexandria curates and links Articles, and Heimdall checks
-  evidence, performs receipt-safe recovery and improves instructions via
-  Harness2 Audit (with local or signed-in Codex, Claude Code or Antigravity
-  cloud proposers). They orbit the Executive in the graph.
+  cited Sources, Alexandria curates and links Articles (on the local model or
+  optional single-shot tool-less cloud Knowledge synthesis via signed-in Codex,
+  Claude Code or Antigravity CLIs, always validated locally and gated by
+  Review), and Heimdall checks evidence, performs receipt-safe self-healing
+  recovery and improves instructions via Harness2 Audit (with local or cloud
+  proposers while trials keep the local model). Delegatable specialist Tasks
+  are explicitly catalogued for the Executive, and specialists orbit the
+  Executive in the graph.
 - **Hindsight memory.** Optional per-Agent memory banks hold facts, experiences
-  and consolidated observations with original dates, separate from accepted
-  knowledge.
+  and consolidated observations with original dates. Recall is bounded and
+  deduplicated against Vault hits, while mental-model updates and high-proof
+  consolidated observations feed owner-reviewed Curate handoffs, separate from
+  accepted knowledge.
 - **Code graph.** An optional view over `codebase-memory-mcp`'s index of a
   repository; Codex, Claude Code and Antigravity lookups light the exact files
   and symbols involved.

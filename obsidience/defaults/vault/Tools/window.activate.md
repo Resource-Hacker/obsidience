@@ -1,8 +1,7 @@
 ---
 type: tool
 title: window.activate
-description: Focus one exact current application or pane using target:{kind:application|pane,name:<exact
-  name>,surface?:<surface>}.
+description: Focus one current app or pane by target or handle.
 obsidience:
   binding: capability:window.activate
   source: obsidience/harness/capabilities/window/activate.py

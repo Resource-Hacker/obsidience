@@ -1,16 +1,9 @@
 ---
 type: tool
 title: computer.replay
-description: >-
-  Look back over the last seconds of the screens from their rolling replay buffers, for what
-  just happened, what was that or what did I miss. Pass query with the owner's question;
-  optional seconds (5-60, default 30) and surface. Returns labelled frames where the picture
-  changed, oldest first; pictures only, no audio. For what is on screen now use
-  computer.observe. Optional region:{left,top,right,bottom} on the selected screen 0-999
-  grid requires surface, preserves native details before overview scaling and reads bounded
-  OCR only at the frozen endpoint; read:false disables OCR. read_mode:line reads a selected
-  complete text row without detection (default detect). Temporal regions remain timestamped
-  historical evidence with no input authority.
+description: Rolling screen replay (last 5-60s, default 30s) for what just happened;
+  returns oldest-first change frames (no audio). Optional region requires surface
+  (final-frame OCR only).
 obsidience:
   binding: capability:computer.replay
   source: obsidience/harness/capabilities/computer/replay.py

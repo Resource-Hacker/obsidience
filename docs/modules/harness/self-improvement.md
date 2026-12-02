@@ -19,7 +19,7 @@ behind this integration.
 ```mermaid
 flowchart LR
     F["Rejected or failed Run<br/>(receipt-attested)"] --> CASE["Private case:<br/>captured decision inputs"]
-    CASE --> SUITE["Suite: 5 cases × 5 repetitions<br/>1 rejection + 4 accepted controls"]
+    CASE --> SUITE["Suite: 1 rejection + 4 controls<br/>(min 2 rare Tasks) × 5 reps"]
     SUITE --> H2["Harness2 step<br/>baseline → general → task-specific → composed"]
     H2 --> TRIAL["ADK trials<br/>isolated, no effects"]
     TRIAL --> CMP{"Independent<br/>baseline/candidate<br/>comparison"}
@@ -29,8 +29,14 @@ flowchart LR
 
 - **Cases.** Bounded decision inputs are captured after the actual receipt
   commits. Cases are private evaluation Sources with exact receipt-attested
-  inputs; they are never a full replay. A run that ended in a Tool-contract dead
-  end is recorded as an implementation finding and admits no job.
+  inputs; they are never a full replay. Automatic suites pair the rejection with
+  four accepted controls for high-volume Tasks or `min_controls = 2` for rare
+  specialist Knowledge Tasks (`Tasks/merge`, `Tasks/improve`, `Tasks/archive`,
+  `Tasks/link`). Case invalidation in `admission.py` is scoped to
+  subject-relevant implementation files and dependency Articles (plus the target
+  instruction Article itself), rather than invalidating on unrelated files or
+  Tool/Skill Articles. A run that ended in a Tool-contract dead end is recorded
+  as an implementation finding and admits no job.
 - **One step, one worker.** The default performs one sequential refinement
   step: baseline, a general candidate, a task-specific candidate, then a
   composed candidate. The existing model owner handles every local proposal and
@@ -61,11 +67,12 @@ candidate receives independent, full baseline/candidate measurements:
   `TRAIN_PASS_FLOOR = 0.80` pass rate on single-case train (or strict
   non-regressing multi-case net gain with at least 50% overall pass rate or an
   improved case reaching 80%);
-- no held-out control may regress below its baseline pass count, nor average
-  over half a Tool call more on passing control trials;
-- because controls the baseline mostly fails cannot show a regression, the
-  candidate must itself pass at least three quarters (`0.75`) of the control
-  trials;
+- held-out controls use relative non-regression plus a healthy-control floor:
+  every control healthy at baseline (`>= 80%`) must stay
+  `>= max(75%, baseline - 5%)`, overall holdout mean must never drop below
+  `baseline` or `min(75%, baseline)` (so already-broken baseline controls do not
+  block valid fixes), and no passing control may average over half a Tool call
+  more;
 - for the Executive at reasoning `none`, a latency bound applies.
 
 Missing evidence and execution errors never become success; the incumbent

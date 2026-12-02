@@ -37,11 +37,19 @@ def _clock_command(text):
 _LIGHT_DIM_LEVEL = 25
 _LIGHT_BRIGHTEN_LEVEL = 100
 _LIGHT_COLORS = (
+    ('warm', 'warm'),
+    ('extra warm', 'extra warm'),
+    ('warmest', 'warmest'),
+    ('cozy', 'cozy'),
+    ('candle', 'candle'),
+    ('candlelight', 'candlelight'),
     ('warm white', 'warm white'),
     ('soft white', 'warm white'),
+    ('neutral', 'neutral white'),
     ('neutral white', 'neutral white'),
     ('white', 'neutral white'),
     ('daylight', '5500K'),
+    ('cool', 'cool white'),
     ('cool white', 'cool white'),
     ('amber', 'amber'),
     ('red', 'red'),
@@ -77,22 +85,22 @@ def _light_intents(names):
         'intents': {
             'LightPower': {'data': [{'sentences': [
                 '[please] {target} {state} [please]',
-                '[please] (turn|switch) {state} {target} [please]',
-                '[please] (turn|switch) {target} {state} [please]',
+                '[(can|could) you] [please] (turn|switch) {state} {target} [please]',
+                '[(can|could) you] [please] (turn|switch) {target} {state} [please]',
             ]}]},
             'LightBrightness': {'data': [{'sentences': [
-                '[please] (set|turn|dim|brighten) {target} [brightness] (to|at) {brightness} percent [please]',
-                '[please] set [the] brightness (of|on) {target} to {brightness} percent [please]',
+                '[(can|could) you] [please] (set|turn|dim|brighten) {target} [brightness] (to|at) {brightness} percent [please]',
+                '[(can|could) you] [please] set [the] brightness (of|on) {target} to {brightness} percent [please]',
                 '[please] {target} [to|at] {brightness} percent [brightness] [please]',
             ]}]},
             'LightDim': {'data': [{'sentences': [
-                '[please] dim {target} [please]',
+                '[(can|could) you] [please] dim {target} [please]',
             ]}]},
             'LightBrighten': {'data': [{'sentences': [
-                '[please] brighten {target} [please]',
+                '[(can|could) you] [please] brighten {target} [please]',
             ]}]},
             'LightColor': {'data': [{'sentences': [
-                '[please] (set|turn|change|make) {target} [to] {color} [please]',
+                '[(can|could) you] [please] (set|turn|change|make) {target} [to] {color} [please]',
                 '[please] {target} [to] {color} [please]',
             ]}]},
         },

@@ -2,7 +2,7 @@
 type: tool
 title: vault.propose
 description: Stage an accepted-scope Article revision with target, action:create|update|archive,
-  and applicable title/body/reason/metadata.
+  and applicable title/body (or edits on update)/reason/metadata.
 obsidience:
   binding: capability:vault.propose
   source: obsidience/harness/capabilities/vault/propose.py

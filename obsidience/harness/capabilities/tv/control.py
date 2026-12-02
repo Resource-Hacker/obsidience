@@ -1080,6 +1080,8 @@ def reflex_summary(args, result):
                 'mute': 'mute', 'unmute': 'unmute'}.get(action, 'volume change')
         return f'The TV {what} could not be verified.'
     if action in ('on', 'off'):
+        if action == 'on' and result.get('stream_shown') is False:
+            return 'TV turned on, but Obsidience TV could not be opened.'
         return f'TV turned {action}.'
     unchanged = result.get('effect_applied') is False
     if action == 'pause':
@@ -1245,6 +1247,35 @@ def _voice_follows(row, previous, state):
     if now is not None and (was == 'off') != (now == 'off'):
         threading.Thread(target=_voice_client, args=(row, None, 'STOP' if now == 'off' else 'START'),
                          daemon=True).start()
+
+
+def _show_default_tv(row, cancel, context, power):
+    """Point an awake TV at the default Obsidience TV stream (idle player shows the Executive).
+
+    Switches the PC TV compositor back to `player` if it was left on `android`, opens Moonlight
+    into the paired `Obsidience TV` app when not already unobstructed in front, and starts the
+    TV's Snapcast voice client only once the screen is verified on (opening Oboe while
+    screen_state=off doubles the Fire TV AudioTrack buffer). Best effort so a verified power-on
+    is never reported as a failed power command if Moonlight or Sunshine is unavailable.
+    """
+    effect = False
+    try:
+        if _pc_source() != 'player':
+            _stop_pc(_android)
+            if _show('player') == 'player':
+                effect = True
+        shown = _show_stream(row, cancel, context)
+        effect = effect or shown
+        if not shown:
+            _voice_client(row, cancel, 'START')
+        context['_tv_effect_uncertain'] = False
+        return {'route': 'pc', 'source': 'player', 'stream_shown': True,
+                'tv': _state(row, cancel, power)}, effect
+    except (OSError, ValueError) as error:
+        _agent.log.info('Default Obsidience TV stream skipped on power-on: %s', error)
+        context['_tv_effect_uncertain'] = False
+        _voice_client(row, cancel, 'START')
+        return {'stream_shown': False, 'stream_warning': str(error)}, effect
 
 
 def _pc_opened(row, cancel, context, action, link, title, effect, power, extra, run=None):
@@ -2346,10 +2377,12 @@ def _execute(args, context):
                         'correction_allowed': True, 'failure': 'TV notices need the Obsidience TV agent, which is not connected.'}
             return {'status': 'completed', 'delivery': 'verified', 'action': action, 'effect_applied': True,
                     'shown_ms': reply['shown_ms'], 'screen': _screen(state)}
+        ended_screensaver = False
         if state['wakefulness'] == 'Dreaming' and action not in ('observe', 'off'):
             # Seen on this TV: an app launched behind the screensaver stays frozen
             # on its splash. Wake ends the screensaver; it changes no content.
             state = _end_screensaver(row, cancel)
+            ended_screensaver = True
         elif (opening or action == 'launch') and pc is None and state != {'wakefulness': 'Awake', 'display': 'ON'}:
             # An app started behind a sleeping screen does not finish launching: the first open after
             # the TV had been off ran `am start -W` out to its 8 s ADB deadline (2026-10-19).
@@ -2383,14 +2416,23 @@ def _execute(args, context):
                 _remember_power(state)
                 if action == 'off':
                     _stop_pc_player()
-                _voice_client(row, cancel, 'START' if action == 'on' else 'STOP')
+                    _voice_client(row, cancel, 'STOP')
+                    return {'status': 'completed', 'delivery': 'verified', 'action': action,
+                            'power': state, 'effect_applied': woke,
+                            **({'woke': 'wake-on-lan from network standby'} if woke else {})}
+                attempted.add(token)
+                default_view, default_effect = _show_default_tv(row, cancel, context, state)
+                applied = woke or ended_screensaver or default_effect
                 return {'status': 'completed', 'delivery': 'verified', 'action': action,
-                        'power': state, 'effect_applied': woke,
-                        **({'woke': 'wake-on-lan from network standby'} if woke else {})}
+                        'power': state, 'effect_applied': applied,
+                        **({'must_not_replay': True} if applied else {}),
+                        **({'woke': 'wake-on-lan from network standby'} if woke else {}),
+                        **default_view}
             # The television's Snapcast client goes with the screen (_voice_follows): stopped ahead
             # of the sleep key, so the answer to this very command is not sent by way of a set that
-            # is off. Braces keep both commands behind the identity guard.
-            command = ('{ input keyevent KEYCODE_WAKEUP; ' + VOICE_CLIENT.format('START') + '; }' if action == 'on'
+            # is off. On wake, START_SERVICE waits until readback confirms the screen is on so Fire OS
+            # does not open Oboe in screen-off deep-buffer mode. Braces keep commands behind the guard.
+            command = ('input keyevent KEYCODE_WAKEUP' if action == 'on'
                        else '{ ' + VOICE_CLIENT.format('STOP') + '; input keyevent KEYCODE_SLEEP; }')
         elif action == 'launch':
             package = row['apps'][args['app']]
@@ -2490,8 +2532,12 @@ def _execute(args, context):
                     _remember_power(state)
                     if action == 'off':
                         _stop_pc_player()
+                        return {'status': 'completed', 'delivery': 'verified', 'action': action,
+                                'power': state, 'effect_applied': True, 'must_not_replay': True}
+                    default_view, _ = _show_default_tv(row, cancel, context, state)
                     return {'status': 'completed', 'delivery': 'verified', 'action': action,
-                            'power': state, 'effect_applied': True, 'must_not_replay': True}
+                            'power': state, 'effect_applied': True, 'must_not_replay': True,
+                            **default_view}
                 if time.monotonic() >= deadline:
                     raise ValueError('TV did not report the requested display state')
                 _wait(cancel, .15)

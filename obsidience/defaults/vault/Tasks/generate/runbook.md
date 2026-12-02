@@ -6,7 +6,6 @@ obsidience:
   model: auto
   triggers:
   - task.assigned
-  - task.create
   reasoning_effort: high
   runbook: '[[Runbooks/create-a-runbook]]'
 ---

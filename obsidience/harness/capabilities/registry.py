@@ -55,10 +55,10 @@ DESCRIPTIONS = MappingProxyType({
     "source.ingest": "Preserve external evidence as immutable Source using content, source_ref, source_type, media_type and optional captured_at.",
     "source.read": "Read immutable Source by exact source ID/citation, or up to ten sources; offset and limit continue bounded text.",
     "task.complete": "Finish with status (completed|failed|review) and summary; plain text finishes ordinary answers.",
-    "task.create": "Activate one accepted Task with task and bounded params.",
+    "task.create": "Activate one accepted specialist Task with task and bounded params (callable refs: Tasks/research/question, Tasks/research/learn, Tasks/improve, Tasks/link, Tasks/merge, Tasks/archive; wait_for_result for Question/Learn only). For vault.maintenance candidates, pass params.candidate_index (1-based) or params.candidate_key.",
     "vault.list": "List readable Articles in the executing Agent's graph.",
     "vault.maintenance": "Inspect accessible Knowledge for bounded maintenance candidates.",
-    "vault.propose": "Stage an accepted-scope Article revision with target, action:create|update|archive, and applicable title/body/reason/metadata.",
+    "vault.propose": "Stage an accepted-scope Article revision with target, action:create|update|archive, and applicable title/body (or edits on update)/reason/metadata.",
     "vault.read": "Read an exact accessible Article using ref, or up to ten refs.",
     "vault.search": "Search only the executing Agent's owned and checked-out graph.",
     "vault.validate": "Run deterministic validation of Article formats and load-bearing references.",
@@ -222,6 +222,13 @@ def argument_schemas() -> dict[str, dict]:
     # An update body once carried only its new section and replaced the whole Article.
     proposal_body = ("The complete Article body, never only the new or changed part. An update replaces "
                      "the entire current body: keep every section you are not changing.")
+    proposal_edits = {
+        **array(obj({
+            "find": {**text(96000), "description": "Exact unique substring in the current Article body to replace."},
+            "replace": {**text(96000, empty=True), "description": "Replacement text (empty string deletes the matched text)."},
+        }, ("find", "replace")), 64, 1),
+        "description": "Targeted exact find/replace edits for action:update instead of rewriting the full body.",
+    }
     schemas = {
         "application.launch": obj({"application": {"type":"string","enum":sorted(APPLICATIONS)},
             "url":text(2000)},("application",)),
@@ -274,6 +281,9 @@ def argument_schemas() -> dict[str, dict]:
             obj({"target":text(512),"action":{"enum":["create","update"]},
                 "title":text(300),"body":{**text(96000),"description":proposal_body},"reason":text(400,empty=True),
                 "metadata":{"type":"object","additionalProperties":True}},("target","body")),
+            obj({"target":text(512),"action":{"const":"update"},
+                "title":text(300),"edits":proposal_edits,"reason":text(400,empty=True),
+                "metadata":{"type":"object","additionalProperties":True}},("target","action","edits")),
             obj({"target":text(512),"action":{"const":"archive"},"title":text(300),
                 "body":{**text(96000,empty=True),"description":proposal_body},"reason":text(400,empty=True),
                 "metadata":{"type":"object","additionalProperties":True}},("target","action")),
@@ -325,8 +335,19 @@ def argument_schemas() -> dict[str, dict]:
                      "saturation": {"type": "number", "minimum": 0, "maximum": 100}}, ("mode", "hue", "saturation")),
             ]},
         }, ("target",)), "minProperties": 2},
-        "task.create":obj({"task":text(512),"params":{"type":"object","additionalProperties":True,"maxProperties":8},
-            "wait_for_result":{"type":"boolean"},"await_publication":{"type":"boolean"}},("task",)),
+        "task.create":obj({
+            "task":{**text(512), "description": "Accepted Task ref (Tasks/research/question, Tasks/research/learn, Tasks/improve, Tasks/link, Tasks/merge, Tasks/archive)."},
+            "params":{"type":"object","additionalProperties":True,"maxProperties":8,
+                "properties":{
+                    "candidate_index":{"type":"integer","minimum":1,
+                        "description":"1-based index into this run's vault.maintenance candidates (controller populates all candidate fields)."},
+                    "candidate_key":{**text(64),
+                        "description":"Exact candidate_key or unique >=8-char hex prefix from this run's vault.maintenance candidates."},
+                },
+                "description":"Bounded task arguments (<=8 fields). Maintenance Tasks accept candidate_index or candidate_key; research Tasks accept question/request or topic."},
+            "wait_for_result":{"type":"boolean","description":"Wait for result and resume turn (Tasks/research/question or Tasks/research/learn only)."},
+            "await_publication":{"type":"boolean","description":"With wait_for_result: wait until research publication completes."},
+        },("task",)),
         "task.complete":obj({"status":{"enum":["completed","failed","review"]},
             "summary":text(2000,empty=True),
             "outcome":{"enum":["changed","no_change",""],
@@ -394,16 +415,20 @@ def tool_parameters(name: str, *, completion_no_change: bool = False, completion
         # it once run_id is written, and every attempt needs a fresh plan.
         args = args["anyOf"][0 if any("component" not in row for row in repair_rows) else 1]
     if name == "vault.propose" and proposal_mode == "link":
-        args = args["anyOf"][0]
-        args["properties"]["action"] = {"const": "update"}
-        args["required"].append("action")
-        args["properties"].pop("metadata", None)
+        body_branch, edits_branch = args["anyOf"][0], args["anyOf"][1]
+        body_branch["properties"]["action"] = {"const": "update"}
+        body_branch["required"].append("action")
+        body_branch["properties"].pop("metadata", None)
+        edits_branch["properties"].pop("metadata", None)
+        args = {"anyOf": [body_branch, edits_branch]}
     elif name == "vault.propose" and proposal_mode == "ingest":
         # General Inbox ingestion authors Knowledge. Retirement belongs to
         # Archive; documentary metadata is compiled by the publication owner.
-        args = args["anyOf"][0]
-        args["required"].append("action")
-        args["properties"].pop("metadata", None)
+        body_branch, edits_branch = args["anyOf"][0], args["anyOf"][1]
+        body_branch["required"].append("action")
+        body_branch["properties"].pop("metadata", None)
+        edits_branch["properties"].pop("metadata", None)
+        args = {"anyOf": [body_branch, edits_branch]}
     if name == "task.complete" and completion_blocked:
         args["properties"]["status"] = {"const": "failed"}
         args["required"] = list(dict.fromkeys([*args["required"], "status"]))

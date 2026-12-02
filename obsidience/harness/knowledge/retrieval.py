@@ -8,13 +8,14 @@ Edges dispatch; retrieval only supplies context and may nominate a Task.
 
 from __future__ import annotations
 
+import math
 import time
 import re
 from datetime import datetime, timezone
 
 from ..config import CONFIG
 from .format import ARTICLE_TYPES, lifecycle_metadata
-from .index import INDEX, embedding_chunks
+from .index import INDEX, embedding_chunks, section_heading_at
 from .vault import SOURCE_DIRS, SYSTEM_DIRS, Note, Resolver, iter_notes, load_note
 
 RRF_ORIGINAL_WEIGHT = 2.0
@@ -33,6 +34,33 @@ FAST_CONTEXT_MIN_BM25 = 0.1
 FAST_CONTEXT_LEXICAL_RATIO = 0.5
 PREWARM_QUERY = "Obsidience activation knowledge"
 
+# Bounded additive authority/freshness priors (max total ~0.12 so they break
+# ties and elevate authoritative/verified/central/recent Articles without ever
+# overriding a strong semantic relevance gap).
+_CONTEXT_ROLE_BOOST: dict[str, float] = {
+    "constraint": 0.045,
+    "decision": 0.040,
+    "reference": 0.020,
+    "inventory": 0.015,
+    "working": 0.0,
+}
+_VERIFIED_BOOST = 0.025
+_CENTRALITY_MAX_BOOST = 0.030
+_CENTRALITY_SCALE = 0.010
+_RECENCY_MAX_BOOST = 0.020
+_RECENCY_HALF_LIFE_DAYS = 30.0
+
+_PASSAGE_STOPWORDS = frozenset({
+    "the", "this", "that", "with", "from", "what", "which", "please", "about", "would", "could",
+})
+_DEDUP_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "been", "being", "by", "for", "from",
+    "had", "has", "have", "in", "into", "is", "it", "its", "of", "on", "or",
+    "that", "the", "their", "this", "to", "was", "were", "with",
+})
+_MD_HEADING_LINE = re.compile(r"^\s*#{1,6}\s+\S")
+_MD_FENCE_LINE = re.compile(r"^\s*(`{3,}|~{3,})")
+
 # ---------- fusion ----------
 
 def rrf_fuse(lanes: list[tuple[float, list[tuple]]], k: int | None = None) -> list[str]:
@@ -45,6 +73,106 @@ def rrf_fuse(lanes: list[tuple[float, list[tuple]]], k: int | None = None) -> li
     return [r for r, _ in sorted(scores.items(), key=lambda kv: -kv[1])]
 
 
+def _is_verified(meta: dict) -> bool:
+    verified = meta.get("verified")
+    if isinstance(verified, dict):
+        return bool(verified.get("by"))
+    if isinstance(verified, list):
+        return any(isinstance(item, dict) and item.get("by") for item in verified)
+    return bool(verified)
+
+
+def _inbound_link_graph(notes: list[Note], res: Resolver) -> tuple[dict[str, set[str]], dict[str, int]]:
+    """Compute inbound backlink adjacency and unique inbound link counts once."""
+    backlinks: dict[str, set[str]] = {}
+    inbound_counts: dict[str, int] = {}
+    for note in notes:
+        seen_targets: set[str] = set()
+        for raw in note.links:
+            target = res.resolve(raw)
+            if target and target.ref != note.ref and target.ref not in seen_targets:
+                seen_targets.add(target.ref)
+                backlinks.setdefault(target.ref, set()).add(note.ref)
+                inbound_counts[target.ref] = inbound_counts.get(target.ref, 0) + 1
+    return backlinks, inbound_counts
+
+
+def hybrid_fuse(
+    lexical: list[tuple],
+    dense: list[tuple],
+    *,
+    weight: float = RRF_ORIGINAL_WEIGHT,
+    k: int | None = None,
+    notes_by_ref: dict[str, Note] | None = None,
+    inbound_counts: dict[str, int] | None = None,
+    now: datetime | None = None,
+) -> list[tuple[str, float]]:
+    """Score-aware hybrid fusion: normalized cosine + normalized BM25 + RRF consensus + bounded priors."""
+    if not lexical and not dense:
+        return []
+    rrf_k = k or CONFIG.rrf_k
+    lexical_scores: dict[str, float] = {}
+    dense_scores: dict[str, float] = {}
+    rrf_scores: dict[str, float] = {}
+
+    for rank, hit in enumerate(lexical):
+        ref = hit[0]
+        score = max(0.0, float(hit[1]))
+        lexical_scores[ref] = max(lexical_scores.get(ref, 0.0), score)
+        rrf_scores[ref] = rrf_scores.get(ref, 0.0) + weight / (rrf_k + rank + 1)
+
+    for rank, hit in enumerate(dense):
+        ref = hit[0]
+        score = max(0.0, min(1.0, float(hit[1])))
+        dense_scores[ref] = max(dense_scores.get(ref, 0.0), score)
+        rrf_scores[ref] = rrf_scores.get(ref, 0.0) + weight / (rrf_k + rank + 1)
+
+    max_bm25 = max(lexical_scores.values(), default=0.0)
+    max_cos = max(dense_scores.values(), default=0.0)
+    active_lanes = int(bool(lexical)) + int(bool(dense))
+    max_rrf = active_lanes * (weight / (rrf_k + 1))
+    now_ts = (now or datetime.now(timezone.utc)).timestamp()
+
+    fused: list[tuple[str, float]] = []
+    for ref in lexical_scores.keys() | dense_scores.keys():
+        cos = dense_scores.get(ref, 0.0)
+        dense_norm = (0.6 * cos + 0.4 * (cos / max_cos)) if (cos > 0.0 and max_cos > 0.0) else 0.0
+        bm25 = lexical_scores.get(ref, 0.0)
+        bm25_norm = (
+            (bm25 / max_bm25) * (bm25 / (bm25 + 0.5))
+            if (bm25 > 0.0 and max_bm25 > 0.0)
+            else 0.0
+        )
+        rrf_norm = (rrf_scores.get(ref, 0.0) / max_rrf) if max_rrf > 0.0 else 0.0
+
+        if dense and lexical:
+            base = 0.50 * dense_norm + 0.30 * bm25_norm + 0.20 * rrf_norm
+        elif dense:
+            base = 0.80 * dense_norm + 0.20 * rrf_norm
+        else:
+            base = 0.70 * bm25_norm + 0.30 * rrf_norm
+
+        boost = 0.0
+        note = notes_by_ref.get(ref) if notes_by_ref is not None else None
+        if note is not None:
+            role = str(note.meta.get("context_role") or "").strip().lower()
+            boost += _CONTEXT_ROLE_BOOST.get(role, 0.0)
+            if _is_verified(note.meta):
+                boost += _VERIFIED_BOOST
+            if note.mtime and note.mtime > 0:
+                age_days = max(0.0, (now_ts - note.mtime) / 86400.0)
+                boost += _RECENCY_MAX_BOOST / (1.0 + age_days / _RECENCY_HALF_LIFE_DAYS)
+        if inbound_counts:
+            inbound = inbound_counts.get(ref, 0)
+            if inbound > 0:
+                boost += min(_CENTRALITY_MAX_BOOST, _CENTRALITY_SCALE * math.log1p(inbound))
+
+        fused.append((ref, base + boost))
+
+    fused.sort(key=lambda item: (-item[1], item[0]))
+    return fused
+
+
 def _lanes_for(
     query: str,
     weight: float,
@@ -53,12 +181,13 @@ def _lanes_for(
     *,
     eligible_refs: set[str] | None = None,
     relevant_only: bool = False,
+    all_scores: dict[str, float] | None = None,
 ) -> list[tuple[float, list[tuple]]]:
     """Lexical (ref, bm25) and dense (ref, best chunk cosine, best chunk) lanes."""
     filters = {"eligible_refs": eligible_refs} if eligible_refs is not None else {}
     lexical = INDEX.fts(query, k, kind, **filters)
     best_chunks: dict[str, int] = {}
-    dense = INDEX.vector(query, k, kind, **filters, best_chunks=best_chunks)
+    dense = INDEX.vector(query, k, kind, **filters, best_chunks=best_chunks, all_scores=all_scores)
     if relevant_only:
         dense = [hit for hit in dense
                  if hit[1] >= FAST_CONTEXT_MIN_SIMILARITY and not _folder_index(hit[0])]
@@ -121,34 +250,116 @@ def _matches_search_scope(note: Note, scope: dict, now: datetime) -> bool:
     return True
 
 
-def search(query: str, k: int | None = None, *, scope: dict | None = None,
-           snapshot: list[Note] | None = None, allowed_refs: set[str] | None = None) -> list[dict]:
-    """Fast interactive search: lexical+dense weighted RRF, with no model pass."""
-    k = k or CONFIG.search_k
+def search(
+    query: str,
+    k: int | None = None,
+    *,
+    scope: dict | None = None,
+    snapshot: list[Note] | None = None,
+    allowed_refs: set[str] | None = None,
+    limit: int | None = None,
+) -> list[dict]:
+    """Fast interactive search: score-aware hybrid fusion + authority/freshness priors."""
+    result_limit = 12 if limit is None else max(1, limit)
+    k = max(k or CONFIG.search_k, result_limit)
+    now = datetime.now(timezone.utc)
+    all_notes = snapshot if snapshot is not None else iter_notes()
+    notes_by_ref = {note.ref: note for note in all_notes}
+    _backlinks, inbound_counts = _inbound_link_graph(all_notes, Resolver(all_notes))
     if scope is None and allowed_refs is None:
         lanes = _lanes_for(query, RRF_ORIGINAL_WEIGHT, k)
         accepted = None
     else:
         scope = normalize_search_scope(scope or {})
-        now = datetime.now(timezone.utc)
         # A batch reuses one fresh accepted-Article snapshot, never a persistent
         # policy cache. Time-based freshness is still evaluated for each query.
-        accepted = {note.ref: note for note in (snapshot if snapshot is not None else iter_notes())
-                    if _matches_search_scope(note, scope, now)
-                    and (allowed_refs is None or note.ref in allowed_refs)}
+        accepted = {
+            note.ref: note for note in all_notes
+            if _matches_search_scope(note, scope, now)
+            and (allowed_refs is None or note.ref in allowed_refs)
+        }
         if not accepted:
             return []
         lanes = _lanes_for(query, RRF_ORIGINAL_WEIGHT, k, scope.get("kind"),
                            eligible_refs=set(accepted))
-    ranked = rrf_fuse(lanes)[:k]
+    lexical, dense = lanes[0][1], lanes[1][1]
+    ranked = hybrid_fuse(
+        lexical,
+        dense,
+        weight=RRF_ORIGINAL_WEIGHT,
+        notes_by_ref=accepted if accepted is not None else notes_by_ref,
+        inbound_counts=inbound_counts,
+        now=now,
+    )[:k]
     best_chunks = _best_chunks(lanes)
     out = []
-    for ref in ranked[:12]:
-        note = accepted.get(ref) if accepted is not None else load_note(ref + ".md")
+    for ref, score in ranked[:result_limit]:
+        note = accepted.get(ref) if accepted is not None else (notes_by_ref.get(ref) or load_note(ref + ".md"))
         if note:
-            out.append({"ref": ref, "title": note.title, "kind": note.kind,
-                        "snippet": note.body[slice(*hit_passage(note.body, query, best_chunks.get(ref), 280))]})
+            span = hit_passage(note.body, query, best_chunks.get(ref), 280)
+            snippet = note.body[slice(*span)]
+            if span[0] > 0 and snippet and not _MD_HEADING_LINE.match(snippet):
+                headings = section_heading_at(note.body, span[0])
+                if headings:
+                    prefix = f"[{' > '.join(headings[-2:])}] "
+                    if len(prefix) < 120:
+                        snippet = prefix + snippet[: max(40, 280 - len(prefix))].rstrip()
+            raw_tags = note.meta.get("tags")
+            tags = [str(tag) for tag in raw_tags] if isinstance(raw_tags, list) else []
+            out.append({
+                "ref": ref,
+                "title": note.title,
+                "kind": note.kind,
+                "score": round(score, 4),
+                "tags": tags,
+                "context_role": note.meta.get("context_role"),
+                "snippet": snippet,
+            })
     return out
+
+
+def _heading_offsets(body: str) -> list[int]:
+    """Return character offsets of Markdown headings in ``body``, skipping fenced code."""
+    offsets: list[int] = []
+    fence_char = ""
+    fence_len = 0
+    pos = 0
+    for line in body.splitlines(keepends=True):
+        stripped = line.strip()
+        line_start = pos + len(line) - len(line.lstrip())
+        pos += len(line)
+        fence_match = _MD_FENCE_LINE.match(line)
+        if fence_match:
+            marker = fence_match.group(1)
+            if not fence_char:
+                fence_char, fence_len = marker[0], len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len and stripped == marker:
+                fence_char, fence_len = "", 0
+            continue
+        if not fence_char and _MD_HEADING_LINE.match(line):
+            offsets.append(line_start)
+    return offsets
+
+
+def _query_terms(query: str) -> set[str]:
+    terms = {word.casefold() for word in re.findall(r"[^\W_]+", query) if len(word) > 2}
+    return terms - _PASSAGE_STOPWORDS
+
+
+def _window_end(body: str, spans: list[tuple[int, int]], start: int, maximum: int) -> int:
+    end = min(start + maximum, len(body))
+    complete = [stop for a, stop in spans if a >= start and stop <= end]
+    if complete:
+        best_stop = max(complete)
+        # Never truncate right after a lone short heading when the following
+        # paragraph exceeds the remaining budget.
+        if best_stop - start >= maximum // 2 or best_stop == len(body):
+            return best_stop
+    if end < len(body):
+        boundary = body.rfind(" ", start, end)
+        if boundary > start:
+            return boundary
+    return end
 
 
 def hit_passage(body: str, query: str, chunk: int | None, maximum: int = 1200) -> tuple[int, int]:
@@ -157,6 +368,16 @@ def hit_passage(body: str, query: str, chunk: int | None, maximum: int = 1200) -
     if chunk is None or not 0 <= chunk < len(spans):
         return passage_range(body, query, maximum)
     start, end = spans[chunk]
+    chunk_text = body[start:end]
+    terms = _query_terms(query)
+    if start > 0 and not _MD_HEADING_LINE.match(chunk_text):
+        has_lexical = bool(terms and terms.intersection(
+            word.casefold() for word in re.findall(r"[^\W_]+", chunk_text)
+        ))
+        if not has_lexical:
+            prior_headings = [offset for offset in _heading_offsets(body) if offset < start]
+            if prior_headings and start - prior_headings[-1] <= max(120, maximum // 3):
+                start = prior_headings[-1]
     first, last = passage_range(body[start:end], query, maximum)
     return start + first, start + last
 
@@ -165,32 +386,25 @@ def passage_range(body: str, query: str, maximum: int = 1200) -> tuple[int, int]
     """Choose a contiguous evidence passage without rewriting its contents.
 
     Paragraph windows retain negations/context and exact character offsets.
-    Long single paragraphs use overlapping word-boundary windows. This is a
-    deterministic selection aid, not a claim that omitted text is irrelevant.
+    Long single paragraphs use overlapping word-boundary windows. When a dense
+    hit has zero exact lexical overlap, return the heading + lead/center window
+    instead of blindly slicing arbitrary offset 0 without heading context.
     """
     if not body or maximum < 1:
         return 0, 0
     if len(body) <= maximum:
         return len(body) - len(body.lstrip()), len(body.rstrip())
-    terms = {word.casefold() for word in re.findall(r"[^\W_]+", query) if len(word) > 2}
-    terms -= {"the", "this", "that", "with", "from", "what", "which", "please", "about", "would", "could"}
+    terms = _query_terms(query)
     spans = [(match.start(), match.end()) for match in re.finditer(r"\S(?:[\s\S]*?)(?=\n\s*\n|\Z)", body)]
     starts = {0, *(start for start, _ in spans)}
     for start, end in spans:
-        if end-start > maximum:
+        if end - start > maximum:
             for offset in range(start, end, max(1, maximum // 2)):
-                boundary = body.find(" ", offset, min(end, offset+80))
-                starts.add(boundary+1 if boundary >= 0 and offset != start else offset)
+                boundary = body.find(" ", offset, min(end, offset + 80))
+                starts.add(boundary + 1 if boundary >= 0 and offset != start else offset)
     best = (float("-inf"), 0, min(maximum, len(body)))
     for start in sorted(starts):
-        end = min(start+maximum, len(body))
-        complete = [stop for a, stop in spans if a >= start and stop <= end]
-        if complete:
-            end = max(complete)
-        elif end < len(body):
-            boundary = body.rfind(" ", start, end)
-            if boundary > start:
-                end = boundary
+        end = _window_end(body, spans, start, maximum)
         text = body[start:end]
         words = [word.casefold() for word in re.findall(r"[^\W_]+", text)]
         hits = terms.intersection(words)
@@ -199,10 +413,90 @@ def passage_range(body: str, query: str, maximum: int = 1200) -> tuple[int, int]
         candidate = (score, -start)
         if candidate > (best[0], -best[1]):
             best = (score, start, end)
-    _, start, end = best
-    while start < end and body[start].isspace(): start += 1
-    while end > start and body[end-1].isspace(): end -= 1
+    best_score, start, end = best
+    if best_score == 0:
+        min_tail = min(maximum // 3, 120)
+        headings = [offset for offset in _heading_offsets(body) if len(body) - offset >= min_tail]
+        if headings:
+            lead_headings = [offset for offset in headings if offset <= len(body) // 2]
+            start = lead_headings[0] if lead_headings else headings[0]
+            end = _window_end(body, spans, start, maximum)
+        elif len(body) > int(maximum * 1.4):
+            target = max(0, (len(body) - maximum) // 2)
+            para_starts = [s for s, _e in spans if s <= len(body) - min_tail]
+            if para_starts:
+                start = min(para_starts, key=lambda s: abs(s - target))
+            else:
+                boundary = body.find(" ", target, min(len(body), target + 80))
+                start = boundary + 1 if boundary >= 0 else target
+            end = _window_end(body, spans, start, maximum)
+    while start < end and body[start].isspace():
+        start += 1
+    while end > start and body[end - 1].isspace():
+        end -= 1
     return start, end
+
+
+def _dedup_signature(text: str) -> tuple[set[str], set[tuple[str, str]], set[str]]:
+    words = [word.casefold() for word in re.findall(r"[a-z0-9]+", text)]
+    content = [word for word in words if len(word) > 1 and word not in _DEDUP_STOPWORDS]
+    tokens = set(content) if content else set(words)
+    seq = content if len(content) >= 2 else words
+    bigrams = {(seq[i], seq[i + 1]) for i in range(len(seq) - 1)}
+    normalized = " ".join(words)
+    trigrams = (
+        {normalized[i:i + 3] for i in range(len(normalized) - 2)}
+        if len(normalized) >= 3
+        else ({normalized} if normalized else set())
+    )
+    return tokens, bigrams, trigrams
+
+
+def deduplicate_memories_against_vault(
+    memories: list[dict],
+    vault_texts: list[str],
+    threshold: float = 0.72,
+) -> list[dict]:
+    """Drop Hindsight snippets already covered by accepted Vault Articles.
+
+    Uses per-article containment across content tokens, word bigrams, and
+    normalized character trigrams so short snippets inside long Articles are
+    detected reliably without dropping novel facts about the same entity.
+    """
+    if not memories or not vault_texts:
+        return list(memories)
+    vault_sigs = [
+        sig for text in vault_texts if isinstance(text, str) and text.strip()
+        for sig in (_dedup_signature(text),) if sig[0]
+    ]
+    if not vault_sigs:
+        return list(memories)
+    kept: list[dict] = []
+    for memory in memories:
+        raw_text = str(memory.get("text", "") if isinstance(memory, dict) else "").strip()
+        if not raw_text:
+            kept.append(memory)
+            continue
+        m_tokens, m_bigrams, m_trigrams = _dedup_signature(raw_text)
+        if not m_tokens:
+            kept.append(memory)
+            continue
+        max_overlap = 0.0
+        for v_tokens, v_bigrams, v_trigrams in vault_sigs:
+            tok_cov = len(m_tokens & v_tokens) / len(m_tokens)
+            tri_cov = (len(m_trigrams & v_trigrams) / len(m_trigrams)) if m_trigrams else tok_cov
+            if m_bigrams:
+                bi_cov = len(m_bigrams & v_bigrams) / len(m_bigrams)
+                overlap = 0.45 * tok_cov + 0.35 * bi_cov + 0.20 * tri_cov
+            else:
+                overlap = 0.70 * tok_cov + 0.30 * tri_cov
+            if overlap > max_overlap:
+                max_overlap = overlap
+                if max_overlap >= threshold:
+                    break
+        if max_overlap < threshold:
+            kept.append(memory)
+    return kept
 
 
 def _tokens(text: str) -> int:
@@ -238,8 +532,9 @@ def fast_context_with_refs(
     """Deterministic no-timeout context for every Task activation.
 
     The original query enters lexical and dense lanes, interactive turns drop
-    hits below the raw relevance floor, the remaining ranks fuse
-    deterministically, and at most two graph neighbors enrich up to three direct hits.
+    hits below the raw relevance floor, the remaining hits fuse with score-aware
+    weights and bounded authority/freshness priors, and at most two bidirectional
+    similarity-ranked graph neighbors enrich up to three direct hits.
     It deliberately has no LLM expansion, cross-encoder, or elapsed-time cap.
     """
     if diagnostics is not None:
@@ -268,14 +563,25 @@ def fast_context_with_refs(
     now = datetime.now(timezone.utc)
     accepted_by_ref = {note.ref: note for note in accepted_notes}
     context_resolver = Resolver(accepted_notes)
+    backlinks, inbound_counts = _inbound_link_graph(accepted_notes, context_resolver)
     k = max(CONFIG.search_k, limit)
     ranked: list[str] = []
+    query_sims: dict[str, float] = {}
     lanes = _lanes_for(query, RRF_ORIGINAL_WEIGHT, k, "knowledge",
                        eligible_refs={ref for ref, note in accepted_by_ref.items()
                                       if ref not in exclude and _eligible_knowledge(note, now)},
-                       relevant_only=relevant_only)
+                       relevant_only=relevant_only,
+                       all_scores=query_sims)
     best_chunks = _best_chunks(lanes)
-    for ref in rrf_fuse(lanes):
+    lexical, dense = lanes[0][1], lanes[1][1]
+    for ref, _score in hybrid_fuse(
+        lexical,
+        dense,
+        weight=RRF_ORIGINAL_WEIGHT,
+        notes_by_ref=accepted_by_ref,
+        inbound_counts=inbound_counts,
+        now=now,
+    ):
         note = accepted_by_ref.get(ref)
         if ref not in exclude and _eligible_knowledge(note, now):
             ranked.append(ref)
@@ -291,25 +597,43 @@ def fast_context_with_refs(
 
     direct_floor = min(FAST_CONTEXT_DIRECT_FLOOR, limit, len(ranked))
     direct_seeds = ranked[:direct_floor]
+    ranked_set = set(ranked)
     graph_budget = min(FAST_CONTEXT_GRAPH_LIMIT, max(0, limit - direct_floor))
     graph_refs: list[str] = []
     graph_origins: dict[str, str] = {}
     candidates_by_seed: list[list[str]] = []
     for ref in direct_seeds:
         note = accepted_by_ref.get(ref)
-        candidates: list[str] = []
+        outbound_refs: list[str] = []
+        outbound_set: set[str] = set()
         for target in note.links if note else []:
             hit = context_resolver.resolve(target)
+            if hit and hit.ref != ref and hit.ref not in outbound_set:
+                outbound_set.add(hit.ref)
+                outbound_refs.append(hit.ref)
+        inbound_refs = [src for src in sorted(backlinks.get(ref, ())) if src not in outbound_set]
+        candidates: list[str] = []
+        for cand_ref in (*outbound_refs, *inbound_refs):
+            hit = accepted_by_ref.get(cand_ref)
             if (
                 hit
                 and _eligible_knowledge(hit, now)
                 and hit.ref not in exclude
-                and hit.ref not in ranked
+                and hit.ref not in ranked_set
+                and (not relevant_only or not _folder_index(hit.ref))
                 and hit.ref not in candidates
             ):
                 candidates.append(hit.ref)
                 if diagnostics is not None:
                     graph_origins.setdefault(hit.ref, ref)
+        if query_sims:
+            candidates.sort(
+                key=lambda cand_ref: (
+                    -query_sims.get(cand_ref, -1.0),
+                    0 if cand_ref in outbound_set else 1,
+                    cand_ref,
+                )
+            )
         candidates_by_seed.append(candidates)
 
     # Round-robin across seeds so one high-degree article cannot consume the

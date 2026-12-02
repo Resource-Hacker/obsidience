@@ -70,7 +70,7 @@ with its own Runbook (see [Tasks](tasks.md)):
 | Task | Does |
 | --- | --- |
 | **Ingest** | Integrates one Source Inbox handoff. |
-| **Curate** | Runs one bounded inspection and may activate exact Merge or Link Tasks; or reviews one changed Hindsight mental-model page and stages at most three recommendations. |
+| **Curate** | Runs one bounded inspection (EmbeddingGemma 2 semantic duplicates/links plus `source_drift`, `orphan_knowledge`, `placeholder_slug` and `missing_index`) and activates exact Merge or Link Tasks by `candidate_index`; or reviews one changed Hindsight mental-model page or high-proof consolidated-observation digest and stages at most three recommendations. |
 | **Merge** | Consolidates one exact duplicate set, staging one canonical update before any archive and redirecting every inbound reference. |
 | **Link** | Adds one meaningful relationship as a first-class Link review, with the exact wikilink, line and endpoint revisions. |
 | **Improve** | Edits, categorizes, expands, retitles and splits. |
@@ -81,9 +81,16 @@ with its own Runbook (see [Tasks](tasks.md)):
 Review is the publication boundary for accepted Knowledge.
 
 - One unresolved proposal per Article, pinned to its base revision; stale or
-  overlapping proposals fail closed.
-- Approval is atomic. A failed response is reconciled by reading, never by
-  replaying the decision.
+  overlapping proposals fail closed. Targeted `edits: [{"find", "replace"}]`
+  updates on `vault.propose` rebase transparently in `review.py` when an
+  accepted Article changes in a non-overlapping section.
+- Approval is atomic—both per-proposal and for related batches via
+  `POST /api/reviews/approve-group` (`approve_review_group()`). A failed
+  response is reconciled by reading, never by replaying the decision.
+- Proposals support safe OKF v0.3 documentary metadata (`tags`, `context_role`,
+  `review_due`, `stale_after`, `superseded_by`, `verified`), with the safe
+  documentary subset (`description`, `tags`, `context_role`, `stale_after`,
+  `review_due`) also eligible under Auto-curate.
 - The Harness decides whether a proposal is a Link or an Article change; the
   model and the UI never guess it.
 - Approved changes commit to the Vault's own local Git repository (with no
@@ -95,9 +102,10 @@ Review is the publication boundary for accepted Knowledge.
 
 **Auto-curate** is one owner-authored `auto_curate` boolean, inherited from the
 nearest explicit ancestor. It is permission, not truth: only scoped
-create/update Knowledge proposals may auto-approve. Identity, capability,
-authority, archives, conflicts, broken links, stale bases and memory-derived
-changes always keep Review. The starter Vault ships with Auto-curate off.
+create/update Knowledge proposals (including safe documentary metadata) may
+auto-approve. Identity, capability, authority, archives, conflicts, broken
+links, stale bases and memory-derived changes always keep Review. The starter
+Vault ships with Auto-curate off.
 
 ## Retrieval and the Thinking Packet
 
@@ -108,11 +116,19 @@ Objective; Tool Articles; paired Skills; applicable Runbooks (Tasks only);
 bindings and exclusions, including the newest Shell Scene; up to five Knowledge
 Articles; and the projected conversation history.
 
-Knowledge comes from weighted reciprocal-rank fusion of a lexical and a dense
-lane over one accepted snapshot, with the Agent's Knowledge scope applied
-before each top-K. Staged, archived, temporary, expired, deprecated and
-`retrieval: false` Articles never enter. Hits are leads, not authority. The
-graph's thinking animation lights exactly this packet; see
+Knowledge comes from score-aware hybrid fusion of a 6-column weighted BM25
+lexical lane (`notes_fts`: `ref UNINDEXED`, `title`, `tags`, `description`,
+`ref_text`, `body`, with stopword stripping and AND-then-OR fallback) and an
+EmbeddingGemma 2 dense lane (with Markdown heading breadcrumbs
+`[Title > H2 > H3]` on continuation chunks), enriched with bounded
+`context_role`, `verified`, inbound-centrality and recency priors, semantic
+chunk passage recovery, bidirectional similarity-ranked 1-hop graph expansion,
+contextual follow-up expansion and Vault↔Hindsight memory deduplication. The
+Agent's Knowledge scope applies before each top-K over one accepted snapshot.
+Staged, archived, temporary, expired, deprecated and `retrieval: false`
+Articles never enter. `GET /api/search` exposes `kind`, `current_only`,
+`limit`, `include_memory` and relevance scores. Hits are leads, not authority.
+The graph's thinking animation lights exactly this packet; see
 [Graph UI](../modules/shell/graph-ui.md).
 
 ## System inventory

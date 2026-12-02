@@ -1,7 +1,8 @@
 ---
 type: tool
 title: task.complete
-description: Finish with status:completed|failed|review and a factual summary.
+description: Finish with status (completed|failed|review) and summary; plain text
+  finishes ordinary answers.
 obsidience:
   binding: capability:task.complete
   source: obsidience/harness/capabilities/task/complete.py

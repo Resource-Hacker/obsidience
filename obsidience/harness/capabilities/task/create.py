@@ -15,7 +15,6 @@ _MAINTENANCE_TARGETS = {
     "Link": "Tasks/link",
     "Improve": "Tasks/improve",
     "Archive": "Tasks/archive",
-    "Audit": "Tasks/audit",
 }
 MAX_PARAMS_JSON_CHARS = 8_000
 
@@ -28,7 +27,7 @@ def _maintenance_params(
 ) -> dict | None:
     """Return one same-run controller candidate, or reject forged bindings."""
     candidate_fields = {
-        "candidate_key", "candidate_revision", "candidate_refs",
+        "candidate_index", "candidate_key", "candidate_revision", "candidate_refs",
         "candidate_kind", "candidate_signals",
     }
     if not (candidate_fields & raw_params.keys()):
@@ -37,14 +36,41 @@ def _maintenance_params(
     candidates = snapshot.get("candidates") if isinstance(snapshot, dict) else None
     if not isinstance(candidates, list):
         raise ValueError("maintenance activation requires a same-run vault.maintenance result")
-    candidate_key = str(raw_params.get("candidate_key", "")).strip().lower()
-    matches = [
-        row for row in candidates
-        if isinstance(row, dict) and str(row.get("candidate_key", "")) == candidate_key
-    ]
-    if len(matches) != 1:
-        raise ValueError("candidate_key does not identify one controller maintenance result")
-    row = matches[0]
+    raw_key = str(raw_params.get("candidate_key", "")).strip().lower()
+    if "candidate_index" in raw_params and raw_params["candidate_index"] is not None:
+        idx = raw_params["candidate_index"]
+        if isinstance(idx, bool) or not isinstance(idx, int):
+            raise ValueError("candidate_index must be a 1-based integer matching a controller maintenance result")
+        if not (1 <= idx <= len(candidates)) or not isinstance(candidates[idx - 1], dict):
+            raise ValueError(f"candidate_index {idx} is out of range for {len(candidates)} controller maintenance results")
+        row = candidates[idx - 1]
+        row_key = str(row.get("candidate_key", "")).strip().lower()
+        if raw_key and not (
+            re.fullmatch(r"[a-f0-9]{8,64}", raw_key) and row_key.startswith(raw_key)
+        ):
+            raise ValueError("candidate_index and candidate_key refer to different maintenance candidates")
+    elif raw_key:
+        if not re.fullmatch(r"[a-f0-9]{8,64}", raw_key):
+            raise ValueError("candidate_key must be an exact key or unique >=8-char hex prefix from the maintenance result")
+        exact = [
+            item for item in candidates
+            if isinstance(item, dict) and str(item.get("candidate_key", "")).strip().lower() == raw_key
+        ]
+        if len(exact) == 1:
+            row = exact[0]
+        else:
+            matches = [
+                item for item in candidates
+                if isinstance(item, dict) and str(item.get("candidate_key", "")).strip().lower().startswith(raw_key)
+            ]
+            if len(matches) != 1:
+                raise ValueError("candidate_key does not identify one controller maintenance result")
+            row = matches[0]
+    else:
+        raise ValueError("candidate_index or candidate_key is required to identify one controller maintenance result")
+    canonical_key = str(row.get("candidate_key", "")).strip().lower()
+    if not canonical_key:
+        raise ValueError("maintenance candidate has no candidate_key")
     expected_target = _MAINTENANCE_TARGETS.get(str(row.get("recommended_task", "")))
     if expected_target != target_ref:
         raise ValueError("maintenance candidate does not authorize the requested Task")
@@ -64,22 +90,22 @@ def _maintenance_params(
     current_revision = candidate_revision(notes)
     if current_revision != str(row.get("candidate_revision", "")):
         raise ValueError("maintenance candidate changed after inspection; rerun Curate")
-    forwarded = {
-        "candidate_key": candidate_key,
-        "candidate_revision": str(raw_params.get("candidate_revision", "")),
-        "candidate_refs": raw_params.get("candidate_refs"),
-        "candidate_kind": str(raw_params.get("candidate_kind", "")),
-        "candidate_signals": raw_params.get("candidate_signals"),
-    }
     expected = {
-        "candidate_key": candidate_key,
+        "candidate_key": canonical_key,
         "candidate_revision": current_revision,
         "candidate_refs": refs,
         "candidate_kind": str(row.get("kind", "")),
         "candidate_signals": row.get("signals", {}),
     }
-    if forwarded != expected:
-        raise ValueError("maintenance candidate fields do not match the controller result")
+    for field in ("candidate_revision", "candidate_refs", "candidate_kind", "candidate_signals"):
+        if field in raw_params:
+            supplied = (
+                str(raw_params[field])
+                if field in {"candidate_revision", "candidate_kind"}
+                else raw_params[field]
+            )
+            if supplied != expected[field]:
+                raise ValueError("maintenance candidate fields do not match the controller result")
     return expected
 
 
@@ -164,7 +190,7 @@ def execute(args: dict, context: dict) -> str:
         # Per-observation Sources are retired; mental-model pages are evidence, not Link endpoints.
         return "Task activation rejected: observation Links are retired."
     candidate_key = str(raw_params.get("candidate_key", "")).strip().lower()
-    if candidate_key and not re.fullmatch(r"[a-f0-9]{12,64}", candidate_key):
+    if candidate_key and not re.fullmatch(r"[a-f0-9]{8,64}", candidate_key):
         return "Task activation rejected: candidate_key is invalid."
     try:
         maintenance = _maintenance_params(target.ref, raw_params, context, resolver())
@@ -175,9 +201,9 @@ def execute(args: dict, context: dict) -> str:
         # A bare delegation after a maintenance scan would run the destination
         # without its candidate, leaving it to guess which Articles to change.
         return (
-            f"Task activation rejected: [[{target.ref}]] needs the exact candidate from this "
-            "run's vault.maintenance result. Pass params candidate_key, candidate_revision, "
-            "candidate_refs, candidate_kind and candidate_signals copied from that candidate."
+            f"Task activation rejected: [[{target.ref}]] needs a candidate from this "
+            "run's vault.maintenance result. Pass params candidate_index (1-based) or "
+            "candidate_key from that candidate."
         )
     if maintenance is not None:
         raw_params = {
@@ -187,7 +213,7 @@ def execute(args: dict, context: dict) -> str:
         raw_params.update(maintenance)
 
     activation_key = (hashlib.sha256(json.dumps(
-        [target.ref, candidate_key, maintenance["candidate_revision"]], sort_keys=True,
+        [target.ref, maintenance["candidate_key"], maintenance["candidate_revision"]], sort_keys=True,
     ).encode()).hexdigest()[:20] if maintenance is not None else candidate_key) or hashlib.sha256(
         json.dumps(
             [context["run_id"], target.ref, raw_params],

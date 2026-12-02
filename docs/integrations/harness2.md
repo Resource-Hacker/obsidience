@@ -38,7 +38,7 @@ flowchart TD
   run["Agent or Task run<br/>(ADK loop)"] -->|"rejected Tool call<br/>or failed run"| capture["Decision capture<br/>after the receipt commits<br/>incidents.py"]
   capture --> repair["Heimdall Repair<br/>(health first)"]
   repair -->|"unchanged failure<br/>harness.rejected"| audit["Audit Task FIFO<br/>Heimdall, Tasks/audit"]
-  audit --> prepare["Case preparation<br/>5 cases x 5 repetitions,<br/>4 accepted controls<br/>admission.py, cases.py"]
+  audit --> prepare["Case preparation<br/>1 rejection + 4 controls<br/>(min 2 rare Tasks) x 5 reps<br/>admission.py, cases.py"]
   prepare --> optimize["harness.optimize<br/>capabilities/harness/optimize.py"]
   optimize --> backend{"Backend<br/>backend.py"}
   backend -->|"harness2 (default)"| h2["Harness2 refinement<br/>harness2.py"]
@@ -58,10 +58,14 @@ flowchart TD
 2. **Repair first.** Health findings go to Heimdall Repair. A rejection that is
    unchanged after Repair enters the Audit queue once (`harness.rejected`),
    behind foreground work.
-3. **Cases.** The Audit Task prepares five distinct cases with five repetitions
-   each; automatic suites pair the rejection with four accepted controls from
-   other runs. Cases are private evaluation Sources that freeze the model,
-   backend, dependency Articles, implementation revision and prior lessons.
+3. **Cases.** The Audit Task prepares five repetitions per case; automatic
+   suites pair the rejection with four accepted controls from other runs (or
+   `min_controls = 2` for rare specialist Knowledge Tasks: `Tasks/merge`,
+   `Tasks/improve`, `Tasks/archive`, `Tasks/link`). Cases are private evaluation
+   Sources that freeze the model, backend, subject-relevant dependency Articles,
+   subject-relevant implementation files and prior lessons; case invalidation in
+   `admission.py` checks only those subject-relevant files and Articles plus the
+   target instruction Article itself.
 4. **Search.** `harness.optimize` runs the selected backend. Proposal sessions
    receive structured failing-boundary diagnostics (`allowed_tools`, narrowed
    boundary, failing call, prior steps and editable scope). Candidates may only
@@ -80,9 +84,12 @@ flowchart TD
    least `TRAIN_MARGIN = 2` passes above the baseline rate across the job with
    at least `TRAIN_PASS_FLOOR = 0.80` pass rate on single-case train (or strict
    non-regressing multi-case net gain with at least 50% overall pass rate or an
-   improved case reaching 80%), suffer zero per-case control regression while
-   passing at least 75% of control trials, and stay within the Tool-count and,
-   for the Executive, latency bounds. Missing evidence and execution errors
+   improved case reaching 80%), pass relative non-regression plus a
+   healthy-control floor on held-out controls (controls healthy at baseline at
+   `>= 80%` must remain `>= max(75%, baseline - 5%)`, and overall holdout mean
+   must never drop below `baseline` or `min(75%, baseline)`, so already-broken
+   baseline controls do not block valid fixes), and stay within the Tool-count
+   and, for the Executive, latency bounds. Missing evidence and execution errors
    cannot become success.
 7. **Publication.** Publication revalidates the case inputs, code revision, model
    and returned receipt, then stages the new body for owner Review. The
@@ -107,7 +114,7 @@ imports either engine.
 | `execution/optimization/incidents.py` | Receipt-bound decision captures and contract evaluation |
 | `execution/optimization/evaluation.py`, `cases.py`, `store.py` | Frozen trials, paired per-case acceptance, frozen Runbook cases, the immutable artifact store |
 | `execution/optimization/experience.py` | Training-only lessons scoped by `(target_ref, failure_category, evaluator_major)` |
-| `models/cloud.py` | Codex, Claude Code and Antigravity (`agy`) CLI sessions for a cloud Audit model (discovery, one structured tool-less session, the dedicated Codex home, `OBSIDIENCE_SKIP_TURN_BRIDGE=1`) |
+| `models/cloud.py` | Codex, Claude Code and Antigravity (`agy`) CLI sessions for cloud Audit and cloud-synthesis Knowledge Tasks (discovery, one structured tool-less session, fail-closed `agy` `step_update` tool rejection, the dedicated Codex home, `OBSIDIENCE_SKIP_TURN_BRIDGE=1`) |
 | `execution/revision.py` | The source files whose bytes identify the evaluating and optimizing code; a change invalidates prepared cases |
 | `capabilities/harness/optimize.py` | The `harness.optimize` Tool |
 | `scripts/install-optimization` | Builds the attested Harness2 wheel from the pinned archive and installs both engines |

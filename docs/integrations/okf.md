@@ -25,7 +25,12 @@ flowchart LR
 ```
 
 `harness/knowledge/okf.py` owns the portable OKF v0.3 codec and conformance checker,
-while `harness/knowledge/format.py` layers the Obsidience Article profile on top. The
-[document format page](../ontology/okf.md) describes the fields, types and
-link rules in full, and the lock file entry `open_knowledge_format` records the
-pin.
+while `harness/knowledge/format.py` layers the Obsidience Article profile on top.
+Proposals (`vault.propose`) support safe OKF v0.3 documentary metadata (`tags`,
+`context_role`, `review_due`, `stale_after`, `superseded_by`, `verified`, with
+safe documentary fields also eligible in Auto-curate), targeted
+`edits: [{"find", "replace"}]` updates with transparent non-overlapping 3-way
+rebase in `review.py`, and atomic batch approval via
+`POST /api/reviews/approve-group`. The [document format page](../ontology/okf.md)
+describes the fields, types and link rules in full, and the lock file entry
+`open_knowledge_format` records the pin.

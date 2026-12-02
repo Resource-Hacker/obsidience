@@ -33,7 +33,7 @@ OBSIDIENCE_FIELDS = frozenset({
     "knowledge", "exclude_knowledge", "required_context", "relations", "context_role",
     "operation_tools", "runtime_sections", "requires",
     "acceptance", "action", "agent", "approved_at", "archive_reason", "archived_at", "articles", "assignee",
-    "authored_fields", "optimization_auto_apply", "auto_curate", "auto_done", "base_sha256", "binding",
+    "authored_fields", "optimization_auto_apply", "auto_curate", "auto_done", "base_edits", "base_sha256", "binding",
     "conversation_id", "curation_task", "enabled", "event_context", "exclude_subtasks", "expires_at",
     "for_agent", "generated_by", "immediate", "invalidated_at",
     "invalidated_reason", "label", "latest_sequence", "link_evidence", "links",
@@ -229,9 +229,6 @@ def validate_profile(raw: Mapping[str, Any], path: str | Path | None = None) -> 
         if kind == "task":
             for key in sorted(TASK_RUNTIME_FIELDS & namespace.keys()):
                 errors.append(f"obsidience.{key} is Task execution state, not Article metadata")
-    if kind == "task":
-        for key in sorted((TASK_RUNTIME_FIELDS - {"status"}) & raw.keys()):
-            errors.append(f"{key} is Task execution state, not Article metadata")
         if kind == "agent":
             for key in ("tools", "runbook", "runbooks"):
                 if key in namespace:
@@ -247,6 +244,9 @@ def validate_profile(raw: Mapping[str, Any], path: str | Path | None = None) -> 
                     or any(not isinstance(ref, str) or not ref.startswith("[[Skills/")
                            or not ref.endswith("]]") for ref in requirements)):
                 errors.append("Skill requires must contain bounded exact Skill prerequisites")
+    if kind == "task":
+        for key in sorted((TASK_RUNTIME_FIELDS - {"status"}) & raw.keys()):
+            errors.append(f"{key} is Task execution state, not Article metadata")
     if isinstance(namespace, Mapping):
         from .links import metadata_ref
         for key in ("knowledge", "exclude_knowledge", "required_context"):
@@ -261,6 +261,8 @@ def validate_profile(raw: Mapping[str, Any], path: str | Path | None = None) -> 
             "constraint", "decision", "inventory", "reference", "working",
         }:
             errors.append("obsidience.context_role is not a recognized Knowledge role")
+        if "review_due" in namespace and not okf.is_timestamp(namespace["review_due"]):
+            errors.append("obsidience.review_due must be an ISO 8601 date or timestamp with a timezone")
         for key in ("operation_tools", "runtime_sections"):
             values = namespace.get(key, {})
             if not isinstance(values, Mapping) or len(values) > 12:

@@ -13,9 +13,11 @@ a trusted writer by design.
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import re
 import subprocess
+import threading
 import time
 from collections import Counter
 from pathlib import Path
@@ -24,7 +26,7 @@ import yaml
 
 from ..config import CONFIG
 from . import format as article_format
-from .links import body_link_locations, body_links
+from .links import body_link_locations, body_links, canonical_body
 from .tasks import task_triggers
 from .vault import (
     Note,
@@ -42,6 +44,8 @@ from .vault import (
 
 REVIEW_CLASSES = frozenset({"article", "link"})
 MAX_PENDING_LINKS = 128
+MAX_REVIEW_GROUP = 24
+_GIT_COMMIT_LOCK = threading.Lock()
 
 
 def validate_proposal_target(target: str, action: str) -> Note | None:
@@ -60,7 +64,7 @@ def validate_proposal_target(target: str, action: str) -> Note | None:
     return existing
 
 
-def merge_archive_blocker(meta: dict) -> str:
+def merge_archive_blocker(meta: dict, *, ignoring_staging: set[str] | None = None) -> str:
     """A Merge may retire redundancy, never its canonical retained copy."""
     if meta.get("task") != "Tasks/merge" or meta.get("action") != "archive":
         return ""
@@ -76,6 +80,8 @@ def merge_archive_blocker(meta: dict) -> str:
     if retained is None:
         return "Merge retained Article is no longer accepted; do not archive its duplicate."
     for path in CONFIG.staging_dir.glob("*.md"):
+        if ignoring_staging and path.name in ignoring_staging:
+            continue
         pending, _ = article_format.loads(path.read_text(encoding="utf-8"))
         if pending.get("target") == target:
             return "Decide the retained Article's pending proposal before approving this Merge archive."
@@ -238,7 +244,102 @@ def link_evidence(existing, body: str, accepted_resolver: Resolver) -> list[dict
     return evidence
 
 
-def _validate_link_evidence(meta: dict, existing, body: str, accepted_resolver: Resolver) -> str:
+def _contains_line_subsequence(haystack: list[str], needle: list[str]) -> bool:
+    if not needle:
+        return True
+    span = len(needle)
+    limit = len(haystack) - span + 1
+    if limit <= 0:
+        return False
+    first = needle[0]
+    for index in range(limit):
+        if haystack[index] == first and haystack[index:index + span] == needle:
+            return True
+    return False
+
+
+def _resolve_proposal_body(
+    meta: dict,
+    existing: Note | None,
+    staged_body: str,
+    accepted_resolver: Resolver,
+    review_class: str,
+) -> tuple[str, bool]:
+    """Return ``(effective_body, rebased)``; fail closed on overlapping or non-unique drift."""
+    target = str(meta.get("target", "")).strip()
+    base_sha256 = str(meta.get("base_sha256", ""))
+    accepted_path = CONFIG.vault_dir / target
+    if not base_sha256 or not accepted_path.is_file():
+        return staged_body, False
+    current_sha256 = hashlib.sha256(accepted_path.read_bytes()).hexdigest()
+    if current_sha256 == base_sha256:
+        return staged_body, False
+    base_edits = meta.get("base_edits")
+    if (meta.get("action") != "update" or existing is None
+            or meta.get("optimization") or not isinstance(base_edits, list) or not base_edits):
+        raise ValueError(
+            "accepted Article changed after this proposal was drafted; reject it and rerun the Task"
+        )
+    from ..capabilities.vault.read import ARTICLE_BODY_END, INBOUND_REFERENCES_HEADING
+    from .proposals import apply_body_edits
+
+    try:
+        rebased_raw, _ = apply_body_edits(existing.body, base_edits)
+    except ValueError as exc:
+        raise ValueError(
+            f"accepted Article changed after this proposal was drafted; rebase failed: {exc}"
+        ) from exc
+    if any(line.strip() in {ARTICLE_BODY_END, INBOUND_REFERENCES_HEADING}
+           for line in rebased_raw.splitlines()):
+        raise ValueError("rebased body contains generated vault.read context")
+    title = str(meta.get("title") or existing.title or Path(target).stem)
+    accepted_refs = (
+        [note.ref for note in accepted_resolver.by_ref.values()]
+        if review_class == "link" else None
+    )
+    existing_canon = canonical_body(
+        normalize_article_body(existing.body, title).strip(),
+        target,
+        accepted_refs=accepted_refs,
+    )
+    rebased_body = canonical_body(
+        normalize_article_body(rebased_raw, title).strip(),
+        target,
+        accepted_refs=accepted_refs,
+    )
+    if not rebased_body.strip():
+        raise ValueError(
+            "accepted Article changed after this proposal was drafted; rebase produced an empty body"
+        )
+    rebased_body += "\n"
+    if len(rebased_body) > 128 * 1024:
+        raise ValueError(
+            "accepted Article changed after this proposal was drafted; rebased body exceeds size limit"
+        )
+    staged_lines = normalize_article_body(staged_body, title).splitlines()
+    existing_lines = existing_canon.splitlines()
+    rebased_lines = rebased_body.splitlines()
+    matcher = difflib.SequenceMatcher(None, existing_lines, rebased_lines, autojunk=False)
+    for tag, _i1, _i2, j1, j2 in matcher.get_opcodes():
+        if tag in ("replace", "insert"):
+            block = rebased_lines[j1:j2]
+            if block and not _contains_line_subsequence(staged_lines, block):
+                raise ValueError(
+                    "accepted Article changed in an overlapping section after this proposal was drafted; "
+                    "reject it and rerun the Task"
+                )
+    return rebased_body, True
+
+
+def _validate_link_evidence(
+    meta: dict,
+    existing,
+    body: str,
+    accepted_resolver: Resolver,
+    *,
+    rebased: bool = False,
+    staged_body: str | None = None,
+) -> str:
     from .proposals import PROPOSAL_METADATA_FIELDS
 
     if meta.get("action") != "update":
@@ -249,16 +350,18 @@ def _validate_link_evidence(meta: dict, existing, body: str, accepted_resolver: 
             raise ValueError("Link updates an existing Article body, not its authority metadata")
     elif PROPOSAL_METADATA_FIELDS & meta.keys():
         raise ValueError("Link updates an existing Article body, not its authority metadata")
+    body_for_hash = staged_body if rebased and staged_body is not None else body
     current = link_evidence(existing, body, accepted_resolver)
     captured = meta.get("link_evidence")
     if not isinstance(captured, list) or len(captured) != len(current) or (
-        meta.get("proposal_body_sha256") != hashlib.sha256(body.encode()).hexdigest()
+        meta.get("proposal_body_sha256") != hashlib.sha256(body_for_hash.encode()).hexdigest()
     ):
         raise ValueError("Link evidence changed or is missing. Reject this proposal and rerun Link.")
+    ignored_keys = {"endpoint_sha256", "body_line"} if rebased else {"endpoint_sha256"}
     changed = []
     for before, after in zip(captured, current):
         if not isinstance(before, dict) or any(
-            before.get(key) != value for key, value in after.items() if key != "endpoint_sha256"
+            before.get(key) != value for key, value in after.items() if key not in ignored_keys
         ):
             raise ValueError("Link evidence changed or is missing. Reject this proposal and rerun Link.")
         if before.get("endpoint_sha256") != after["endpoint_sha256"]:
@@ -276,17 +379,18 @@ def git_commit(message: str, rel_paths: list[str]) -> None:
     root = CONFIG.vault_dir.resolve()
     if not CONFIG.git_commit or not rel_paths or not (root / ".git").is_dir():
         return
-    try:
-        added = subprocess.run(["git", "-C", str(root), "add", "--", *rel_paths],
-                       check=False, capture_output=True, timeout=15)
-        if added.returncode:
-            return
-        subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", message,
-                        "--author", "Obsidience Harness <harness@obsidience.local>",
-                        "--only", "--", *rel_paths],
-                       check=False, capture_output=True, timeout=15)
-    except Exception:  # noqa: BLE001 — audit trail must never break the run
-        pass
+    with _GIT_COMMIT_LOCK:
+        try:
+            added = subprocess.run(["git", "-C", str(root), "add", "--", *rel_paths],
+                           check=False, capture_output=True, timeout=15)
+            if added.returncode:
+                return
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", message,
+                            "--author", "Obsidience Harness <harness@obsidience.local>",
+                            "--only", "--", *rel_paths],
+                           check=False, capture_output=True, timeout=15)
+        except Exception:  # noqa: BLE001 — audit trail must never break the run
+            pass
 
 
 def list_proposals() -> list[dict]:
@@ -407,11 +511,20 @@ def _list_proposals(accepted: list[Note] | None = None) -> list[dict]:
             else review_class_for_task(task_ref, accepted_resolver)
         )
         target = str(meta.get("target", ""))
+        existing = load_note(target)
+        effective_body = body
+        rebased = False
+        rebase_block = ""
+        try:
+            effective_body, rebased = _resolve_proposal_body(
+                meta, existing, body, accepted_resolver, review_class,
+            )
+        except ValueError as exc:
+            rebase_block = str(exc)
         link_changes = None
         if review_class == "link":
-            existing = load_note(target)
             before = _resolved_body_links(existing.body, accepted_resolver, target) if existing else set()
-            after = _resolved_body_links(body, accepted_resolver, target)
+            after = _resolved_body_links(effective_body, accepted_resolver, target)
             link_changes = {
                 "added": sorted(after - before),
                 "removed": sorted(before - after),
@@ -419,17 +532,21 @@ def _list_proposals(accepted: list[Note] | None = None) -> list[dict]:
             for item in meta.get("link_evidence", []):
                 if item.get("source_citation") and item.get("change") in link_changes:
                     link_changes[item["change"]].append(item["ref"])
+        evidence_warning = (
+            "Accepted Article changed in another section; edits rebase cleanly onto the current text."
+            if rebased else ""
+        )
         out.append({
             "file": p.name, "title": title, "review_class": review_class,
             "link_changes": link_changes,
             "link_evidence": meta.get("link_evidence", []) if review_class == "link" else [],
-            "evidence_warning": "",
+            "evidence_warning": evidence_warning,
             "action": meta.get("action", "create"), "target": target,
             "agent": meta.get("agent", "?"), "task": task_ref,
             "run_id": meta.get("run_id", ""),
             "reason": meta.get("reason", ""), "proposed_at": meta.get("proposed_at", ""),
-            "body_preview": normalize_article_body(body, title)[:12_000],
-            "base_sha256": meta.get("base_sha256", ""),
+            "body_preview": normalize_article_body(effective_body, title)[:12_000],
+            "_rebase_block": rebase_block,
         })
         if blocker := review_blocker(Note(str(p.relative_to(CONFIG.vault_dir)), title, meta, body),
                                      accepted_resolver=accepted_resolver):
@@ -443,9 +560,15 @@ def _list_proposals(accepted: list[Note] | None = None) -> list[dict]:
             try:
                 if stored_class and stored_class != review_class_for_task(task_ref, accepted_resolver):
                     raise ValueError("proposal review class does not match its accepted Task")
-                out[-1]["evidence_warning"] = _validate_link_evidence(
-                    meta, existing, body, accepted_resolver,
+                link_warning = _validate_link_evidence(
+                    meta, existing, effective_body, accepted_resolver,
+                    rebased=rebased, staged_body=body,
                 )
+                if link_warning:
+                    out[-1]["evidence_warning"] = (
+                        f"{out[-1]['evidence_warning']}; {link_warning}"
+                        if out[-1]["evidence_warning"] else link_warning
+                    )
             except ValueError as exc:
                 out[-1]["blocked_reason"] = str(exc)
 
@@ -459,12 +582,8 @@ def _list_proposals(accepted: list[Note] | None = None) -> list[dict]:
         block = str(row.get("blocked_reason", ""))
         if target_counts[target] > 1:
             block = "Multiple pending proposals target this Article. Reject stale copies first."
-        accepted_path = CONFIG.vault_dir / target
-        base_sha256 = str(row.get("base_sha256", ""))
-        if not block and base_sha256 and accepted_path.is_file():
-            current_sha256 = hashlib.sha256(accepted_path.read_bytes()).hexdigest()
-            if current_sha256 != base_sha256:
-                block = "The accepted Article changed after this proposal was drafted. Reject it and rerun the Task."
+        if not block and row.get("_rebase_block"):
+            block = str(row["_rebase_block"])
         if not block and row["action"] == "archive":
             _, proposal_meta, _ = _load_proposal(row["file"])
             block = merge_archive_blocker(proposal_meta)
@@ -499,7 +618,7 @@ def _list_proposals(accepted: list[Note] | None = None) -> list[dict]:
                 block = f"Approve {len(covered)} redirect proposal(s) before archiving this Article."
         row["approvable"] = not block
         row["blocked_reason"] = block
-        row.pop("base_sha256", None)
+        row.pop("_rebase_block", None)
 
     priority = {"update": 0, "create": 1, "archive": 2}
     out.sort(key=lambda row: (
@@ -687,23 +806,83 @@ def _validate_capability_metadata(target: str, meta: dict) -> None:
             raise ValueError(f"Tool already has a Skill: {skill.ref}")
 
 
-def approve(name: str) -> dict:
-    with NOTE_WRITE_LOCK:
-        return _approve(name)
+def _rollback_mutations(
+    backups: list[tuple[Path, bytes | None]],
+    moved_archives: list[tuple[Path, Path, bytes]],
+) -> None:
+    """Restore every mutated or archived Article byte-for-byte under NOTE_WRITE_LOCK."""
+    for original, destination, original_bytes in reversed(moved_archives):
+        try:
+            destination.unlink(missing_ok=True)
+        except OSError:
+            pass
+        original.parent.mkdir(parents=True, exist_ok=True)
+        original.write_bytes(original_bytes)
+    for target_path, original_bytes in reversed(backups):
+        if original_bytes is None:
+            target_path.unlink(missing_ok=True)
+        else:
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            target_path.write_bytes(original_bytes)
 
 
-def _approve(name: str) -> dict:
+def _finalize_generated_origin(item: dict) -> None:
+    origin = item.get("generated_origin")
+    generation_params = item.get("generation_params")
+    if not origin or not generation_params:
+        return
+    target = item["target"]
+
+    def complete_matching_event(origin_meta: dict) -> None:
+        if origin_meta.get("params") != generation_params:
+            return
+        origin_meta["status"] = "completed"
+        origin_meta["generated_runbook"] = f"[[{target[:-3]}]]"
+        origin_meta["status_updated"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+
+    mutate_note_metadata(origin, complete_matching_event)
+
+
+def _record_optimizer_published(item: dict) -> None:
+    meta = item["meta"]
+    if not meta.get("optimization"):
+        return
+    # Publication has committed. Failure to retain optional optimizer
+    # evidence must never turn this approval into a replayable failure.
+    try:
+        from ..execution.optimization.experience import published
+        published(meta["optimization"], item["name"])
+    except Exception as exc:
+        warning = str(item["result"].get("evidence_warning", ""))
+        item["result"]["evidence_warning"] = (warning + "; " if warning else "") + (
+            "Instructions approved; optimizer lesson was not retained: " + str(exc)[:300]
+        )
+
+
+def _apply_proposal_locked(
+    path: Path,
+    meta: dict,
+    body: str,
+    *,
+    ignoring_staging: set[str],
+    ignoring_archive_targets: set[str],
+    allow_paired_skill_auto: bool,
+    backups: list[tuple[Path, bytes | None]],
+    moved_archives: list[tuple[Path, Path, bytes]],
+) -> dict:
+    """Validate and apply one proposal's file mutation under NOTE_WRITE_LOCK."""
     from ..execution.optimization.admission import review_blocker
     from .system import assert_system_article_writable
 
-    path, meta, body = _load_proposal(name)
     if blocker := review_blocker(Note(str(path.relative_to(CONFIG.vault_dir)), str(meta.get("title") or path.stem), meta, body)):
         raise ValueError(blocker)
     target = str(meta.get("target", "")).strip()
     assert_system_article_writable(target)
     action = meta.get("action", "create")
     existing = validate_proposal_target(target, action)
-    expected_review_class = review_class_for_task(str(meta.get("task", "")))
+    accepted = iter_notes()
+    accepted_resolver = Resolver(accepted)
+    expected_review_class = review_class_for_task(str(meta.get("task", "")), accepted_resolver)
     review_class = str(meta.get("review_class") or expected_review_class)
     if review_class not in REVIEW_CLASSES or review_class != expected_review_class:
         raise ValueError("proposal review class does not match its accepted Task")
@@ -711,7 +890,7 @@ def _approve(name: str) -> dict:
         raise ValueError("runtime Observations are lifecycle-owned, not wiki proposals")
     conflicts = []
     for pending in CONFIG.staging_dir.glob("*.md"):
-        if pending == path:
+        if pending.name in ignoring_staging:
             continue
         pending_meta, _ = article_format.loads(pending.read_text(encoding="utf-8"))
         if str(pending_meta.get("target", "")) == target:
@@ -720,30 +899,31 @@ def _approve(name: str) -> dict:
         raise ValueError(
             "multiple pending proposals target this Article; reject stale copies first"
         )
-    base_sha256 = str(meta.get("base_sha256", ""))
-    accepted_path = CONFIG.vault_dir / target
-    if base_sha256 and accepted_path.is_file():
-        current_sha256 = hashlib.sha256(accepted_path.read_bytes()).hexdigest()
-        if current_sha256 != base_sha256:
-            raise ValueError(
-                "accepted Article changed after this proposal was drafted; reject it and rerun the Task"
-            )
-    evidence_warning = ""
+    effective_body, rebased = _resolve_proposal_body(
+        meta, existing, body, accepted_resolver, review_class,
+    )
+    evidence_warning = (
+        "Accepted Article changed in another section; edits rebased cleanly onto the current text."
+        if rebased else ""
+    )
     approved_links = []
     if review_class == "link":
-        evidence_warning = _validate_link_evidence(meta, existing, body, Resolver(iter_notes()))
+        link_warning = _validate_link_evidence(
+            meta, existing, effective_body, accepted_resolver,
+            rebased=rebased, staged_body=body,
+        )
+        if link_warning:
+            evidence_warning = f"{evidence_warning}; {link_warning}" if evidence_warning else link_warning
         approved_links = [{"source": existing.ref, "target": evidence["ref"]}
                           for evidence in meta["link_evidence"] if evidence["change"] == "added"]
     if action == "archive":
-        if blocker := merge_archive_blocker(meta):
+        if blocker := merge_archive_blocker(meta, ignoring_staging=ignoring_staging):
             raise ValueError(blocker)
         if existing.kind != "knowledge":
             raise ValueError("only ordinary Knowledge Articles may be archived")
-        accepted = iter_notes()
-        accepted_resolver = Resolver(accepted)
         inbound = []
         for note in accepted:
-            if note.ref == existing.ref:
+            if note.ref == existing.ref or note.path in ignoring_archive_targets:
                 continue
             if any(
                 (resolved := accepted_resolver.resolve(raw)) is not None
@@ -756,36 +936,38 @@ def _approve(name: str) -> dict:
                 "archive target still has accepted inbound links: " + ", ".join(inbound[:12])
             )
         destination = _archive_destination(target)
+        original = CONFIG.vault_dir / target
+        original_bytes = original.read_bytes()
         destination.parent.mkdir(parents=True, exist_ok=True)
-        (CONFIG.vault_dir / target).rename(destination)
-        try:
-            archived = load_note(str(destination.relative_to(CONFIG.vault_dir)))
-            if archived is None:
-                raise ValueError("archived Article could not be read")
-            mutate_note_metadata(archived, lambda fields: fields.update({
-                "article_status": "deprecated",
-                "archived_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "archive_reason": str(meta.get("reason", ""))[:400],
-            }))
-        except Exception:
-            destination.rename(CONFIG.vault_dir / target)
-            raise
-        review_outcome = _record_review_decision(path.name, meta, target, "approved")
-        path.unlink()
-        reconcile_origin_review_task(str(meta.get("task", "")))
-        git_commit(
-            f"[review] archive: {target} (from {meta.get('agent', '?')})",
-            [target, str(destination.relative_to(CONFIG.vault_dir))],
-        )
-        from .index import INDEX
-
-        INDEX.sync()
-        notify_link_review(path.name, meta, "approved")
+        original.rename(destination)
+        moved_archives.append((original, destination, original_bytes))
+        archived = load_note(str(destination.relative_to(CONFIG.vault_dir)))
+        if archived is None:
+            raise ValueError("archived Article could not be read")
+        mutate_note_metadata(archived, lambda fields: fields.update({
+            "article_status": "deprecated",
+            "archived_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "archive_reason": str(meta.get("reason", ""))[:400],
+        }))
+        moved_rel = str(destination.relative_to(CONFIG.vault_dir))
         return {
-            "archived": target,
-            "moved_to": str(destination.relative_to(CONFIG.vault_dir)),
-            "review_outcome": review_outcome,
+            "name": path.name,
+            "path": path,
+            "meta": meta,
+            "target": target,
+            "action": "archive",
+            "review_class": review_class,
+            "approved_links": [],
+            "commit_paths": [target, moved_rel],
+            "companions": [],
+            "result": {
+                "archived": target,
+                "moved_to": moved_rel,
+            },
+            "generated_origin": None,
+            "generation_params": None,
         }
+
     origin_ref = str(meta.get("task", "")).strip().strip("[]")
     origin = resolver().resolve(origin_ref) if origin_ref else None
     proposal_context = meta.get("event_context", {})
@@ -805,15 +987,15 @@ def _approve(name: str) -> dict:
         from ..execution.assignments import library_candidates
         from .dependencies import dependency_resolver
 
-        validate_generated_runbook(target, body, generation_params, meta.get("skills"))
-        accepted_resolver = dependency_resolver(resolver())
-        current_catalog = library_candidates(accepted_resolver)
+        validate_generated_runbook(target, effective_body, generation_params, meta.get("skills"))
+        dep_resolver = dependency_resolver(resolver())
+        current_catalog = library_candidates(dep_resolver)
         # The event catalog is a candidate set, not a durable grant. Recheck the
         # accepted 1:1 pairs at publication after any intervening Library edits.
-        validate_generated_runbook(target, body, {**generation_params, **current_catalog}, meta["skills"])
+        validate_generated_runbook(target, effective_body, {**generation_params, **current_catalog}, meta["skills"])
         for raw in meta["skills"]:
-            skill = accepted_resolver.resolve(raw)
-            tool = accepted_resolver.resolve(str(skill.meta.get("tool", ""))) if skill else None
+            skill = dep_resolver.resolve(raw)
+            tool = dep_resolver.resolve(str(skill.meta.get("tool", ""))) if skill else None
             if not tool or tool.ref != skill.ref.replace("Skills/", "Tools/", 1):
                 raise ValueError("generated Runbook Skill-to-Tool pair changed before approval")
 
@@ -836,8 +1018,9 @@ def _approve(name: str) -> dict:
     else:
         note_meta.update({k: v for k, v in meta.items()
                           if k not in ("proposal", "action", "target", "reason", "proposed_at",
-                                       "agent", "task", "run_id", "base_sha256", "event_context",
-                                       "review_class", "link_evidence", "proposal_body_sha256", "refinement", "optimization")})
+                                       "agent", "task", "run_id", "base_sha256", "base_edits",
+                                       "event_context", "review_class", "link_evidence",
+                                       "proposal_body_sha256", "refinement", "optimization")})
     if generated:
         note_meta["kind"] = "runbook"
         note_meta["task"] = f"[[{generation_params['target_task']}]]"
@@ -848,63 +1031,226 @@ def _approve(name: str) -> dict:
     note_meta["approved_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
     note_meta["provenance"] = f"proposed by {meta.get('agent', '?')} (task {meta.get('task', '-')})"
     _validate_capability_metadata(target, note_meta)
-    body = normalize_article_body(body, str(note_meta.get("title") or Path(target).stem))
-    tool_preimage = (
-        accepted_path.read_bytes()
-        if accepted_path.is_file() and str(note_meta.get("kind", "")).lower() == "tool"
-        else None
-    )
-    write_note(target, note_meta, body)
+    final_body = normalize_article_body(effective_body, str(note_meta.get("title") or Path(target).stem))
+    accepted_path = CONFIG.vault_dir / target
+    backups.append((accepted_path, accepted_path.read_bytes() if accepted_path.is_file() else None))
+    write_note(target, note_meta, final_body)
 
-    paired_skill = None
     companions = (
         _pending_skill_pairs(target.removesuffix(".md"))
         if str(note_meta.get("kind", "")).lower() == "tool"
         else []
     )
-    if companions:
-        try:
-            paired_result = approve(companions[0].name)
-        except Exception as exc:
-            if tool_preimage is None:
-                accepted_path.unlink(missing_ok=True)
-            else:
-                accepted_path.write_bytes(tool_preimage)
-            raise ValueError(f"paired Skill approval failed: {exc}") from exc
-        paired_skill = str(paired_result.get("approved", ""))
-
-    if generated:
-        if origin:
-            def complete_matching_event(origin_meta: dict) -> None:
-                if origin_meta.get("params") != generation_params:
-                    return
-                origin_meta["status"] = "completed"
-                origin_meta["generated_runbook"] = f"[[{target[:-3]}]]"
-                origin_meta["status_updated"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-
-            mutate_note_metadata(origin, complete_matching_event)
-    review_outcome = _record_review_decision(path.name, meta, target, "approved")
-    path.unlink()
-    reconcile_origin_review_task(str(meta.get("task", "")))
-    git_commit(f"[review] approve: {target} (from {meta.get('agent', '?')})", [target])
-    from .index import INDEX
-    INDEX.sync()
-    if meta.get("optimization"):
-        # Publication has committed. Failure to retain optional optimizer
-        # evidence must never turn this approval into a replayable failure.
-        try:
-            from ..execution.optimization.experience import published
-            published(meta["optimization"], path.name)
-        except Exception as exc:
-            evidence_warning = (evidence_warning + "; " if evidence_warning else "") + (
-                "Instructions approved; optimizer lesson was not retained: " + str(exc)[:300])
-    notify_link_review(path.name, {**meta, "review_class": review_class}, "approved", links=approved_links)
+    if companions and not allow_paired_skill_auto and companions[0].name not in ignoring_staging:
+        raise ValueError(
+            f"Tool proposal requires including its paired pending Skill in the group: {companions[0].name}"
+        )
     return {
-        "approved": target,
-        "paired_skill": paired_skill,
-        "for_agent": generation_params.get("target_agent") if generated else None,
-        "evidence_warning": evidence_warning,
-        "review_outcome": review_outcome,
+        "name": path.name,
+        "path": path,
+        "meta": meta,
+        "target": target,
+        "action": action,
+        "review_class": review_class,
+        "approved_links": approved_links,
+        "commit_paths": [target],
+        "companions": companions,
+        "result": {
+            "approved": target,
+            "paired_skill": None,
+            "for_agent": generation_params.get("target_agent") if generated else None,
+            "evidence_warning": evidence_warning,
+        },
+        "generated_origin": origin if generated and origin else None,
+        "generation_params": generation_params if generated else None,
+    }
+
+
+def approve(name: str) -> dict:
+    from .index import INDEX
+
+    backups: list[tuple[Path, bytes | None]] = []
+    moved_archives: list[tuple[Path, Path, bytes]] = []
+    applied: list[dict] = []
+    with NOTE_WRITE_LOCK:
+        path, meta, body = _load_proposal(name)
+        try:
+            primary = _apply_proposal_locked(
+                path, meta, body,
+                ignoring_staging={path.name},
+                ignoring_archive_targets=set(),
+                allow_paired_skill_auto=True,
+                backups=backups,
+                moved_archives=moved_archives,
+            )
+            applied.append(primary)
+            companions = primary.get("companions") or []
+            if companions:
+                try:
+                    skill_path, skill_meta, skill_body = _load_proposal(companions[0].name)
+                    paired = _apply_proposal_locked(
+                        skill_path, skill_meta, skill_body,
+                        ignoring_staging={path.name, skill_path.name},
+                        ignoring_archive_targets=set(),
+                        allow_paired_skill_auto=False,
+                        backups=backups,
+                        moved_archives=moved_archives,
+                    )
+                except Exception as exc:
+                    raise ValueError(f"paired Skill approval failed: {exc}") from exc
+                applied.append(paired)
+                primary["result"]["paired_skill"] = str(paired["target"])
+            decisions = [
+                {
+                    "proposal_id": item["name"],
+                    "run_id": str(item["meta"].get("run_id", "")),
+                    "task_ref": str(item["meta"].get("task", "")),
+                    "target": item["target"],
+                    "decision": "approved",
+                }
+                for item in applied
+                if str(item["meta"].get("run_id", ""))
+            ]
+            if decisions:
+                INDEX.record_review_decisions(decisions)
+        except Exception:
+            _rollback_mutations(backups, moved_archives)
+            raise
+        for item in applied:
+            _finalize_generated_origin(item)
+            item["path"].unlink()
+        for task_ref in dict.fromkeys(str(item["meta"].get("task", "")) for item in applied):
+            if task_ref:
+                reconcile_origin_review_task(task_ref)
+
+    # Release NOTE_WRITE_LOCK before git subprocesses and HTTP embedding sync.
+    commit_paths = list(dict.fromkeys(p for item in applied for p in item["commit_paths"]))
+    action_label = "archive" if primary["action"] == "archive" else "approve"
+    git_commit(
+        f"[review] {action_label}: {primary['target']} (from {primary['meta'].get('agent', '?')})",
+        commit_paths,
+    )
+    INDEX.sync()
+    for item in applied:
+        _record_optimizer_published(item)
+        notify_link_review(
+            item["name"],
+            {**item["meta"], "review_class": item["review_class"]},
+            "approved",
+            links=item["approved_links"] if item["action"] != "archive" else None,
+        )
+    primary_run_id = str(primary["meta"].get("run_id", ""))
+    primary["result"]["review_outcome"] = (
+        INDEX.review_outcome(primary_run_id)
+        if primary_run_id
+        else {
+            "run_id": "",
+            "approved_count": 0,
+            "rejected_count": 0,
+            "approved_targets": [],
+            "rejected_targets": [],
+        }
+    )
+    return primary["result"]
+
+
+def approve_review_group(names: list[str]) -> dict:
+    """Atomically validate and publish a group of proposals (e.g. a Merge bundle).
+
+    Creates/updates run before archives so inbound-link and Merge retained-content
+    checks observe the updated graph. Any failure rolls back all file mutations
+    before releasing ``NOTE_WRITE_LOCK``. Decisions are recorded in one SQLite
+    transaction, followed by one git commit and one index sync outside the lock.
+    """
+    from .index import INDEX
+
+    if (not isinstance(names, list) or not 1 <= len(names) <= MAX_REVIEW_GROUP
+            or any(not isinstance(name, str) or not name.strip() for name in names)):
+        raise ValueError(f"group approval requires 1-{MAX_REVIEW_GROUP} proposal filenames")
+    clean_names = [name.strip() for name in names]
+    if len(set(clean_names)) != len(clean_names):
+        raise ValueError("group approval contains duplicate proposal names")
+
+    backups: list[tuple[Path, bytes | None]] = []
+    moved_archives: list[tuple[Path, Path, bytes]] = []
+    applied: list[dict] = []
+    decisions: list[dict] = []
+    with NOTE_WRITE_LOCK:
+        loaded = [_load_proposal(name) for name in clean_names]
+        targets = [str(meta.get("target", "")).strip() for _path, meta, _body in loaded]
+        if len(set(targets)) != len(targets):
+            raise ValueError("group approval cannot contain multiple proposals targeting the same Article")
+        group_names = {path.name for path, _meta, _body in loaded}
+        group_archive_targets = {
+            str(meta.get("target", "")).strip()
+            for _path, meta, _body in loaded
+            if meta.get("action", "create") == "archive"
+        }
+
+        def _order(entry: tuple[int, tuple[Path, dict, str]]) -> tuple[int, int, int]:
+            idx, (_path, meta, _body) = entry
+            action = str(meta.get("action", "create"))
+            kind = str(meta.get("kind", "")).strip().lower()
+            action_rank = 1 if action == "archive" else 0
+            kind_rank = 0 if kind == "tool" else 2 if kind == "skill" else 1
+            return (action_rank, kind_rank, idx)
+
+        ordered = [item for _idx, item in sorted(enumerate(loaded), key=_order)]
+        try:
+            for path, meta, body in ordered:
+                item = _apply_proposal_locked(
+                    path, meta, body,
+                    ignoring_staging=group_names,
+                    ignoring_archive_targets=group_archive_targets,
+                    allow_paired_skill_auto=False,
+                    backups=backups,
+                    moved_archives=moved_archives,
+                )
+                applied.append(item)
+            decisions = [
+                {
+                    "proposal_id": item["name"],
+                    "run_id": str(item["meta"].get("run_id", "")),
+                    "task_ref": str(item["meta"].get("task", "")),
+                    "target": item["target"],
+                    "decision": "approved",
+                }
+                for item in applied
+                if str(item["meta"].get("run_id", ""))
+            ]
+            if decisions:
+                INDEX.record_review_decisions(decisions)
+        except Exception:
+            _rollback_mutations(backups, moved_archives)
+            raise
+        for item in applied:
+            _finalize_generated_origin(item)
+            item["path"].unlink()
+        for task_ref in dict.fromkeys(str(item["meta"].get("task", "")) for item in applied):
+            if task_ref:
+                reconcile_origin_review_task(task_ref)
+
+    # Release NOTE_WRITE_LOCK before git subprocesses and HTTP embedding sync.
+    commit_paths = list(dict.fromkeys(p for item in applied for p in item["commit_paths"]))
+    git_commit(f"[review] approve group ({len(applied)} proposals)", commit_paths)
+    INDEX.sync()
+    for item in applied:
+        _record_optimizer_published(item)
+        notify_link_review(
+            item["name"],
+            {**item["meta"], "review_class": item["review_class"]},
+            "approved",
+            links=item["approved_links"] if item["action"] != "archive" else None,
+        )
+    review_outcomes = {
+        run_id: INDEX.review_outcome(run_id)
+        for run_id in dict.fromkeys(d["run_id"] for d in decisions)
+    }
+    return {
+        "approved": [item["result"] for item in applied],
+        "count": len(applied),
+        "targets": [item["target"] for item in applied],
+        "review_outcomes": review_outcomes,
     }
 
 

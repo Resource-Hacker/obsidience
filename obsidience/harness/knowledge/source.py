@@ -708,17 +708,29 @@ def list_sources() -> dict:
 
     rows = INDEX.sources()
     sources = []
-    registered: set[str] = set()
     for row in rows:
-        registered.add(row["path"])
         status = _restore(row)
         sources.append(_row_doc(row, status=status))
+    source_paths = getattr(INDEX, "source_paths", None)
+    if callable(source_paths):
+        registered = set(source_paths())
+    else:
+        with INDEX.lock:
+            registered = {
+                row[0]
+                for row in INDEX.db.execute("SELECT path FROM source_evidence")
+            }
+    registered.update(row["path"] for row in rows)
     unregistered = []
     for lane in (*SOURCE_LANE_EVENTS, "system"):
         lane_root = CONFIG.source_dir / lane
         if lane_root.exists():
             for path in sorted(lane_root.rglob("*.md")):
-                relative = ("system/" + path.relative_to(lane_root).as_posix()) if lane == "system" else str(path.relative_to(CONFIG.source_dir))
+                relative = (
+                    ("system/" + path.relative_to(lane_root).as_posix())
+                    if lane == "system"
+                    else path.relative_to(CONFIG.source_dir).as_posix()
+                )
                 if relative not in registered:
                     unregistered.append(relative)
     return {

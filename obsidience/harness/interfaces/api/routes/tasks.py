@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import time
+from dataclasses import replace
+from datetime import datetime
 
 from croniter import croniter
 from fastapi import APIRouter, HTTPException
@@ -14,7 +16,7 @@ from ....execution.assignments import ensure_task_runbook
 from ....execution.executor import task_descendants
 from ....execution.ledger import current_task_issue
 from ....execution.optimization import AUDITOR
-from ....knowledge.dependencies import task_exclusion_path, task_taxonomy_path
+from ....knowledge.dependencies import assigned_tasks, task_exclusion_path, task_taxonomy_path
 from ....knowledge.index import INDEX
 from ....knowledge.links import metadata_ref
 from ....knowledge.tasks import task_triggers
@@ -24,6 +26,17 @@ from ....models import runtime as model_runtime
 from ....realtime import runtime as realtime
 
 router = APIRouter()
+
+CLOUD_SESSION_TASKS = frozenset({
+    AUDITOR,
+    "Tasks/curate",
+    "Tasks/ingest",
+    "Tasks/improve",
+    "Tasks/merge",
+    "Tasks/link",
+    "Tasks/research/question",
+    "Tasks/research/learn",
+})
 
 
 def _is_enabled(value: object) -> bool:
@@ -112,7 +125,7 @@ def tasks():
         next_run = None
         if schedule and status in ("pending", "completed", "failed", "running"):
             try:
-                next_run = croniter(str(schedule), time.time()).get_next(float)
+                next_run = croniter(str(schedule), datetime.now().astimezone()).get_next(float)
             except (ValueError, KeyError):
                 pass
         out.append({"ref": n.ref, "title": n.title,
@@ -126,8 +139,8 @@ def tasks():
                     "reasoning_effort": effort,
                     "model": model,
                     "resolved_model": resolved_model,
-                    # Accepts Codex/Claude Code session models for its optimizer sessions.
-                    "session_models": n.ref == AUDITOR,
+                    # Accepts Antigravity/Codex/Claude Code session models for Audit and cloud-synthesis Knowledge Tasks.
+                    "session_models": n.ref in CLOUD_SESSION_TASKS,
                     "triggers": list(task_triggers(n.meta)),
                     "queue_depth": len(n.meta.get("event_queue", []))
                     if isinstance(n.meta.get("event_queue"), list) else 0,
@@ -152,7 +165,7 @@ async def create_task(payload: dict):
     schedule = str(payload.get("schedule") or "").strip()
     if schedule:
         try:
-            croniter(schedule, time.time()).get_next(float)
+            croniter(schedule, datetime.now().astimezone()).get_next(float)
         except (ValueError, KeyError) as exc:
             raise HTTPException(400, f"invalid cron schedule: {schedule}") from exc
     raw_params = payload.get("params") or {}
@@ -212,9 +225,12 @@ async def set_task_model(ref: str, payload: dict):
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     if model_runtime.is_cloud(model):
-        if note.ref != AUDITOR:
-            # Cloud CLIs answer whole sessions; they cannot run this Task's native Tool loop.
-            raise HTTPException(400, "Codex and Claude Code models serve Audit's optimizer sessions only")
+        if note.ref not in CLOUD_SESSION_TASKS:
+            # Cloud CLIs answer whole sessions; they cannot run an ordinary Task's native Tool loop.
+            raise HTTPException(
+                400,
+                "Antigravity, Codex, and Claude Code models serve Audit and cloud-synthesis Knowledge Tasks only",
+            )
         offered = await asyncio.to_thread(model_runtime.cloud_catalog)
         if model not in {row["id"] for row in offered if row["available"]}:
             raise HTTPException(400, f"{model} is not offered by the installed, signed-in CLI")
@@ -315,7 +331,7 @@ async def run_now(ref: str, payload: dict | None = None):
         expected = (payload or {}).get("retry_run_id")
         if not isinstance(expected, str) or not expected:
             raise HTTPException(400, "retry_run_id must name the exact previous attempt")
-        if any(key in (payload or {}) for key in ("params", "model")):
+        if any(key in (payload or {}) for key in ("params", "model", "agent_ref")):
             raise HTTPException(400, "retry preserves the occurrence inputs and Task model")
         try:
             return scheduler.retry_failed_occurrence(note, expected)
@@ -328,6 +344,21 @@ async def run_now(ref: str, payload: dict | None = None):
         stored.get("activation_key") or stored.get("event")
     ):
         raise HTTPException(409, "retry must name the exact failed attempt; its inputs and waiting queue are retained")
+    requested_agent = (payload or {}).get("agent_ref")
+    selected_agent = None
+    if requested_agent is not None:
+        if not isinstance(requested_agent, str) or not requested_agent.strip():
+            raise HTTPException(400, "agent_ref must name an accepted Agent")
+        accepted_res = resolver(include_system=False)
+        canonical_agent = metadata_ref(requested_agent)
+        selected_agent = accepted_res.resolve(canonical_agent) if canonical_agent else None
+        if (not selected_agent or selected_agent.kind != "agent"
+                or selected_agent.meta.get("article_status") == "deprecated"):
+            raise HTTPException(400, f"agent not found: {requested_agent}")
+        task_assignee = metadata_ref(str(note.meta.get("assignee", "")))
+        if (selected_agent.ref != task_assignee
+                and not any(task.ref == note.ref for task in assigned_tasks(selected_agent, accepted_res))):
+            raise HTTPException(400, f"agent {selected_agent.ref} is not assigned to {note.ref}")
     try:
         requested_effort = (payload or {}).get("reasoning_effort", note.meta.get("reasoning_effort"))
         effort = llm.normalize_reasoning_effort(requested_effort)
@@ -353,7 +384,11 @@ async def run_now(ref: str, payload: dict | None = None):
     from ....execution.completion import validate_computer_outcome
 
     stored_params = note.meta.get("params")
-    preserve_pending = str(note.meta.get("status", "")) == "pending" and "params" not in (payload or {})
+    preserve_pending = (
+        str(note.meta.get("status", "")) == "pending"
+        and "params" not in (payload or {})
+        and requested_agent is None
+    )
     expected_key = (payload or {}).get("expected_activation_key")
     if expected_key is not None:
         if not isinstance(expected_key, str) or not expected_key:
@@ -367,9 +402,13 @@ async def run_now(ref: str, payload: dict | None = None):
     )
     if outcome_error:
         raise HTTPException(400, outcome_error)
+    launch_note = (
+        replace(note, meta={**note.meta, "assignee": f"[[{selected_agent.ref}]]"})
+        if selected_agent is not None else note
+    )
     try:
         scheduler.launch(
-            note,
+            launch_note,
             owner_requested=True,
             reasoning_effort=effort,
             model=model,
@@ -378,9 +417,13 @@ async def run_now(ref: str, payload: dict | None = None):
     except RuntimeError as exc:
         raise HTTPException(409, str(exc)) from exc
     preference = model or model_runtime.normalize_model(note.meta.get("model"))
-    agent_ref = metadata_ref(str(note.meta.get("assignee", ""))) or "Agents/Executive/Executive"
+    agent_ref = (
+        selected_agent.ref if selected_agent is not None
+        else metadata_ref(str(note.meta.get("assignee", ""))) or "Agents/Executive/Executive"
+    )
     return {
         "started": note.ref,
+        "agent_ref": agent_ref,
         "reasoning_effort": effort,
         "model": preference,
         "resolved_model": model_runtime.resolve_model(preference, agent_ref).id,

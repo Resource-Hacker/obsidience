@@ -1,12 +1,8 @@
 ---
 type: tool
 title: window.place
-description: Move or resize a current application window or Obsidience pane. Call
-  directly with target:{kind:application|pane,name:<exact Scene name>} and destination:{surface:<destination
-  Surface>,tile?:{left,top,right,bottom}}. External apps use kind:application, even
-  when called panes. Omit tile to move to another Surface. No screenshot, click, close,
-  detach or prior activation is needed. Completion requires the returned destination
-  and observed placement to agree.
+description: Move/resize a window or Obsidience pane directly (external apps use kind:'application';
+  omit tile to move surfaces; verify placement).
 obsidience:
   binding: capability:window.place
   source: obsidience/harness/capabilities/window/place.py

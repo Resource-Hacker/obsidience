@@ -29,6 +29,19 @@ REALTIME_AEC_CAPTURE = "obsidience_realtime_aec_capture"
 REALTIME_AEC_REFERENCE = "obsidience_realtime_aec_reference"
 INTERFACE_KINDS = ("microphone", "speaker", "camera")
 TTS_VOICES = ("starfleet", "hal", "ultron")
+VOICE_LABELS = {
+    "starfleet": "Star Trek Computer",
+    "hal": "HAL",
+    "ultron": "Ultron",
+}
+# Common ASR homophones and natural shorthand for installed voices.
+VOICE_ALIASES = {
+    "howl": "hal",
+    "hall": "hal",
+    "hal 9000": "hal",
+    "hal9000": "hal",
+    "star trek": "starfleet",
+}
 # A healthy graph with a mixer's level meters open reached 2.14 MB as compact
 # pw-dump JSON (1,021 objects, 2026-10-19); the former 2 MiB bound then read as a
 # lost UMA-8 reference, stopped voice and refused every restart.
@@ -84,7 +97,41 @@ def _read_settings() -> dict[str, Any]:
                 )
         if settings["tts_voice"] not in TTS_VOICES:
             settings["tts_voice"] = DEFAULT_TTS_VOICE
+        raw_aliases = raw.get("tts_voice_aliases")
+        if isinstance(raw_aliases, dict):
+            settings["tts_voice_aliases"] = {
+                key.strip(): value.strip()
+                for key, value in raw_aliases.items()
+                if isinstance(key, str) and key.strip() and isinstance(value, str) and value.strip()
+            }
         return settings
+
+
+def voice_catalog() -> list[dict[str, str]]:
+    return [
+        {"id": voice, "label": VOICE_LABELS.get(voice, voice.title())}
+        for voice in TTS_VOICES
+    ]
+
+
+def resolve_voice(requested: object) -> str:
+    name = requested.strip() if isinstance(requested, str) else ""
+    options = voice_catalog()
+    installed = {voice["id"] for voice in options}
+    if name in installed:
+        return name
+    folded = name.casefold()
+    matches = {voice["id"] for voice in options
+               if folded in {voice["id"].casefold(), voice["label"].casefold()}}
+    aliases = {**VOICE_ALIASES, **_read_settings().get("tts_voice_aliases", {})}
+    matches.update(voice for alias, voice in aliases.items()
+                   if alias.strip().casefold() == folded and voice in installed)
+    if len(matches) == 1:
+        return next(iter(matches))
+    if matches:
+        raise ValueError("Voice name is ambiguous. Use the exact installed voice ID.")
+    available = ", ".join(voice["label"] for voice in options)
+    raise ValueError(f"Voice is not installed. Available voices: {available or 'none'}.")
 
 
 def _write_settings(settings: dict[str, Any]) -> None:
@@ -732,18 +779,12 @@ def speech_runtime() -> dict[str, Any]:
         "tts": "Pocket TTS 3.3.0+9aa7a7f",
         "tts_device": "CPU",
         "voice": current["tts_voice"],
-        "voices": [
-            {"id": "starfleet", "label": "Star Trek Computer"},
-            {"id": "hal", "label": "HAL"},
-            {"id": "ultron", "label": "Ultron"},
-        ],
+        "voices": voice_catalog(),
     }
 
 
 def set_voice(voice: object) -> dict[str, Any]:
-    selected = str(voice or "").strip().lower()
-    if selected not in TTS_VOICES:
-        raise ValueError("voice must be starfleet, hal, or ultron")
+    selected = resolve_voice(voice)
     current = _read_settings()
     current["tts_voice"] = selected
     _write_settings(current)
@@ -752,8 +793,10 @@ def set_voice(voice: object) -> dict[str, Any]:
 
 __all__ = [
     "interface_catalog",
+    "resolve_voice",
     "set_interface",
     "set_voice",
     "speech_runtime",
     "settings",
+    "voice_catalog",
 ]

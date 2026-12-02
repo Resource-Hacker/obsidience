@@ -1,7 +1,10 @@
 ---
 type: tool
 title: task.create
-description: Activate one accepted Task with task and bounded params.
+description: 'Activate one accepted specialist Task with task and bounded params (callable
+  refs: Tasks/research/question, Tasks/research/learn, Tasks/improve, Tasks/link,
+  Tasks/merge, Tasks/archive; wait_for_result for Question/Learn only). For vault.maintenance
+  candidates, pass params.candidate_index (1-based) or params.candidate_key.'
 obsidience:
   binding: capability:task.create
   source: obsidience/harness/capabilities/task/create.py

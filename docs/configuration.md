@@ -34,7 +34,7 @@ the Hardware assignment, stored in the installation's state.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `llm_model` | `"obsidience-gemma"` | Default served model id from the model catalog (`obsidience/harness/models/runtime.py`). Agent and Task Articles that select `auto` resolve through it. Only `Tasks/audit` may select a cloud proposer model (`codex:*`, `claude:*` or `antigravity:*`); trials keep the affected Agent's local model. |
+| `llm_model` | `"obsidience-gemma"` | Default served model id from the model catalog (`obsidience/harness/models/runtime.py`). Agent and Task Articles that select `auto` resolve through it. Cloud session models (`codex:*`, `claude:*` or `antigravity:*`) may be selected via `GET/PATCH /api/tasks` on `Tasks/audit` and the 7 cloud-capable Knowledge and Research Tasks (`Tasks/curate`, `Tasks/ingest`, `Tasks/improve`, `Tasks/merge`, `Tasks/link`, `Tasks/research/question`, `Tasks/research/learn`); Audit trials keep the affected Agent's local model, and cloud Knowledge synthesis falls back fail-closed to the local model. |
 | `task_reasoning_effort` | `"medium"` | Installation default reasoning effort for Tasks that do not set their own. |
 | `llm_temperature` | `0.4` | Sampling temperature for model steps. |
 | `max_steps` | `24` | Tool-loop step cap per activation. |
@@ -48,14 +48,14 @@ the Hardware assignment, stored in the installation's state.
 | --- | --- | --- |
 | `embed_url` | `"http://127.0.0.1:8791"` | The EmbeddingGemma 2 embedding service used by the Knowledge index. |
 | `search_k` | `24` | Candidate count per retrieval lane before fusion. |
-| `rrf_k` | `60` | Reciprocal-rank-fusion constant for combining the lexical and dense lanes. |
+| `rrf_k` | `60` | Reciprocal-rank-fusion constant for score-aware hybrid fusion across the 6-column weighted BM25 lexical lane and EmbeddingGemma 2 dense lane. |
 
 ## Conversation
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `conversation_window` | `true` | Bound each conversation's provider view with a per-conversation anchor that rebases at idle edges (normally six exchanges / 4K estimated tokens, rebasing to three / 2K; unanchored sessions cap at 200 events). `false` disables the window. |
-| `memory_summary` | `true` | Include the Executive's cached Hindsight mental-model pages as one bounded, unverified prompt section. `false` omits them from the prompt and skips background mental-model polling and recall-digest loops while per-turn recall continues. |
+| `memory_summary` | `true` | Include the Executive's cached Hindsight mental-model pages as one bounded, unverified prompt section. `false` omits them from the Executive prompt only; per-turn recall, background mental-model polling, high-proof consolidated-observation promotion and `observations.memory.ready` Curate handoffs continue. |
 
 ## Voice
 
@@ -115,7 +115,7 @@ See [Realtime voice](modules/harness/voice.md) for how these fit together.
 | --- | --- |
 | `OBSIDIENCE_PORT` | Overrides `port`. |
 | `OBSIDIENCE_OPTIMIZER_BACKEND` | `harness2` (default) or `autosaddler`, the retained rollback search backend for `harness.optimize`. |
-| `OBSIDIENCE_SKIP_TURN_BRIDGE` | Set to `1` to suppress the completed-turn Hindsight bridge (set automatically by `models/cloud.py` for Antigravity Audit proposer sessions). |
+| `OBSIDIENCE_SKIP_TURN_BRIDGE` | Set to `1` to suppress the completed-turn Hindsight bridge (set automatically by `models/cloud.py` for Antigravity cloud sessions). |
 | `OBSIDIENCE_MEDIA_CONFIG` | Path of the private Media configuration (default `obsidience/state/media.json`). |
 
 ## Example

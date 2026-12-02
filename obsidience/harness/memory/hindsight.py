@@ -49,21 +49,31 @@ DIGEST_ITEMS = 15
 DIGEST_RECENT_DAYS = 14
 MENTAL_MODELS = (
     ("owner-preferences", "Owner preferences and standing permissions",
-     "Which standing preferences, constraints, corrections and explicit permissions has the owner "
-     "stated for the agents and the workstation? Say who stated each and when, and note any later "
-     "correction or revocation."),
+     "List active standing preferences, constraints, corrections and explicit permissions stated by "
+     "the owner for the agents and workstation. Use concise dated bullets saying who stated each "
+     "and any later correction or revocation; omit superseded trivia."),
     ("workstation-changes", "Workstation state changes",
-     "Which durable changes to the owner's workstation hardware, software, services, configuration "
-     "or layout have been reported? Give their dates and whether each was verified, reverted or superseded."),
+     "List the most important durable changes to the owner's workstation hardware, software, "
+     "services, configuration or layout. Use concise dated bullets stating whether each was "
+     "verified, reverted or superseded; omit routine transient chatter."),
     ("recent-decisions", "Recent decisions and commitments",
-     "Which decisions, commitments and open follow-ups have the owner and the agents made recently? "
-     "Give their dates, current status and any later reversal."),
+     "List recent decisions, commitments and open follow-ups from the last 30 days made by the "
+     "owner and agents. Use concise dated bullets with current status and any later reversal."),
 )
 # Full regeneration (Hindsight's default): the free reflect models could not
 # apply delta edits reliably ("delta operations did not reach the document").
+# Bound retrieval evidence so newly created models stay within reflect's context budget.
 MENTAL_MODEL_TRIGGER = {"mode": "full", "refresh_after_consolidation": True,
                         "fact_types": ["observation", "world", "experience"], "exclude_mental_models": True,
-                        "min_refresh_interval_seconds": 6 * 3600}
+                        "include_chunks": False, "reflect_search_observations_max_tokens": 3000,
+                        "recall_max_tokens": 1536, "min_refresh_interval_seconds": 6 * 3600}
+MAX_PENDING_CURATE_MEMORY = 3
+HIGH_PROOF_MODEL_ID = "high-proof-observations"
+HIGH_PROOF_MODEL_NAME = "High-proof consolidated observations"
+HIGH_PROOF_MIN_COUNT = 3
+HIGH_PROOF_MAX_ITEMS = 25
+HIGH_PROOF_MAX_CHARS = 10_000
+HIGH_PROOF_INTERVAL_SECONDS = 6 * 3600
 
 
 def _parse_iso(stamp) -> float | None:
@@ -252,6 +262,7 @@ class Hindsight:
         # Recall-built stand-ins for pages Hindsight's reflect could not generate.
         # Prompt-only: never captured as Sources or handed to Curate.
         self.digest_pages = {}
+        self.high_proof_last_at = {}
         self.models_due = False
         self.model_error = ""
         # Process-local, content-free telemetry; Hindsight remains the memory owner.
@@ -663,14 +674,13 @@ class Hindsight:
                     self.dirty.discard(bank)
                 if self.models_due:
                     self.models_due = False
-                    if self.memory_summary_enabled:
-                        try:
-                            await self._mental_models()
-                            self.model_error = ""
-                        except Exception as exc:
-                            # Delivery, recall and the memory graph do not depend on pages.
-                            self.model_error = f"Hindsight mental models unavailable ({type(exc).__name__})"
-                            LOG.warning(self.model_error)
+                    try:
+                        await self._mental_models()
+                        self.model_error = ""
+                    except Exception as exc:
+                        # Delivery, recall and the memory graph do not depend on pages.
+                        self.model_error = f"Hindsight mental models unavailable ({type(exc).__name__})"
+                        LOG.warning(self.model_error)
                 recovered = bool(self.error)
                 self.error = ""
                 if recovered:
@@ -815,12 +825,10 @@ class Hindsight:
                     raise RuntimeError("Hindsight backend is unhealthy")
                 await asyncio.gather(*(self._failed_operations(b) for b in tuple(self.banks)))
             # Mental-model refreshes have no webhook. The same rate-limited tick
-            # lets the delivery task notice a new page version when enabled.
-            if self.memory_summary_enabled:
-                self.models_due = True
-                self.wake.set()
-            elif self.extraction_checks:
-                self.wake.set()
+            # lets the delivery task notice new page versions and hand them to Curate
+            # even when standing prompt summaries (memory_summary) are disabled.
+            self.models_due = True
+            self.wake.set()
             if self.error:
                 self.dirty.update(self.banks)
                 self.wake.set()
@@ -832,23 +840,41 @@ class Hindsight:
         except (httpx.HTTPError, TimeoutError, RuntimeError) as exc:
             self.error = f"Hindsight health unavailable ({type(exc).__name__})"
 
-    def _curation_busy(self):
-        # One outstanding page handoff across banks: its Curate occurrence is
-        # queued, active or awaiting Review. FIFO and Review keep their owners.
+    def _curation_busy(self, model_id=None):
+        # Bound outstanding Curate memory handoffs without letting one model
+        # block a different model. Same model already queued/active/in-review
+        # stays blocked; total pending/active/review memory handoffs stay <= MAX_PENDING_CURATE_MEMORY.
         state = INDEX.task_runtime(CURATE) or {}
-        if any(p.get("event") == EVENT for p in state.get("event_queue") or []):
+        queued = [p for p in (state.get("event_queue") or [])
+                  if isinstance(p, dict) and p.get("event") == EVENT]
+        active_params = state.get("params") if isinstance(state.get("params"), dict) else {}
+        active_memory = (state.get("status") not in {"completed", "cancelled", "draft"}
+                         and active_params.get("event") == EVENT)
+        reviews = self._sql(
+            "SELECT activation_key, json_extract(state,'$.params.mental_model_id') "
+            "FROM task_activations WHERE task_ref=? AND json_extract(state,'$.status')='review' "
+            "AND json_extract(state,'$.params.event')=?", (CURATE, EVENT))
+        if model_id is None:
+            return bool(queued or active_memory or reviews)
+        if any(p.get("mental_model_id") == model_id for p in queued):
             return True
-        if (state.get("status") not in {"completed", "cancelled", "draft"}
-                and (state.get("params") or {}).get("event") == EVENT):
+        if active_memory and active_params.get("mental_model_id") == model_id:
             return True
-        return bool(self._sql(
-            "SELECT 1 FROM task_activations WHERE task_ref=? AND json_extract(state,'$.status')='review' "
-            "AND json_extract(state,'$.params.event')=? LIMIT 1", (CURATE, EVENT)))
+        if any(row[1] == model_id for row in reviews):
+            return True
+        outstanding = {
+            p.get("activation_key") or f"queue:{idx}:{p.get('mental_model_id', '')}"
+            for idx, p in enumerate(queued)
+        }
+        if active_memory:
+            outstanding.add(active_params.get("activation_key")
+                            or f"active:{active_params.get('mental_model_id', '')}")
+        for row in reviews:
+            outstanding.add(row[0] or f"review:{row[1] or ''}")
+        return len(outstanding) >= MAX_PENDING_CURATE_MEMORY
 
     async def _mental_models(self, *, force: bool = False):
         """Provision the Executive mental models; hand each new page version to Curate once."""
-        if not force and not self.memory_summary_enabled:
-            return
         bank = next((b for b, ref in self.banks.items() if ref == EXECUTIVE), None)
         if bank is None or self.curation_paused:
             return
@@ -872,21 +898,107 @@ class Hindsight:
             refreshed = (listed.get(identifier) or {}).get("last_refreshed_at")
             cached = self.model_pages.get((bank, identifier))
             if refreshed and (cached is None or cached.get("last_refreshed_at") != refreshed):
-                # A page read needs no inference. The cached version feeds the
-                # Executive prompt independently of Curate's queue.
+                # A page read needs no inference. The cached version feeds Curate
+                # handoffs (and the Executive prompt when memory_summary is enabled).
                 self.model_pages[(bank, identifier)] = await self.api(
                     "GET", f"{bank}/mental-models/{identifier}", params={"detail": "content"})
-        await self._digest_missing_pages(bank)
+        await self._digest_missing_pages(bank, force=force)
         for identifier, _name, _query in MENTAL_MODELS:
             refreshed = (listed.get(identifier) or {}).get("last_refreshed_at")
             if not refreshed or self.model_seen.get((bank, identifier)) == refreshed:
                 continue
-            if self._curation_busy():
-                return  # The next health tick revisits this refresh.
+            if self._curation_busy(identifier):
+                continue  # Another model may still hand off up to the queue cap.
             model = self.model_pages[(bank, identifier)]
             if not await asyncio.to_thread(self._hand_off_model, bank, model):
-                return  # Scheduler rejection never acknowledges a page version.
+                continue  # Scheduler rejection never acknowledges a page version.
             self.model_seen[(bank, identifier)] = model.get("last_refreshed_at")
+        await asyncio.to_thread(self._hand_off_high_proof_observations, bank)
+
+    def _high_proof_last_at(self, bank) -> float:
+        if bank not in self.high_proof_last_at:
+            rows = self._sql("SELECT value FROM conversation_state WHERE key=?",
+                             (f"hindsight_high_proof_at:{bank}",))
+            try:
+                self.high_proof_last_at[bank] = float(rows[0][0]) if rows else 0.0
+            except (TypeError, ValueError):
+                self.high_proof_last_at[bank] = 0.0
+        return self.high_proof_last_at[bank]
+
+    def _hand_off_high_proof_observations(self, bank) -> bool:
+        """Batch newly accumulated high-proof consolidated observations for Curate (no LLM call)."""
+        records = self.records.get(bank)
+        if not records:
+            return False
+        now = time.time()
+        if now - self._high_proof_last_at(bank) < HIGH_PROOF_INTERVAL_SECONDS:
+            return False
+        if self._curation_busy(HIGH_PROOF_MODEL_ID):
+            return False
+        promoted = dict(self._sql(
+            "SELECT memory_id, content_hash FROM memory_promotions "
+            "WHERE bank=? AND memory_id LIKE 'observation:%'", (bank,)))
+        candidates = []
+        for row in list(records.values()):
+            if (row.get("fact_type") != "observation"
+                    or row.get("state", "valid") != "valid"):
+                continue
+            try:
+                proof_count = int(row.get("proof_count") or 0)
+            except (TypeError, ValueError):
+                continue
+            if proof_count < HIGH_PROOF_MIN_COUNT:
+                continue
+            text = " ".join(str(row.get("text") or "").split())
+            obs_id = str(row.get("id") or "").strip()
+            if not text or not obs_id:
+                continue
+            obs_hash = hashlib.sha256(text.encode()).hexdigest()[:20]
+            if promoted.get("observation:" + obs_id) == obs_hash:
+                continue
+            updated_ts = _parse_iso(row.get("updated_at") or row.get("mentioned_at")) or 0.0
+            candidates.append((proof_count, updated_ts, obs_id, obs_hash, text, row))
+        if not candidates:
+            return False
+        candidates.sort(key=lambda item: (-item[0], -item[1], item[2]))
+        selected, lines, used_chars = [], [], 0
+        for proof_count, _ts, obs_id, obs_hash, text, row in candidates:
+            if len(selected) >= HIGH_PROOF_MAX_ITEMS:
+                break
+            snippet = text if len(text) <= 1200 else text[:1197] + "..."
+            when = str(row.get("occurred_start") or row.get("mentioned_at")
+                       or row.get("updated_at") or "")[:10]
+            entities = " ".join(str(row.get("entities") or "").split())
+            meta = f"proof={proof_count}" + (f", {when}" if when else "")
+            line = f"- [{meta}] {snippet}" + (f" (entities: {entities})" if entities else "")
+            if selected and used_chars + len(line) + 1 > HIGH_PROOF_MAX_CHARS:
+                break
+            selected.append((obs_id, obs_hash, row))
+            lines.append(line)
+            used_chars += len(line) + 1
+        if not selected:
+            return False
+        refreshed_at = (_max_iso(row.get("updated_at") or row.get("mentioned_at")
+                                 for _oid, _ohash, row in selected)
+                        or datetime.now(timezone.utc).isoformat())
+        header = (f"Deterministic digest of {len(selected)} newly accumulated high-proof "
+                  f"consolidated observations (proof_count >= {HIGH_PROOF_MIN_COUNT}, "
+                  "sorted by proof count and recency).")
+        page = {"id": HIGH_PROOF_MODEL_ID, "name": HIGH_PROOF_MODEL_NAME,
+                "content": header + "\n\n" + "\n".join(lines),
+                "last_refreshed_at": refreshed_at}
+        if not self._hand_off_model(bank, page):
+            return False
+        with INDEX.lock:
+            with contextlib.nullcontext() if INDEX.db.in_transaction else INDEX.db:
+                INDEX.db.executemany(
+                    "INSERT OR REPLACE INTO memory_promotions(bank,memory_id,content_hash) VALUES(?,?,?)",
+                    [(bank, "observation:" + obs_id, obs_hash) for obs_id, obs_hash, _row in selected])
+                INDEX.db.execute(
+                    "INSERT OR REPLACE INTO conversation_state(key,value) VALUES(?,?)",
+                    (f"hindsight_high_proof_at:{bank}", str(now)))
+        self.high_proof_last_at[bank] = now
+        return True
 
     async def _digest_missing_pages(self, bank, *, force: bool = False):
         """Build a recall digest for each page that has no content (no LLM call).
