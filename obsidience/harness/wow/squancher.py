@@ -524,67 +524,17 @@ def _strip_stage_directions_for_speech(text: str) -> str:
 
 
 def _split_speech_segments(text: str) -> list[str]:
-    """Keep short 1-2 sentence replies as one smooth utterance; only split long replies."""
+    """Keep Squancher replies as one continuous SAPI5 stream for glitch-free ONNX playback."""
     clean = _sanitize_panel_text(
         _strip_stage_directions_for_speech(_strip_markdown_for_speech(text)),
         _MAX_SPEECH_CHARS,
     )
     if not clean:
         return []
-    # Keep natural 1-2 sentence utterances continuous so Pocket TTS preserves
-    # smooth prosody with zero SapiFix teardown/reopen pause between sentences.
-    if len(clean) <= 175:
-        return [clean]
-    raw_sentences = [s.strip() for s in _SPEECH_SENTENCE_SPLIT_RE.split(clean) if s.strip()]
-    parts: list[str] = []
-    for sentence in raw_sentences:
-        parts.extend(_split_long_sentence(sentence))
-    if not parts:
-        return [clean]
-
-    merge_cap = _SPEECH_SEG_MAX_CHARS + _SPEECH_SEG_MIN_CHARS
-    merged: list[str] = []
-    i = 0
-    while i < len(parts):
-        seg = parts[i]
-        if len(seg) < _SPEECH_SEG_MIN_CHARS and len(parts) > 1:
-            has_next = (i + 1) < len(parts)
-            if not merged and has_next:
-                parts[i + 1] = f"{seg} {parts[i + 1]}"
-                i += 1
-                continue
-            if merged:
-                prev_combined = len(merged[-1]) + 1 + len(seg)
-                next_combined = (len(seg) + 1 + len(parts[i + 1])) if has_next else 10**9
-                if has_next and next_combined < prev_combined and prev_combined > _SPEECH_SEG_TARGET_CHARS:
-                    parts[i + 1] = f"{seg} {parts[i + 1]}"
-                    i += 1
-                    continue
-                if prev_combined <= merge_cap:
-                    merged[-1] = f"{merged[-1]} {seg}"
-                    i += 1
-                    continue
-                if has_next and next_combined <= merge_cap:
-                    parts[i + 1] = f"{seg} {parts[i + 1]}"
-                    i += 1
-                    continue
-        merged.append(seg)
-        i += 1
-
-    while len(merged) > _MAX_SPEECH_SEGMENTS:
-        best_idx = min(
-            range(len(merged) - 1),
-            key=lambda idx: len(merged[idx]) + len(merged[idx + 1]),
-        )
-        merged[best_idx] = f"{merged[best_idx]} {merged[best_idx + 1]}"
-        del merged[best_idx + 1]
-
-    segments = [
-        sanitized
-        for seg in merged
-        if (sanitized := _sanitize_panel_text(seg, _MAX_SPEECH_CHARS))
-    ]
-    return segments[:_MAX_SPEECH_SEGMENTS] or [clean]
+    # Spoken Players ONNX synthesizes at ~35x real-time sentence-by-sentence inside
+    # one HTTP PCM stream, so keeping the whole reply in one SpeakText call eliminates
+    # mid-reply SapiFix stream teardown/reopen hiccups and segment-handoff races.
+    return [clean]
 
 
 def _resolve_wow_tts_port() -> int:
