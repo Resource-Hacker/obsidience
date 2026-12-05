@@ -648,14 +648,34 @@ def _sanitize_activity_payload(raw: dict[str, Any]) -> dict[str, Any]:
     for idx, step in enumerate((raw.get("steps") or [])[:12], start=1):
         if not isinstance(step, dict):
             continue
-        clean_steps.append({
+        entry: dict[str, Any] = {
             "n": int(step.get("n") or idx),
             "kind": _sanitize_panel_text(step.get("kind") or "step", 24) or "step",
             "title": _sanitize_panel_text(step.get("title") or "", 64),
             "detail": _sanitize_panel_text(step.get("detail") or "", 120),
             "state": _sanitize_panel_text(step.get("state") or "done", 20) or "done",
             "ms": max(0, int(round(float(step.get("ms") or 0)))),
-        })
+        }
+        sk = _sanitize_panel_text(step.get("skill") or "", 48)
+        if sk:
+            entry["skill"] = sk
+        raw_step_refs = step.get("refs")
+        if isinstance(raw_step_refs, list):
+            clean_refs: list[str] = []
+            seen_r: set[str] = set()
+            for r in raw_step_refs:
+                if not isinstance(r, str):
+                    continue
+                cr = _sanitize_panel_text(r.strip().removesuffix(".md"), 100)
+                if not cr or cr.startswith("source://") or cr in seen_r:
+                    continue
+                seen_r.add(cr)
+                clean_refs.append(cr)
+                if len(clean_refs) >= 4:
+                    break
+            if clean_refs:
+                entry["refs"] = clean_refs
+        clean_steps.append(entry)
     out["steps"] = clean_steps
     return out
 
@@ -1638,6 +1658,16 @@ def _format_live_grounding(live_ctx: dict[str, Any] | None, sv_summary: dict[str
             blocks.append("Current Target: " + " ".join(t_bits) + f" [{', '.join(flags)}]")
         else:
             blocks.append("Current Target: none selected")
+
+        pet = live_ctx.get("pet") if isinstance(live_ctx.get("pet"), dict) else {}
+        if pet.get("exists"):
+            pname = str(pet.get("name") or "Squanchy").strip() or "Squanchy"
+            if pet.get("isDead"):
+                blocks.append(f"Companion Pet: {pname} [DEAD]")
+            elif pet.get("healthPct") is not None:
+                blocks.append(f"Companion Pet: {pname} ({int(round(float(pet['healthPct'])))}% HP)")
+            else:
+                blocks.append(f"Companion Pet: {pname} [alive]")
 
         recent_kills = live_ctx.get("recentKills") if isinstance(live_ctx.get("recentKills"), list) else []
         if recent_kills:
@@ -2693,10 +2723,7 @@ class SquancherRuntime:
             action_trace.emit("squancher", f"Squancher ({source}): {cleaned[:140]}")
 
             turn_started = time.monotonic()
-            active_refs: list[str] = [
-                "Agents/Squancher/Squancher",
-                "Agents/Squancher/Character-Profile",
-            ]
+            active_refs: list[str] = []
             active_skills: list[str] = []
             active_people: list[str] = []
             if isinstance(live_ctx, dict):
@@ -2757,11 +2784,51 @@ class SquancherRuntime:
             turn_items: dict[int, dict[str, Any]] = {}
             turn_catalog: dict[str, Any] | None = None
 
+            _canonical_skills = frozenset({
+                "wow.chat",
+                "wow.state",
+                "wow.waypoint",
+                "wow.panel",
+                "mcp.inspect",
+                "mcp.call",
+                "observations.recall",
+                "observations.retain",
+                "vault.read",
+                "vault.search",
+            })
+
+            def _clean_ref_list(raw_refs: Any) -> list[str]:
+                out_r: list[str] = []
+                seen_r: set[str] = set()
+                if not isinstance(raw_refs, list):
+                    return out_r
+                for item_r in raw_refs:
+                    if not isinstance(item_r, str):
+                        continue
+                    r = item_r.strip().removesuffix(".md")
+                    if not r or r.startswith("source://") or r == SQUANCHER_AGENT_REF or r in seen_r:
+                        continue
+                    seen_r.add(r)
+                    out_r.append(r)
+                    if len(out_r) >= 4:
+                        break
+                return out_r
+
+            def _canonical_step_skill(raw_tool: Any, fallback_skill: str) -> str:
+                raw = str(raw_tool or "").strip().lower()
+                if raw in _canonical_skills:
+                    return raw
+                if raw in {"hindsight recall", "memories recalled"}:
+                    return "observations.recall"
+                if raw == "vault.list":
+                    return "vault.search"
+                return str(fallback_skill or "").strip()[:48]
+
             def _record_ref(raw_ref: Any) -> None:
                 if not isinstance(raw_ref, str):
                     return
                 r = raw_ref.strip().removesuffix(".md")
-                if not r or r.startswith("source://") or r in active_refs:
+                if not r or r.startswith("source://") or r == SQUANCHER_AGENT_REF or r in active_refs:
                     return
                 active_refs.append(r)
 
@@ -2772,6 +2839,17 @@ class SquancherRuntime:
                 if sk and sk not in active_skills:
                     active_skills.append(sk)
 
+            def _merge_step_refs(existing: list[str], extra: list[str]) -> list[str]:
+                merged = list(existing)
+                seen_m = set(merged)
+                for r in extra:
+                    if r not in seen_m:
+                        seen_m.add(r)
+                        merged.append(r)
+                        if len(merged) >= 4:
+                            break
+                return merged
+
             def _upsert_step(
                 *,
                 op_id: str | None,
@@ -2781,8 +2859,12 @@ class SquancherRuntime:
                 state: str,
                 ms: int,
                 dedup_sig: str,
+                skill: str = "",
+                refs: list[str] | None = None,
                 from_trace: bool = False,
             ) -> None:
+                clean_sk = str(skill or "").strip()[:48]
+                clean_r = _clean_ref_list(refs)
                 if op_id and op_id in op_step_index:
                     idx = op_step_index[op_id]
                     st = activity_steps[idx]
@@ -2790,6 +2872,10 @@ class SquancherRuntime:
                     st["title"] = title[:64]
                     if detail:
                         st["detail"] = _sanitize_panel_text(detail, 120)
+                    if clean_sk:
+                        st["skill"] = clean_sk
+                    if clean_r:
+                        st["refs"] = _merge_step_refs(st.get("refs") or [], clean_r)
                     st["state"] = state
                     st["ms"] = ms
                     return
@@ -2804,6 +2890,10 @@ class SquancherRuntime:
                     st["title"] = title[:64]
                     if detail and (not from_trace or not st.get("detail") or st.get("detail") in {"running...", "completed"}):
                         st["detail"] = _sanitize_panel_text(detail, 120)
+                    if clean_sk and (not from_trace or not st.get("skill")):
+                        st["skill"] = clean_sk
+                    if clean_r:
+                        st["refs"] = _merge_step_refs(st.get("refs") or [], clean_r)
                     if not from_trace or st.get("state") == "running":
                         st["state"] = state
                         st["ms"] = ms
@@ -2814,7 +2904,7 @@ class SquancherRuntime:
                 if op_id:
                     op_step_index[op_id] = idx
                 sig_step_index[dedup_sig] = idx
-                activity_steps.append({
+                entry: dict[str, Any] = {
                     "n": idx + 1,
                     "kind": kind,
                     "title": title[:64],
@@ -2823,7 +2913,12 @@ class SquancherRuntime:
                     "ms": ms,
                     "_sig": dedup_sig,
                     "_repeat": 1,
-                })
+                }
+                if clean_sk:
+                    entry["skill"] = clean_sk
+                if clean_r:
+                    entry["refs"] = clean_r
+                activity_steps.append(entry)
 
             def _snapshot_activity(phase: str, *, reply_preview: str = "") -> dict[str, Any]:
                 out_steps: list[dict[str, Any]] = []
@@ -2831,14 +2926,19 @@ class SquancherRuntime:
                     rep = int(st.get("_repeat") or 1)
                     base_title = str(st.get("title") or "")
                     shown_title = f"{base_title} (x{rep})" if rep >= 2 else base_title
-                    out_steps.append({
+                    step_out: dict[str, Any] = {
                         "n": idx,
                         "kind": str(st.get("kind") or "step"),
                         "title": shown_title[:64],
                         "detail": str(st.get("detail") or ""),
                         "state": str(st.get("state") or "done"),
                         "ms": int(st.get("ms") or 0),
-                    })
+                    }
+                    if st.get("skill"):
+                        step_out["skill"] = str(st["skill"])[:48]
+                    if st.get("refs"):
+                        step_out["refs"] = list(st["refs"][:4])
+                    out_steps.append(step_out)
                 return {
                     "status": phase,
                     "phase": phase,
@@ -2904,6 +3004,7 @@ class SquancherRuntime:
                                     state="done",
                                     ms=elapsed,
                                     dedup_sig="knowledge:packet",
+                                    refs=refs,
                                 )
                         elif ev.get("type") == "operation" and isinstance(ev.get("operation"), dict):
                             op = ev["operation"]
@@ -2944,6 +3045,7 @@ class SquancherRuntime:
                             h_kind, h_title, h_detail, h_skill, h_sig = human
                             if h_skill:
                                 _record_skill(h_skill)
+                            step_skill = _canonical_step_skill(op_label, h_skill)
                             _upsert_step(
                                 op_id=op_id,
                                 kind=h_kind,
@@ -2952,12 +3054,14 @@ class SquancherRuntime:
                                 state=step_state,
                                 ms=elapsed,
                                 dedup_sig=h_sig,
+                                skill=step_skill,
+                                refs=op_refs,
                             )
                         else:
                             continue
 
                         now_mono = time.monotonic()
-                        if stream_activity and mid_pushes < 2 and (now_mono - last_mid_push_at) >= 0.35:
+                        if stream_activity and mid_pushes < 5 and (now_mono - last_mid_push_at) >= 0.35:
                             mid_pushes += 1
                             last_mid_push_at = now_mono
                             phase_now = "tool" if active_skills else "thinking"
@@ -3018,12 +3122,15 @@ class SquancherRuntime:
             # Merge trace packet refs, tool calls, and any discovered items into the final summary.
             total_ms = int(round((time.monotonic() - turn_started) * 1000))
             waypoint_pinned = False
+            trace_packet_refs: list[str] = []
             for item in result.get("trace") or []:
                 if not isinstance(item, dict):
                     continue
                 if isinstance(item.get("activation_packet"), list):
                     for r in item["activation_packet"]:
                         _record_ref(r)
+                        if isinstance(r, str) and r.strip():
+                            trace_packet_refs.append(r)
                 tool_name = item.get("tool")
                 if isinstance(tool_name, str) and tool_name and not item.get("not_dispatched"):
                     if tool_name == "wow.waypoint" and not item.get("error"):
@@ -3038,6 +3145,17 @@ class SquancherRuntime:
                             inner_obs = _parse_obs_json(t_parsed["text"])
                             if isinstance(inner_obs.get("items"), list):
                                 _record_turn_items(turn_items, inner_obs["items"])
+                    step_refs: list[str] = []
+                    for rk in ("ref", "path"):
+                        rv = t_args.get(rk)
+                        if isinstance(rv, str) and rv.strip():
+                            _record_ref(rv)
+                            step_refs.append(rv)
+                    if isinstance(t_parsed, dict) and isinstance(t_parsed.get("refs"), list):
+                        for rv in t_parsed["refs"]:
+                            if isinstance(rv, str) and rv.strip():
+                                _record_ref(rv)
+                                step_refs.append(rv)
                     human = _humanize_activity_step(
                         tool_name,
                         op_kind="tool",
@@ -3051,6 +3169,7 @@ class SquancherRuntime:
                     h_kind, h_title, h_detail, h_skill, h_sig = human
                     if h_skill:
                         _record_skill(h_skill)
+                    step_skill = _canonical_step_skill(tool_name, h_skill)
                     _upsert_step(
                         op_id=None,
                         kind=h_kind,
@@ -3059,8 +3178,23 @@ class SquancherRuntime:
                         state="error" if item.get("error") else "done",
                         ms=total_ms,
                         dedup_sig=h_sig,
+                        skill=step_skill,
+                        refs=step_refs,
                         from_trace=True,
                     )
+            clean_trace_packet_refs = _clean_ref_list(trace_packet_refs)
+            if clean_trace_packet_refs:
+                _upsert_step(
+                    op_id="packet",
+                    kind="knowledge",
+                    title="Knowledge Packet",
+                    detail=f"{len(clean_trace_packet_refs)} lore & guide notes",
+                    state="done",
+                    ms=total_ms,
+                    dedup_sig="knowledge:packet",
+                    refs=clean_trace_packet_refs,
+                    from_trace=True,
+                )
 
             active_panel_for_speech = _attach_items_to_panel(self.active_panel(), turn_items) if panel_shown else None
             turn_items_list = sorted(

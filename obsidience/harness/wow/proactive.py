@@ -80,6 +80,7 @@ _DECISION_LOG = Path.home() / ".local" / "state" / "obsidience-wow-proactive" / 
 _TOML_PATH = PROJECT_ROOT / "obsidience" / "obsidience.toml"
 
 EVENT_WEIGHTS: dict[str, int] = {
+    "pet_dead": 10,
     "level_up": 10,
     "quest_ready": 9,
     "chat_mention": 9,
@@ -96,6 +97,7 @@ EVENT_WEIGHTS: dict[str, int] = {
 }
 
 _POST_COMBAT_HOLD_EVENTS: frozenset[str] = frozenset({
+    "pet_dead",
     "level_up",
     "quest_ready",
     "talent_point",
@@ -105,6 +107,24 @@ _POST_COMBAT_HOLD_EVENTS: frozenset[str] = frozenset({
     "chat_mention",
     "social_mention",
 })
+
+
+def _world_rp_detail(event_name: str, extra: dict[str, Any], *, is_direct: bool = False) -> dict[str, Any]:
+    """Attach living-world /say + /e RP routing metadata onto a non-chat world event."""
+    out = dict(extra)
+    out.update({
+        "world_rp": True,
+        "channel": "SAY",
+        "channel_label": "/say or /e",
+        "bucket": f"world_rp:{event_name}",
+        "is_direct": is_direct,
+        "wow_chat_instruction": (
+            'action="emote" and/or action="say" (never /1 or public zone channels)'
+            if event_name == "pet_dead"
+            else 'action="say", action="emote", or action="do_emote" (never /1 or public zone channels)'
+        ),
+    })
+    return out
 
 _SOCIAL_MENTION_RE = re.compile(r"\bsquanch(?:er|y)?\b", re.IGNORECASE)
 _TRACKED_DIRECT_CHANNELS: frozenset[str] = frozenset({"SAY", "YELL", "PARTY", "GUILD", "WHISPER"})
@@ -1021,7 +1041,8 @@ class SquancherProactiveEngine:
                             f"Just walked away from a close-call fight in {zone or self._zone or 'Azeroth'} "
                             f"(dropped down to {round(min_hp)}% HP)."
                         ),
-                        detail={"min_hp_pct": round(min_hp, 1), "zone": zone or self._zone},
+                        allow_chat_reply=True,
+                        detail=_world_rp_detail("close_call", {"min_hp_pct": round(min_hp, 1), "zone": zone or self._zone}),
                     )
                     if self._pending_post_combat is None or close_imp.weight > self._pending_post_combat.weight:
                         self._pending_post_combat = close_imp
@@ -1035,7 +1056,8 @@ class SquancherProactiveEngine:
                         weight=EVENT_WEIGHTS["level_up"],
                         summary=f"Ding! Squancher just reached level {level} in {zone or self._zone or 'Azeroth'}!",
                         milestone_key=f"level:{level}",
-                        detail={"level": level, "zone": zone or self._zone},
+                        allow_chat_reply=True,
+                        detail=_world_rp_detail("level_up", {"level": level, "zone": zone or self._zone}),
                     ))
                     self._schedule_darwin_strategy("level_up")
                 self._level = level
@@ -1052,7 +1074,8 @@ class SquancherProactiveEngine:
                     weight=EVENT_WEIGHTS["zone_enter"],
                     summary=f"Just entered {zone}{sub_part}{from_part}.",
                     milestone_key=f"zone:{zone.lower()}",
-                    detail={"zone": zone, "subzone": subzone, "prev_zone": prev_zone},
+                    allow_chat_reply=True,
+                    detail=_world_rp_detail("zone_enter", {"zone": zone, "subzone": subzone, "prev_zone": prev_zone}),
                 ))
                 self._schedule_darwin_strategy("zone_change")
             elif subzone and subzone != self._subzone:
@@ -1101,7 +1124,21 @@ class SquancherProactiveEngine:
                 weight=EVENT_WEIGHTS["level_up"],
                 summary=f"Ding! Squancher just hit level {lvl or '?'} in {zone}!",
                 milestone_key=f"level:{lvl}" if lvl is not None else None,
-                detail={"level": lvl, "zone": zone},
+                allow_chat_reply=True,
+                detail=_world_rp_detail("level_up", {"level": lvl, "zone": zone}),
+            )
+        elif ev_name == "pet_dead":
+            pet_name = str(event.get("petName") or "Squanchy").strip() or "Squanchy"
+            impulse = _Impulse(
+                event="pet_dead",
+                weight=EVENT_WEIGHTS["pet_dead"],
+                summary=(
+                    f"Squancher's boar companion {pet_name} just died in {zone}! "
+                    f"React right in the world with a gruff, heartfelt in-character /e emote and/or /say line over {pet_name}."
+                ),
+                milestone_key=None,
+                allow_chat_reply=True,
+                detail=_world_rp_detail("pet_dead", {"pet_name": pet_name, "zone": zone}, is_direct=True),
             )
         elif ev_name == "quest_ready":
             qid = _as_int(event.get("questId"))
@@ -1128,6 +1165,8 @@ class SquancherProactiveEngine:
         elif ev_name == "player_dead":
             with self._lock:
                 self._last_death_zone = zone
+                if self._pending_post_combat is not None and self._pending_post_combat.event == "pet_dead":
+                    self._pending_post_combat = None
             return
         elif ev_name == "player_resurrected":
             with self._lock:
@@ -1138,7 +1177,8 @@ class SquancherProactiveEngine:
                 weight=EVENT_WEIGHTS["player_resurrected"],
                 summary=f"Just resurrected back on his feet in {zone} (after biting the dust in {death_zone}).",
                 milestone_key=None,
-                detail={"zone": zone, "death_zone": death_zone},
+                allow_chat_reply=True,
+                detail=_world_rp_detail("player_resurrected", {"zone": zone, "death_zone": death_zone}),
             )
         elif ev_name == "loot_upgrade":
             item = str(event.get("item") or "").strip()
@@ -1150,7 +1190,8 @@ class SquancherProactiveEngine:
                 weight=EVENT_WEIGHTS["loot_upgrade"],
                 summary=f"Just looted a {quality} drop: [{item}] in {zone}!",
                 milestone_key=f"loot:{item.lower()}",
-                detail={"item": item, "quality": quality, "zone": zone},
+                allow_chat_reply=True,
+                detail=_world_rp_detail("loot_upgrade", {"item": item, "quality": quality, "zone": zone}),
             )
         elif ev_name == "quest_turned_in":
             qid = _as_int(event.get("questId"))
@@ -1367,7 +1408,7 @@ class SquancherProactiveEngine:
         if _desk_voice_busy():
             return False, "voice_busy"
 
-        if not bypass_dedup and self._repeats(impulse.summary):
+        if not bypass_dedup and impulse.event not in {"pet_dead", "player_resurrected"} and self._repeats(impulse.summary):
             return False, "lexical_repeat"
 
         return True, "ok"
@@ -1493,7 +1534,7 @@ class SquancherProactiveEngine:
             "Current moment: " + " | ".join(state_bits),
             f"Event [{impulse.event}, salience {impulse.weight}/10]: {impulse.summary}",
         ]
-        if impulse.allow_chat_reply:
+        if impulse.allow_chat_reply and not impulse.detail.get("world_rp"):
             thread_text = str(impulse.detail.get("thread_text") or "").strip("\r\n")
             chan_label = str(impulse.detail.get("channel_label") or "/say")
             if thread_text:
@@ -1506,7 +1547,29 @@ class SquancherProactiveEngine:
         if impulse.allow_chat_reply and last_chat_rp and last_chat_rp != last_line:
             lines.append(f'Squancher last posted in WoW chat: "{last_chat_rp}"')
 
-        if impulse.allow_chat_reply:
+        if impulse.allow_chat_reply and impulse.detail.get("world_rp"):
+            if impulse.event == "pet_dead":
+                pet_name = str(impulse.detail.get("pet_name") or "Squanchy")
+                lines.append(
+                    f"NOTE: Squancher's boar {pet_name} just went down! Squancher is a living character IN Azeroth, not just a voice in a headset.\n"
+                    "Decide what Squancher should do right now. Choose ONE letter:\n"
+                    "A = QUIET (only if totally inappropriate to react)\n"
+                    "B = SPEAK (quick 1-sentence desk reaction muttered aloud to yourself)\n"
+                    "C = SUGGEST (offer a recovery choice panel)\n"
+                    f"D = CHAT_RP (PREFERRED when {pet_name} dies — react directly IN THE WORLD with a gruff, heartfelt /e emote and/or /say line via wow.chat over {pet_name}!)\n"
+                    "One letter only (A, B, C, or D): "
+                )
+            else:
+                lines.append(
+                    "Decide what Squancher should do right now. Choose ONE letter:\n"
+                    "A = QUIET (not worth interrupting right now; stay silent and keep moving)\n"
+                    "B = SPEAK (1-sentence spontaneous in-character remark muttered aloud to yourself — no menu)\n"
+                    "C = SUGGEST (weigh an in-character scheme aloud: gear upgrade, dungeon, ready quest turn-in, trainer/talents, or next adventure with 2-3 choices + waypoint)\n"
+                    "D = CHAT_RP (act directly IN THE WORLD as a living Orc Hunter with a punchy /say line, custom /e emote, or animated Blizzard emote via wow.chat — great for close calls, dinging a level, reviving, or landing a sweet drop!)\n"
+                    "When it is routine, pick A.\n"
+                    "One letter only (A, B, C, or D): "
+                )
+        elif impulse.allow_chat_reply:
             chan_label = str(impulse.detail.get("channel_label") or "in-game chat")
             is_unprompted_public = (
                 not impulse.detail.get("is_direct")
@@ -1667,6 +1730,35 @@ class SquancherProactiveEngine:
         guild_note = str(rp.get("guildNote") or "").strip()
         note_bit = f" Owner note: {guild_note}" if guild_note else ""
         if winner == CHAT_RP:
+            if impulse.detail.get("world_rp"):
+                if impulse.event == "pet_dead":
+                    pet_name = str(impulse.detail.get("pet_name") or "Squanchy")
+                    return (
+                        f"[Proactive In-World Reaction — {pet_name} Died]\n"
+                        f"{impulse.summary}{context_block}\n"
+                        f"You are Squancher living IN Azeroth, and your loyal boar {pet_name} just went down! "
+                        f"React directly in the world via wow.chat — call wow.chat ONCE with action=\"emote\" "
+                        f"(custom /e — omit leading 'Squancher', e.g. kneeling over {pet_name}, growling low, kicking red dirt, "
+                        f"adjusting his tusks) OR action=\"say\" (ONE punchy, gruffly caring, zero-cheese Orc Hunter line in /say — "
+                        f"swearing payback on whatever dropped {pet_name} or grumbling that he's getting double smoked ribs once he's back up), "
+                        f"OR one brief action=\"emote\" followed by one crisp action=\"say\" line! "
+                        "Keep every line strictly under 160 characters, plain WoW chat text, NO markdown, NO outer quotes, NO OOC/assistant phrasing, "
+                        "and NEVER post to /1 or public zone channels. Do NOT call wow.panel or wow.waypoint. "
+                        "After calling wow.chat, stop with a 2-word confirmation."
+                    )
+                return (
+                    f"[Proactive In-World Character Moment — {impulse.event}]\n"
+                    f"{impulse.summary}{context_block}\n"
+                    "Inhabit Squancher as a living Orc Hunter right inside Azeroth! "
+                    "Call wow.chat ONCE using action=\"say\" (short in-character mutter/bark to the world), "
+                    "action=\"emote\" (vivid custom /e physical action — omit leading 'Squancher'), or "
+                    "action=\"do_emote\" (animated Blizzard emote like ROAR, CHEER, FLEX, LAUGH, SIGH, SPIT, SALUTE) — "
+                    "or pair one quick emote/do_emote with one short /say line when it truly sings. "
+                    "Bring Squancher's Azeroth Florida-Man smartass swagger, Uglúk war-captain grit, and gruff soft-heart; "
+                    "strictly under 160 characters, plain WoW chat text, NO markdown, NO outer quotes, NO OOC phrasing, "
+                    "and NEVER post to /1 or public zone channels. Do NOT call wow.panel or wow.waypoint. "
+                    "After calling wow.chat, stop with a 2-word confirmation."
+                )
             chan_label = str(impulse.detail.get("channel_label") or "/say")
             wow_chat_call = str(impulse.detail.get("wow_chat_instruction") or 'action="say"')
             thread_text = str(impulse.detail.get("thread_text") or "").strip("\r\n")
@@ -1716,13 +1808,13 @@ class SquancherProactiveEngine:
         thread_text = str(impulse.detail.get("thread_text") or "").strip("\r\n") if impulse.allow_chat_reply else ""
         thread_block = f"\nRecent chat thread:\n{thread_text}\n" if thread_text else ""
         lively_say_ok = (
-            not impulse.allow_chat_reply
-            and impulse.event in {"close_call", "loot_upgrade", "player_resurrected", "level_up", "zone_enter"}
+            (not impulse.allow_chat_reply or bool(impulse.detail.get("world_rp")))
+            and impulse.event in {"pet_dead", "close_call", "loot_upgrade", "player_resurrected", "level_up", "zone_enter"}
         )
         squanchy_rule = (
             "Talk aloud to yourself naturally (NEVER call anyone 'boss' or 'chief', and only drop an occasional 'right Squanchy?' ~1 in 4-5 turns, never every time; "
             "tactical commands to Squanchy stay non-verbal grunts/whistles/hand-motions) — or, on a truly vivid "
-            "in-world moment, optionally drop a quick in-character mutter in /say via wow.chat (action='say' only; never /1 or public zone channels)."
+            "in-world moment, drop a quick in-character /say line or custom /e emote via wow.chat (action='say' or action='emote' only; never /1 or public zone channels)."
             if lively_say_ok
             else (
                 "Talk aloud to yourself naturally (NEVER call anyone 'boss' or 'chief', and only drop an occasional 'right Squanchy?' ~1 in 4-5 turns, never every time; "

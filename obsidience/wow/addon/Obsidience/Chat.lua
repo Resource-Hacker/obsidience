@@ -385,6 +385,25 @@ local function collectTargetLive()
   }
 end
 
+local function collectPetLive()
+  if not toBool(query(_G.UnitExists, "pet")) then
+    return nil
+  end
+  local hp = publicNum(query(_G.UnitHealth, "pet"))
+  local hpMax = publicNum(query(_G.UnitHealthMax, "pet"))
+  local hpPct = nil
+  if hp and hpMax and hpMax > 0 then
+    hpPct = math.floor(((hp / hpMax) * 100) + 0.5)
+  end
+  local dead = toBool(query(_G.UnitIsDeadOrGhost, "pet")) or (hp ~= nil and hp <= 0)
+  return {
+    exists = true,
+    name = nonEmptyStr(query(_G.UnitName, "pet")) or "Squanchy",
+    isDead = dead,
+    healthPct = hpPct,
+  }
+end
+
 local function collectGroupLive()
   local inRaid = toBool(query(_G.IsInRaid))
   local size = publicNum(query(_G.GetNumGroupMembers)) or 0
@@ -527,6 +546,7 @@ function addon:BuildLiveContextJson()
     chatSeq = db.chatSeq or 0,
     player = collectPlayerLive(),
     target = collectTargetLive(),
+    pet = collectPetLive(),
     group = collectGroupLive(),
     recentChat = collectRecentChat(db),
   }
@@ -1294,6 +1314,9 @@ local QUEST_SEED_GRACE_SECONDS = 4.0
 local LOW_HP_NOTIFY_PCT = 35.0
 local lastTalentPoints = nil
 local wasDead = false
+local petWasAlive = false
+local petDeadReported = false
+local lastPetName = nil
 local inCombatFlag = false
 local lowHpPushedInCombat = false
 local completedQuests = {}
@@ -1303,6 +1326,41 @@ local questScanScheduled = false
 
 local function currentZoneText()
   return nonEmptyStr(query(_G.GetRealZoneText)) or nonEmptyStr(query(_G.GetZoneText))
+end
+
+local function checkPetDeathState(seedOnly)
+  local exists = toBool(query(_G.UnitExists, "pet"))
+  if not exists then
+    petWasAlive = false
+    return
+  end
+  local pname = nonEmptyStr(query(_G.UnitName, "pet"))
+  if pname then
+    lastPetName = pname
+  end
+  local hp = publicNum(query(_G.UnitHealth, "pet"))
+  local isPetDead = toBool(query(_G.UnitIsDeadOrGhost, "pet")) or (hp ~= nil and hp <= 0)
+  if isPetDead then
+    if not seedOnly and petWasAlive and not petDeadReported and not toBool(query(_G.UnitIsDeadOrGhost, "player")) then
+      petDeadReported = true
+      petWasAlive = false
+      addon:PushTelemetryEvent("game_event", {
+        event = "pet_dead",
+        petName = lastPetName or "Squanchy",
+        zone = currentZoneText(),
+        inCombat = inCombatFlag == true,
+      })
+      addon:ScheduleTelemetryState(0.2)
+    else
+      petWasAlive = false
+      if seedOnly then
+        petDeadReported = true
+      end
+    end
+  else
+    petWasAlive = true
+    petDeadReported = false
+  end
 end
 
 local function scheduleExportSafe(reason)
@@ -1569,8 +1627,17 @@ local function handleMilestoneEvent(event, arg1, arg2, arg3)
     lowHpPushedInCombat = false
     addon:ScheduleTelemetryState(0.15)
     return true
+  elseif event == "UNIT_PET" then
+    local unit = publicStr(arg1)
+    if unit == nil or unit == "player" then
+      checkPetDeathState(false)
+    end
+    return true
   elseif event == "UNIT_HEALTH" then
-    if inCombatFlag and not lowHpPushedInCombat and publicStr(arg1) == "player" then
+    local unit = publicStr(arg1)
+    if unit == "pet" then
+      checkPetDeathState(false)
+    elseif inCombatFlag and not lowHpPushedInCombat and unit == "player" then
       local hp = publicNum(query(_G.UnitHealth, "player"))
       local hpMax = publicNum(query(_G.UnitHealthMax, "player"))
       if hp and hpMax and hpMax > 0 and ((hp / hpMax) * 100) < LOW_HP_NOTIFY_PCT then
@@ -1604,6 +1671,7 @@ pcall(chatFrame.RegisterEvent, chatFrame, "UNIT_QUEST_LOG_CHANGED")
 pcall(chatFrame.RegisterEvent, chatFrame, "QUEST_WATCH_UPDATE")
 pcall(chatFrame.RegisterEvent, chatFrame, "PLAYER_REGEN_DISABLED")
 pcall(chatFrame.RegisterEvent, chatFrame, "PLAYER_REGEN_ENABLED")
+pcall(chatFrame.RegisterEvent, chatFrame, "UNIT_PET")
 pcall(chatFrame.RegisterEvent, chatFrame, "UNIT_HEALTH")
 for evt in pairs(CHAT_EVENTS) do
   pcall(chatFrame.RegisterEvent, chatFrame, evt)
@@ -1619,6 +1687,7 @@ chatFrame:SetScript("OnEvent", function(_, event, ...)
     inCombatFlag = toBool(query(_G.InCombatLockdown)) or toBool(query(_G.UnitAffectingCombat, "player"))
     lowHpPushedInCombat = false
     wasDead = toBool(query(_G.UnitIsDeadOrGhost, "player"))
+    checkPetDeathState(true)
     if lastTalentPoints == nil then
       lastTalentPoints = readUnspentTalentPoints() or 0
     end

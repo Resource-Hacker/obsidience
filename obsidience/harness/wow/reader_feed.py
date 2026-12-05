@@ -56,6 +56,51 @@ _SKILL_CATALOG: dict[str, tuple[str, str]] = {
     "vault.search": ("Search Knowledge", "knowledge"),
 }
 
+_SKILL_ALIASES: dict[str, tuple[str, ...]] = {
+    "wow.chat": ("wow.chat", "In-World Chat", "In-Game Chat"),
+    "wow.state": (
+        "wow.state",
+        "Character State",
+        "Character Sheet",
+        "Quest Log",
+        "Equipped Gear",
+        "Professions",
+        "Inventory",
+        "Talents",
+    ),
+    "wow.waypoint": ("wow.waypoint", "3D Waypoint", "Waypoint", "Pin Waypoint", "Clear Waypoint"),
+    "wow.panel": ("wow.panel", "Option Panel", "Choices", "Stage Choices", "Close Choices"),
+    "mcp.inspect": ("mcp.inspect", "MCP Inspect", "Inspect Tools"),
+    "mcp.call": (
+        "mcp.call",
+        "World Lookup (MCP)",
+        "MCP",
+        "Gear Upgrades",
+        "Loot Table",
+        "Wowhead",
+        "Wowhead Search",
+        "Wowhead Lookup",
+        "Item Lookup",
+        "Zone Map",
+        "Everloot",
+        "Everloot Lookup",
+        "Azeroth Wiki",
+    ),
+    "observations.recall": ("observations.recall", "Memory Recall", "Recall Memory", "Memory", "Hindsight Recall"),
+    "observations.retain": ("observations.retain", "Memory Retain", "Save Memory"),
+    "vault.read": ("vault.read", "Read Dossier", "Lore Vault"),
+    "vault.search": ("vault.search", "Search Knowledge", "Search Lore", "Browse Lore"),
+}
+
+_GRAPH_ROOT_ARTICLE_ID = "Agents/Squancher/Squancher"
+_GRAPH_SKILLS_BRANCH: dict[str, Any] = {
+    "id": "skills",
+    "label": "Skills & Tools",
+    "color": [0.75, 0.52, 0.99],
+}
+_GRAPH_CORE_COLOR: tuple[float, float, float] = (0.98, 0.40, 0.20)
+_GRAPH_MAX_PEOPLE = 10
+
 _LUA_KEYWORDS = frozenset({
     "and", "break", "do", "else", "elseif", "end", "false", "for", "function",
     "goto", "if", "in", "local", "nil", "not", "or", "repeat", "return",
@@ -546,6 +591,409 @@ def _load_recent_turns(limit: int = _MAX_RECENT_TURNS) -> list[dict[str, Any]]:
     return turns
 
 
+def _vec_norm(v: tuple[float, float, float]) -> tuple[float, float, float]:
+    length = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    if length < 1e-9:
+        return (0.0, 1.0, 0.0)
+    inv = 1.0 / length
+    return (v[0] * inv, v[1] * inv, v[2] * inv)
+
+
+def _vec_cross(a: tuple[float, float, float], b: tuple[float, float, float]) -> tuple[float, float, float]:
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+
+
+def _tangent_basis(u: tuple[float, float, float]) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    ref = (0.0, 1.0, 0.0) if abs(u[1]) < 0.85 else (1.0, 0.0, 0.0)
+    t1 = _vec_norm(_vec_cross(ref, u))
+    t2 = _vec_norm(_vec_cross(u, t1))
+    return t1, t2
+
+
+def _unique_aliases(candidates: list[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for cand in candidates:
+        s = str(cand or "").strip()
+        if not s:
+            continue
+        k = s.casefold()
+        if k not in seen:
+            seen.add(k)
+            out.append(s)
+    return out
+
+
+def _compute_3d_graph_layout(
+    branches: list[dict[str, Any]],
+    articles: list[dict[str, Any]],
+    links: list[dict[str, str]],
+    people: list[dict[str, Any]],
+    skills: list[dict[str, str]],
+) -> dict[str, Any]:
+    """Compute a deterministic Desktop-parity 3D forced spherical constellation layout."""
+    golden_angle = math.pi * (3.0 - math.sqrt(5.0))
+    all_branches: list[dict[str, Any]] = [dict(b) for b in branches]
+    if not any(str(b.get("id") or "") == "skills" for b in all_branches):
+        all_branches.append(dict(_GRAPH_SKILLS_BRANCH))
+
+    branch_color: dict[str, tuple[float, float, float]] = {}
+    branch_ids: list[str] = []
+    for b in all_branches:
+        bid = str(b["id"])
+        col = b.get("color") or [0.75, 0.78, 0.85]
+        branch_color[bid] = (float(col[0]), float(col[1]), float(col[2]))
+        branch_ids.append(bid)
+
+    # Prepare leaf node specs (excluding root article Agents/Squancher/Squancher which IS __core__).
+    leaf_specs: list[dict[str, Any]] = []
+    article_ids_in_graph: set[str] = set()
+    link_degree: dict[str, int] = {}
+    for lk in links:
+        src = str(lk.get("source") or "")
+        dst = str(lk.get("target") or "")
+        if src == _GRAPH_ROOT_ARTICLE_ID or dst == _GRAPH_ROOT_ARTICLE_ID:
+            continue
+        if src and dst and src != dst:
+            link_degree[src] = link_degree.get(src, 0) + 1
+            link_degree[dst] = link_degree.get(dst, 0) + 1
+
+    for art in sorted(articles, key=lambda a: str(a.get("id") or "").casefold()):
+        aid = str(art.get("id") or "").strip()
+        if not aid or aid == _GRAPH_ROOT_ARTICLE_ID:
+            continue
+        bid = str(art.get("branch") or "world")
+        if bid not in branch_color:
+            bid = "world"
+        title = str(art.get("title") or Path(aid).name)
+        base = Path(aid).name
+        deg = link_degree.get(aid, 0)
+        radius = min(0.52, 0.41 + 0.015 * min(deg, 7))
+        shell_r = 0.88 + 0.035 * min(1.0, deg / 8.0)
+        article_ids_in_graph.add(aid)
+        leaf_specs.append({
+            "id": aid,
+            "label": title,
+            "kind": "article",
+            "branch": bid,
+            "parent": f"branch:{bid}",
+            "color": branch_color[bid],
+            "radius": radius,
+            "shell_r": shell_r,
+            "aliases": _unique_aliases([aid, base, title]),
+        })
+
+    for sk in skills:
+        sid = str(sk.get("id") or "").strip()
+        if not sid:
+            continue
+        label = str(sk.get("label") or sid)
+        alias_list = list(_SKILL_ALIASES.get(sid, ())) + [sid, label, f"skill:{sid}"]
+        leaf_specs.append({
+            "id": f"skill:{sid}",
+            "label": label,
+            "kind": "skill",
+            "branch": "skills",
+            "parent": "branch:skills",
+            "color": branch_color["skills"],
+            "radius": 0.43,
+            "shell_r": 0.935,
+            "aliases": _unique_aliases(alias_list),
+        })
+
+    seen_people: set[str] = set()
+    for p in people:
+        if len(seen_people) >= _GRAPH_MAX_PEOPLE:
+            break
+        pname = str(p.get("name") or "").strip()
+        if not pname:
+            continue
+        pkey = pname.casefold()
+        if pkey in seen_people:
+            continue
+        seen_people.add(pkey)
+        stance = str(p.get("stance") or "").lower()
+        p_col = branch_color.get("people", (0.44, 0.70, 0.98))
+        if stance == "rival":
+            p_col = (0.96, 0.44, 0.48)
+        elif stance == "ally":
+            p_col = (0.40, 0.88, 0.72)
+        leaf_specs.append({
+            "id": f"person:{pkey}",
+            "label": pname,
+            "kind": "person",
+            "branch": "people",
+            "parent": "branch:people",
+            "color": p_col,
+            "radius": 0.39,
+            "shell_r": 0.965,
+            "aliases": _unique_aliases([pname, f"person:{pkey}"]),
+        })
+
+    # Group leaf indices by branch.
+    children_by_branch: dict[str, list[int]] = {bid: [] for bid in branch_ids}
+    for idx, spec in enumerate(leaf_specs):
+        children_by_branch.setdefault(spec["branch"], []).append(idx)
+
+    # Seed branch hubs on an even Fibonacci sphere (r = 0.48), interleaved by load.
+    n_branches = max(1, len(all_branches))
+    sorted_by_load = sorted(
+        branch_ids,
+        key=lambda bid: (-len(children_by_branch.get(bid, [])), bid),
+    )
+    interleaved: list[str] = []
+    lo, hi = 0, len(sorted_by_load) - 1
+    while lo <= hi:
+        interleaved.append(sorted_by_load[lo])
+        if hi != lo:
+            interleaved.append(sorted_by_load[hi])
+        lo += 1
+        hi -= 1
+
+    branch_shell_r = 0.48
+    branch_dirs: dict[str, tuple[float, float, float]] = {}
+    for rank, bid in enumerate(interleaved):
+        y = 1.0 - (2.0 * (rank + 0.5)) / n_branches
+        y = max(-0.82, min(0.82, y))
+        ring_r = math.sqrt(max(0.0, 1.0 - y * y))
+        theta = golden_angle * rank + 0.35
+        branch_dirs[bid] = _vec_norm((math.cos(theta) * ring_r, y, math.sin(theta) * ring_r))
+
+    # Weighted branch-branch repulsion on the unit sphere so heavy branches claim wider sectors.
+    branch_weight = {bid: 1.0 + 0.16 * len(children_by_branch.get(bid, [])) for bid in branch_ids}
+    for it in range(36):
+        step = 0.12 * (1.0 - 0.65 * (it / 36.0))
+        forces: dict[str, list[float]] = {bid: [0.0, 0.0, 0.0] for bid in branch_ids}
+        for i in range(len(branch_ids)):
+            bi = branch_ids[i]
+            pi = branch_dirs[bi]
+            for j in range(i + 1, len(branch_ids)):
+                bj = branch_ids[j]
+                pj = branch_dirs[bj]
+                dx, dy, dz = pi[0] - pj[0], pi[1] - pj[1], pi[2] - pj[2]
+                d2 = max(0.04, dx * dx + dy * dy + dz * dz)
+                d = math.sqrt(d2)
+                w = branch_weight[bi] * branch_weight[bj]
+                mag = min(2.0, (0.38 * w) / (d2 * d))
+                fx, fy, fz = dx * mag, dy * mag, dz * mag
+                forces[bi][0] += fx
+                forces[bi][1] += fy
+                forces[bi][2] += fz
+                forces[bj][0] -= fx
+                forces[bj][1] -= fy
+                forces[bj][2] -= fz
+        for bid in branch_ids:
+            u = branch_dirs[bid]
+            f = forces[bid]
+            # Project force onto sphere tangent plane so branches glide cleanly.
+            dot = f[0] * u[0] + f[1] * u[1] + f[2] * u[2]
+            tx, ty, tz = f[0] - dot * u[0], f[1] - dot * u[1], f[2] - dot * u[2]
+            tlen = math.sqrt(tx * tx + ty * ty + tz * tz)
+            if tlen > 1e-6:
+                scale = min(step, step * tlen) / tlen
+                branch_dirs[bid] = _vec_norm((u[0] + tx * scale, u[1] + ty * scale, u[2] + tz * scale))
+
+    # Seed each leaf in a spherical Fibonacci cone around its parent branch direction.
+    leaf_pos: list[tuple[float, float, float]] = [(0.0, 1.0, 0.0)] * len(leaf_specs)
+    for bid, idxs in children_by_branch.items():
+        if not idxs:
+            continue
+        u = branch_dirs[bid]
+        t1, t2 = _tangent_basis(u)
+        count = len(idxs)
+        cone_max = min(0.68, 0.22 + 0.046 * count)
+        for local_i, leaf_idx in enumerate(idxs):
+            sr = float(leaf_specs[leaf_idx]["shell_r"])
+            if count == 1:
+                ang = 0.20
+                phi = golden_angle * (branch_ids.index(bid) + 1)
+            else:
+                frac = math.sqrt((local_i + 0.5) / count)
+                ang = 0.14 + (cone_max - 0.14) * frac
+                phi = golden_angle * local_i + 0.4 * branch_ids.index(bid)
+            ca, sa = math.cos(ang), math.sin(ang)
+            cp, sp = math.cos(phi), math.sin(phi)
+            dx = u[0] * ca + (t1[0] * cp + t2[0] * sp) * sa
+            dy = u[1] * ca + (t1[1] * cp + t2[1] * sp) * sa
+            dz = u[2] * ca + (t1[2] * cp + t2[2] * sp) * sa
+            nx, ny, nz = _vec_norm((dx, dy, dz))
+            leaf_pos[leaf_idx] = (nx * sr, ny * sr, nz * sr)
+
+    # Index cross-link pairs among graph article nodes for gentle 3D spring affinity.
+    leaf_index_by_id = {spec["id"]: idx for idx, spec in enumerate(leaf_specs)}
+    cross_pairs: list[tuple[int, int]] = []
+    cross_edges_out: list[dict[str, str]] = []
+    seen_cross: set[tuple[str, str]] = set()
+    for lk in links:
+        src = str(lk.get("source") or "")
+        dst = str(lk.get("target") or "")
+        if src == _GRAPH_ROOT_ARTICLE_ID or dst == _GRAPH_ROOT_ARTICLE_ID:
+            continue
+        if src not in article_ids_in_graph or dst not in article_ids_in_graph or src == dst:
+            continue
+        ek = (src, dst) if src < dst else (dst, src)
+        if ek in seen_cross:
+            continue
+        seen_cross.add(ek)
+        cross_edges_out.append({"a": ek[0], "b": ek[1], "kind": "cross"})
+        cross_pairs.append((leaf_index_by_id[ek[0]], leaf_index_by_id[ek[1]]))
+
+    # Run deterministic 3D Fruchterman-Reingold spherical relaxation.
+    n_leaves = len(leaf_specs)
+    total_iters = 60
+    for it in range(total_iters):
+        step = 0.13 * (1.0 - 0.72 * (it / float(total_iters)))
+        fx = [0.0] * n_leaves
+        fy = [0.0] * n_leaves
+        fz = [0.0] * n_leaves
+
+        # Global leaf-leaf Coulomb repulsion.
+        for i in range(n_leaves):
+            pix, piy, piz = leaf_pos[i]
+            bi = leaf_specs[i]["branch"]
+            for j in range(i + 1, n_leaves):
+                dx = pix - leaf_pos[j][0]
+                dy = piy - leaf_pos[j][1]
+                dz = piz - leaf_pos[j][2]
+                d2 = max(0.008, dx * dx + dy * dy + dz * dz)
+                d = math.sqrt(d2)
+                k_rep = 0.022 if bi == leaf_specs[j]["branch"] else 0.015
+                mag = min(1.8, k_rep / (d2 * d))
+                rx, ry, rz = dx * mag, dy * mag, dz * mag
+                fx[i] += rx
+                fy[i] += ry
+                fz[i] += rz
+                fx[j] -= rx
+                fy[j] -= ry
+                fz[j] -= rz
+
+        # Parent-branch cone spring attraction.
+        for i, spec in enumerate(leaf_specs):
+            u = branch_dirs[spec["branch"]]
+            sr = float(spec["shell_r"])
+            k_par = 0.44 if spec["kind"] == "article" else 0.62
+            fx[i] += k_par * (u[0] * sr - leaf_pos[i][0])
+            fy[i] += k_par * (u[1] * sr - leaf_pos[i][1])
+            fz[i] += k_par * (u[2] * sr - leaf_pos[i][2])
+
+        # Gentle cross-link spring so wikilinked articles orient toward one another.
+        for ia, ib in cross_pairs:
+            dx = leaf_pos[ib][0] - leaf_pos[ia][0]
+            dy = leaf_pos[ib][1] - leaf_pos[ia][1]
+            dz = leaf_pos[ib][2] - leaf_pos[ia][2]
+            fx[ia] += 0.05 * dx
+            fy[ia] += 0.05 * dy
+            fz[ia] += 0.05 * dz
+            fx[ib] -= 0.05 * dx
+            fy[ib] -= 0.05 * dy
+            fz[ib] -= 0.05 * dz
+
+        # Integrate tangentially onto each leaf's spherical shell.
+        for i, spec in enumerate(leaf_specs):
+            px, py, pz = leaf_pos[i]
+            sr = float(spec["shell_r"])
+            ux, uy, uz = _vec_norm((px, py, pz))
+            dot = fx[i] * ux + fy[i] * uy + fz[i] * uz
+            tx = fx[i] - dot * ux
+            ty = fy[i] - dot * uy
+            tz = fz[i] - dot * uz
+            tlen = math.sqrt(tx * tx + ty * ty + tz * tz)
+            if tlen > 1e-6:
+                move = min(step, step * tlen) / tlen
+                nx, ny, nz = _vec_norm((px + tx * move, py + ty * move, pz + tz * move))
+                leaf_pos[i] = (nx * sr, ny * sr, nz * sr)
+
+        # Every 6 iterations, nudge branch hubs toward the 3D centroid of their own leaves.
+        if it < 42 and (it + 1) % 6 == 0:
+            for bid, idxs in children_by_branch.items():
+                if not idxs:
+                    continue
+                cx = sum(leaf_pos[idx][0] for idx in idxs) / len(idxs)
+                cy = sum(leaf_pos[idx][1] for idx in idxs) / len(idxs)
+                cz = sum(leaf_pos[idx][2] for idx in idxs) / len(idxs)
+                cd = _vec_norm((cx, cy, cz))
+                u = branch_dirs[bid]
+                branch_dirs[bid] = _vec_norm((u[0] * 0.80 + cd[0] * 0.20, u[1] * 0.80 + cd[1] * 0.20, u[2] * 0.80 + cd[2] * 0.20))
+
+    # Assemble locked v2 3D graph contract.
+    nodes: list[dict[str, Any]] = [
+        {
+            "id": "__core__",
+            "label": "Squancher",
+            "kind": "core",
+            "branch": "agent",
+            "depth": 0,
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "r": round(_GRAPH_CORE_COLOR[0], 3),
+            "g": round(_GRAPH_CORE_COLOR[1], 3),
+            "b": round(_GRAPH_CORE_COLOR[2], 3),
+            "radius": 1.0,
+            "parent": "",
+            "aliases": [_GRAPH_ROOT_ARTICLE_ID, "Squancher", f"agent:{_GRAPH_ROOT_ARTICLE_ID}"],
+        }
+    ]
+    edges: list[dict[str, str]] = []
+
+    for b in all_branches:
+        bid = str(b["id"])
+        u = branch_dirs[bid]
+        col = branch_color[bid]
+        bx, by, bz = u[0] * branch_shell_r, u[1] * branch_shell_r, u[2] * branch_shell_r
+        b_node_id = f"branch:{bid}"
+        nodes.append({
+            "id": b_node_id,
+            "label": str(b.get("label") or bid.title()),
+            "kind": "branch",
+            "branch": bid,
+            "depth": 1,
+            "x": round(bx, 4),
+            "y": round(by, 4),
+            "z": round(bz, 4),
+            "r": round(col[0], 3),
+            "g": round(col[1], 3),
+            "b": round(col[2], 3),
+            "radius": 0.68,
+            "parent": "__core__",
+            "aliases": _unique_aliases([bid, str(b.get("label") or ""), b_node_id]),
+        })
+        edges.append({"a": "__core__", "b": b_node_id, "kind": "taxonomy"})
+
+    for idx, spec in enumerate(leaf_specs):
+        px, py, pz = leaf_pos[idx]
+        col = spec["color"]
+        nodes.append({
+            "id": spec["id"],
+            "label": spec["label"],
+            "kind": spec["kind"],
+            "branch": spec["branch"],
+            "depth": 2,
+            "x": round(px, 4),
+            "y": round(py, 4),
+            "z": round(pz, 4),
+            "r": round(col[0], 3),
+            "g": round(col[1], 3),
+            "b": round(col[2], 3),
+            "radius": round(float(spec["radius"]), 2),
+            "parent": spec["parent"],
+            "aliases": spec["aliases"],
+        })
+        edges.append({"a": spec["parent"], "b": spec["id"], "kind": "taxonomy"})
+
+    edges.extend(cross_edges_out)
+    return {
+        "version": 2,
+        "layout": "spherical-force-3d",
+        "nodes": nodes,
+        "edges": edges,
+    }
+
+
 def build_reader_feed() -> dict[str, Any]:
     """Build the complete schema-1 Knowledge Reader feed dictionary (zero LLM)."""
     now_ts = int(time.time())
@@ -632,18 +1080,21 @@ def build_reader_feed() -> dict[str, Any]:
     people = _merge_savedvars_people(base_people)
     skills = _extract_skills(agent_meta)
     recent_turns = _load_recent_turns(_MAX_RECENT_TURNS)
+    branches_out = [dict(b) for b in _BRANCHES]
+    graph_3d = _compute_3d_graph_layout(branches_out, articles, links, people, skills)
 
     return {
         "schema": 1,
         "companion": "Squancher",
         "generatedAt": now_ts,
         "generatedIso": now_iso,
-        "branches": [dict(b) for b in _BRANCHES],
+        "branches": branches_out,
         "articles": articles,
         "links": links,
         "people": people,
         "skills": skills,
         "recentTurns": recent_turns,
+        "graph": graph_3d,
     }
 
 
@@ -774,4 +1225,6 @@ def sync_reader_feed(*, deploy_live: bool = True) -> dict[str, Any]:
             "people": len(feed["people"]),
             "skills": len(feed["skills"]),
             "recent_turns": len(feed["recentTurns"]),
+            "graph_nodes": len(feed["graph"]["nodes"]),
+            "graph_edges": len(feed["graph"]["edges"]),
         }
