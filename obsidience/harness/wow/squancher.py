@@ -2009,6 +2009,37 @@ class SquancherRuntime:
                         if will_speak:
                             use_in_wow_voice = LIVE_INBOX.native_voice_ready()
                             spoke_in_game = False
+                            reflex_turn_id = f"sq-wp-{uuid.uuid4().hex[:8]}"
+                            reflex_activity = {
+                                "status": "speaking" if wp_ok else "error",
+                                "phase": "speaking" if wp_ok else "error",
+                                "turnId": reflex_turn_id,
+                                "source": "voice",
+                                "prompt": cleaned[:200],
+                                "reply": spoken[:280],
+                                "latencyMs": int(round(elapsed_ms)),
+                                "activeRefs": ["Agents/Squancher/Squancher"],
+                                "activeSkills": ["wow.waypoint"],
+                                "activePeople": [],
+                                "steps": [
+                                    {
+                                        "n": 1,
+                                        "kind": "turn",
+                                        "title": "Owner Cue",
+                                        "detail": _sanitize_panel_text(cleaned, 120),
+                                        "state": "done",
+                                        "ms": 0,
+                                    },
+                                    {
+                                        "n": 2,
+                                        "kind": "tool",
+                                        "title": "wow.waypoint",
+                                        "detail": _sanitize_panel_text(opt_label or "waypoint", 120),
+                                        "state": "done" if wp_ok else "error",
+                                        "ms": int(round(elapsed_ms)),
+                                    },
+                                ],
+                            }
                             try:
                                 speech_panel = None if wp_ok else self.active_panel()
                                 close_delivery = await asyncio.to_thread(
@@ -2020,6 +2051,9 @@ class SquancherRuntime:
                                     speak_in_game=use_in_wow_voice,
                                     voice=orc_voice,
                                     open_follow_up=False,
+                                    activity_payload=reflex_activity,
+                                    user_prompt=cleaned,
+                                    turn_id=reflex_turn_id,
                                 )
                                 spoke_in_game = (
                                     use_in_wow_voice
