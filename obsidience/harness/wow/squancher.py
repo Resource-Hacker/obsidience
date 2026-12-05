@@ -655,6 +655,7 @@ def _sanitize_activity_payload(raw: dict[str, Any]) -> dict[str, Any]:
     """Sanitize a SquanchOn companion activity payload for safe EditBox paste transport."""
     phase = _sanitize_panel_text(raw.get("phase") or "idle", 24).lower() or "idle"
     out: dict[str, Any] = {
+        "status": phase,
         "phase": phase,
         "turnId": _sanitize_panel_text(raw.get("turnId") or "", 48),
         "source": _sanitize_panel_text(raw.get("source") or "voice", 32),
@@ -2269,6 +2270,7 @@ class SquancherRuntime:
 
             def _snapshot_activity(phase: str, *, reply_preview: str = "") -> dict[str, Any]:
                 return {
+                    "status": phase,
                     "phase": phase,
                     "turnId": turn_id,
                     "source": source,
