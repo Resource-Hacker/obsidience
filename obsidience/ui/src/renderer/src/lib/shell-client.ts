@@ -52,7 +52,7 @@ const providerViews = new Map<string, ProviderGraphSettings>();
 export type GraphView = "knowledge" | "memory" | "code";
 let graphViewerView: GraphView = "knowledge";
 const graphViewerListeners = new Set<(view: GraphView) => void>();
-export type GraphSource = GraphView | "library" | "knowledge:Darwin" | "knowledge:Alexandria" | "knowledge:Heimdall";
+export type GraphSource = GraphView | "library" | "knowledge:Darwin" | "knowledge:Alexandria" | "knowledge:Heimdall" | "knowledge:Squancher";
 export type GraphSignal = { action: string; id?: string; role?: string; signal?: RTCSessionDescriptionInit | RTCIceCandidateInit; reason?: string };
 const graphPorts = new Map<string, {view: GraphSource; role: "stage" | "viewer"; receive: (event: GraphSignal) => void}>();
 const stageAwake = new Map<string, boolean>();

@@ -71,6 +71,7 @@ const AGENT_PALETTES: Record<string, KnowledgeBranchPalette> = {
   Alexandria: chromaticKnowledgePalette(43, 96, 56),   // curator amber #fbbf24
   Darwin: chromaticKnowledgePalette(271, 91, 75),      // researcher violet #c084fc
   Heimdall: chromaticKnowledgePalette(213, 94, 68),    // guardian blue #60a5fa
+  Squancher: chromaticKnowledgePalette(16, 94, 58),    // wow companion ember #f96534
   library: chromaticKnowledgePalette(157, 88, 59),     // curated library emerald
 };
 

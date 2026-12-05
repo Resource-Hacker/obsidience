@@ -12,7 +12,8 @@ const IDENTITIES = {
   code: {title: "Code", subtitle: "IMPLEMENTATION ATLAS", source: "CODEBASE MEMORY", Icon: Braces},
 };
 const KNOWLEDGE_GRAPHS = [{id: "main", name: "Executive"}, {id: "library", name: "Library"},
-  {id: "Darwin", name: "Darwin"}, {id: "Alexandria", name: "Alexandria"}, {id: "Heimdall", name: "Heimdall"}];
+  {id: "Darwin", name: "Darwin"}, {id: "Alexandria", name: "Alexandria"}, {id: "Heimdall", name: "Heimdall"},
+  {id: "Squancher", name: "Squancher"}];
 
 /** One native pane, with exactly one subscribed graph view at a time. */
 export function GraphPaneSurface() {

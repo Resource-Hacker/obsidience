@@ -13,6 +13,7 @@ export type KnowledgeRole =
   | "curator"
   | "researcher"
   | "guardian"
+  | "squancher"
   | "library";
 
 const ROLE_TINTS: Record<KnowledgeRole, string> = {
@@ -20,6 +21,7 @@ const ROLE_TINTS: Record<KnowledgeRole, string> = {
   curator: "#fbbf24",
   researcher: "#c084fc",
   guardian: "#60a5fa",
+  squancher: "#f97316",
   library: "#34d399",
 };
 
@@ -235,11 +237,44 @@ function paintLibrary(ctx: CanvasRenderingContext2D, s: number): void {
   ctx.globalAlpha = 1;
 }
 
+function paintSquancher(ctx: CanvasRenderingContext2D, s: number): void {
+  const tint = ROLE_TINTS.squancher;
+  neonStroke(ctx, tint, s * 0.038);
+  const mid = s / 2;
+  ctx.beginPath();
+  ctx.moveTo(mid, s * 0.16);
+  ctx.lineTo(mid, s * 0.84);
+  ctx.stroke();
+  for (const dir of [-1, 1] as const) {
+    ctx.beginPath();
+    ctx.moveTo(mid + dir * s * 0.04, s * 0.28);
+    ctx.quadraticCurveTo(mid + dir * s * 0.28, s * 0.22, mid + dir * s * 0.3, s * 0.42);
+    ctx.quadraticCurveTo(mid + dir * s * 0.28, s * 0.62, mid + dir * s * 0.04, s * 0.56);
+    ctx.closePath();
+    ctx.stroke();
+    ctx.globalAlpha = 0.2;
+    ctx.fillStyle = tint;
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+  ctx.beginPath();
+  ctx.moveTo(mid, s * 0.33);
+  ctx.lineTo(mid + s * 0.06, s * 0.42);
+  ctx.lineTo(mid, s * 0.51);
+  ctx.lineTo(mid - s * 0.06, s * 0.42);
+  ctx.closePath();
+  ctx.fillStyle = "#ffffff";
+  ctx.globalAlpha = 0.85;
+  ctx.fill();
+  ctx.globalAlpha = 1;
+}
+
 const PAINTERS: Record<KnowledgeRole, (c: CanvasRenderingContext2D, s: number) => void> = {
   executive: paintExecutive,
   curator: paintCurator,
   researcher: paintResearcher,
   guardian: paintGuardian,
+  squancher: paintSquancher,
   library: paintLibrary,
 };
 
@@ -251,6 +286,7 @@ export function knowledgeRoleForAgent(agentId: string): KnowledgeRole {
   if (identity === "alexandria" || identity === "curator") return "curator";
   if (identity === "darwin" || identity === "researcher") return "researcher";
   if (identity === "heimdall" || identity === "guardian") return "guardian";
+  if (identity === "squancher" || identity === "wow_roleplay") return "squancher";
   if (identity === "library" || identity === "library") return "library";
   // The main agent and unknown future roles remain visibly executive rather
   // than losing their nameplate.

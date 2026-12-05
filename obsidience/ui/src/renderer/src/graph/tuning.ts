@@ -175,6 +175,24 @@ const RESEARCHER_TUNING: Knowledge3dTuning = clampKnowledge3dTuning({
   ballScale: 0.45, orbitLine: 1, orbitLineWidth: 3, orbitLineOpacity: 0.3,
 });
 
+const SQUANCHER_TUNING: Knowledge3dTuning = clampKnowledge3dTuning({
+  ...DEFAULT_KNOWLEDGE_3D_TUNING,
+  sweepSeconds: 1.6, sweepMaxSeconds: 5, sweepSpeed: 0.85,
+  ring2dPeers: 1, ring2dBranches: 1, ring2dArticles: 1,
+  chargeStrength: 30, velocityDecay: 0.35,
+  nodeGlow: 0.65, tendrilWidth: 18, branchWidth: 14, articleWidth: 3,
+  crossWidth: 8, branchOpacity: 0.78, crossOpacity: 0.4,
+  dashFrequency: 0.28, linkDistance: 1,
+  sizeCore: 1.4, sizeBranch: 1, sizeSubnode: 1, sizeChild: 1, sizeArticle: 1,
+  streakSpeed: 1, streakSpan: 0.06, streakCount: 2,
+  yawSpeed: 0.14, labelDistance: 1,
+  lineArticles: 0, lineBranches: 1, linePeers: 0,
+  graphScale: 0.5, subjectStyle: 4, subnodeStyle: 4, articleStyle: 0,
+  ringStyle: 0, coreStyle: 1, rolePlates: 1,
+  orbitRadius: 93, orbitSpeed: 0.11, orbitTilt: -38, spinSpeed: 0.22,
+  ballScale: 0.45, orbitLine: 1, orbitLineWidth: 4, orbitLineOpacity: 0.28,
+});
+
 const LIBRARY_TUNING: Knowledge3dTuning = clampKnowledge3dTuning({
   ...DEFAULT_KNOWLEDGE_3D_TUNING,
   sweepSeconds: 1.6, sweepMaxSeconds: 5, sweepSpeed: 0.7,
@@ -201,9 +219,11 @@ export function defaultGraphTuning(graphId: string): Knowledge3dTuning {
       ? CURATOR_TUNING
       : normalized === "darwin" || normalized === "researcher"
         ? RESEARCHER_TUNING
-        : normalized === LIBRARY_GRAPH_ID || normalized === "library"
-          ? LIBRARY_TUNING
-          : EXECUTIVE_TUNING;
+        : normalized === "squancher" || normalized === "wow_roleplay"
+          ? SQUANCHER_TUNING
+          : normalized === LIBRARY_GRAPH_ID || normalized === "library"
+            ? LIBRARY_TUNING
+            : EXECUTIVE_TUNING;
   return { ...record };
 }
 

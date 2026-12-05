@@ -141,4 +141,5 @@ nav:
       - Code graph: integrations/code-graph.md
       - Agent canvas: integrations/agent-canvas.md
       - Media: integrations/media.md
+      - World of Warcraft + Squanch-On: integrations/wow-squanch-on.md
   - Development: development.md

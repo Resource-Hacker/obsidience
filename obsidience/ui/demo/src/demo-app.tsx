@@ -132,7 +132,7 @@ export function DemoApp({ tour, ownerTuning, embed }: { tour: Tour; ownerTuning:
       <p>{touring ? caption.text : view === "memory"
         ? "A Hindsight-style bank generated from this repository's commit history and docs: experiences, world facts and observations on one timeline."
         : view === "code" ? "This repository's code graph from codebase-memory-mcp: folders, files and symbols, with calls and imports as links."
-        : "The starter Vault the repository ships: the Executive's graph with Darwin, Alexandria and Heimdall orbiting it."}</p>
+        : "The starter Vault the repository ships: the Executive's graph with Darwin, Alexandria, Heimdall, and Squancher orbiting it."}</p>
       <small>Drag to orbit · {embed ? "Ctrl + scroll" : "scroll"} to zoom · click a node{!tourState.playing && <> · <button type="button" className="demo-link" onClick={() => tour.play(VIEWS.findIndex(v => v.id === view))}>resume the tour</button></>}</small>
     </section>
 

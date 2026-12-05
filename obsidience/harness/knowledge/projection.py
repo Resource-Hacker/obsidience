@@ -42,11 +42,12 @@ CHECKOUT_AGENTS = {
     "guardian": "Agents/Heimdall/Heimdall",
     "curator": "Agents/Alexandria/Alexandria",
     "researcher": "Agents/Darwin/Darwin",
+    "squancher": "Agents/Squancher/Squancher",
 }
 # Agent registration and scene membership are separate presentation decisions.
 # Independent integrations remain readable/manageable without joining the
 # Executive's scene or its specialist constellation.
-EXECUTIVE_SCENE_GROUPS = frozenset({"executive", "guardian", "curator", "researcher"})
+EXECUTIVE_SCENE_GROUPS = frozenset({"executive", "guardian", "curator", "researcher", "squancher"})
 
 
 def agent_scene(agent_ref: str) -> str:

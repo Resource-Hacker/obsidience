@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+from contextvars import ContextVar
 
 from google.adk.events import Event
 from google.genai import types
@@ -34,13 +35,23 @@ DEFAULT_UNANCHORED_EVENTS = 200
 _service = None
 # (conversation, user_id, window anchor) -> timestamp of the anchor's first log event.
 _floors: dict[tuple[str, str, str], float] = {}
+# Set only by the trusted named-Agent ingress wrapper, never by model params.
+CONVERSATION_BINDING: ContextVar[object | None] = ContextVar('obsidience_conversation_binding', default=None)
+
+
+def binding(conversation_id):
+    value = CONVERSATION_BINDING.get()
+    return value if value is not None and value.conversation_id == conversation_id else None
+
 
 def user_id(conversation_id):
-    return USER
+    value = binding(conversation_id)
+    return value.user_id if value is not None else USER
 
 
 def agent_id(conversation_id):
-    return AGENT
+    value = binding(conversation_id)
+    return value.agent_name if value is not None else AGENT
 
 
 _views: dict[str, dict] = {}
@@ -373,17 +384,28 @@ async def open_session(conversation_id: str, turn_id: str | None):
     if turn_id is None:
         return session
     from ...knowledge.index import INDEX
-    current = INDEX.conversation_turn(turn_id)
+    external = binding(conversation_id)
+    if external is not None:
+        current = external.validate()
+        if turn_id != external.turn_id:
+            raise ValueError('Native named-Agent turn binding changed')
+        turns = external.history()
+    else:
+        current = INDEX.conversation_turn(turn_id)
     if not current or current['conversation_id'] != conversation_id:
         raise ValueError('Native conversation requires an exact admitted owner turn')
-    turns = INDEX.conversation_turns(conversation_id, before_sequence=current['sequence'])
-    if await window_floor(conversation_id) is not None:
+    if external is None:
+        turns = INDEX.conversation_turns(conversation_id, before_sequence=current['sequence'])
+    if external is None and await window_floor(conversation_id) is not None:
         # The log was loaded from the window's anchor; earlier turns are already in it.
         # Without the anchor's ledger row nothing can be placed safely: seed nothing.
         first = INDEX.conversation_turn(window_anchor(conversation_id))
         floor_sequence = (first['sequence'] if first and first['conversation_id'] == conversation_id
                           else current['sequence'])
         turns = [turn for turn in turns if turn['sequence'] >= floor_sequence]
+    if external is not None:
+        await close_interrupted_calls(conversation_id, 'named-agent-recovery')
+        session = await store.get_session(app_name=APP, user_id=user_id(conversation_id), session_id=conversation_id)
     known = known_turns(session)
     if known and await window_floor(conversation_id) is None:
         # When an unanchored log loaded only its bounded recent tail, earlier

@@ -41,7 +41,7 @@ Everything in the demo is public and comes from this repository:
 
 - **Knowledge** is the starter Vault in `obsidience/defaults/vault`, projected
   by the Harness's own Knowledge projection: the Executive with Darwin,
-  Alexandria and Heimdall as satellites.
+  Alexandria, Heimdall, and [Squancher](integrations/wow-squanch-on.md) (living World of Warcraft companion Character Knowledge Graph) as satellites.
 - **Code** is this repository's codebase-memory-mcp index, laid out by the
   provider and projected by the Harness's Code adapter.
 - **Memory** is a Hindsight-shaped bank generated from the repository history:

@@ -39,6 +39,7 @@ PROJECT_SOURCE_ROOTS = (
     Path("obsidience/lights"),
     Path("obsidience/media"),
     Path("obsidience/tv"),
+    Path("obsidience/wow"),
     Path("obsidience/shell"),
     Path("obsidience/ui/src"),
     Path("obsidience/scripts"),
@@ -80,9 +81,9 @@ PROJECT_SOURCE_FILES = (
     Path("obsidience/ui/tsconfig.web.json"),
 )
 PROJECT_SOURCE_SUFFIXES = frozenset({
-    ".conf", ".css", ".desktop", ".html", ".js", ".jsx", ".json", ".md", ".mjs",
-    ".py", ".pyi", ".qml", ".service", ".sh", ".svg", ".target", ".toml", ".ts",
-    ".tsx", ".txt", ".yaml", ".yml",
+    ".conf", ".css", ".desktop", ".html", ".js", ".jsx", ".json", ".lua", ".md", ".mjs",
+    ".py", ".pyi", ".qml", ".service", ".sh", ".svg", ".target", ".toc", ".toml", ".ts",
+    ".tsx", ".txt", ".xml", ".yaml", ".yml",
 })
 PROJECT_SOURCE_EXCLUDED_DIRS = frozenset({"__pycache__", "node_modules"})
 RAW_SOURCE_TYPES = frozenset({
@@ -104,6 +105,12 @@ SYSTEM_EVIDENCE_CATEGORIES = frozenset({
 def _system_evidence_category(category: str) -> bool:
     return isinstance(category, str) and (category in SYSTEM_EVIDENCE_CATEGORIES or
         len(category) <= 200 and bool(re.fullmatch(r"schema\.[a-z0-9-]+(?:\.[a-z0-9-]+){0,8}", category)))
+
+
+def _wow_evidence_ref(reference: str) -> bool:
+    return isinstance(reference, str) and reference.startswith("wow://") and bool(
+        re.fullmatch(r"[A-Za-z0-9._:/-]{2,160}", reference[6:])
+    )
 
 
 def _system_evidence_ref(reference: str) -> bool:
@@ -311,7 +318,7 @@ def _safe_path(relative: str) -> Path:
     if (
         rel.is_absolute()
         or not rel.parts
-        or rel.parts[0] not in {*SOURCE_LANE_EVENTS, "system"}
+        or rel.parts[0] not in {*SOURCE_LANE_EVENTS, "system", "wow"}
         or ".." in rel.parts
     ):
         raise SourceError("source path is outside its physical lane")
@@ -495,7 +502,7 @@ def _capture_source(
     *, lane: str, source_type: str, source_ref: str, media_type: str,
     captured_at: str | None, content: str, activation_key: str | None = None,
 ) -> dict:
-    if lane not in {*SOURCE_LANE_EVENTS, "system"}:
+    if lane not in {*SOURCE_LANE_EVENTS, "system", "wow"}:
         raise SourceError("unsupported source lane")
     if lane == "system" and (
         source_type != "tool" or media_type != "application/json"
@@ -503,6 +510,12 @@ def _capture_source(
         or activation_key is not None
     ):
         raise SourceError("System capture requires the fixed controller identity")
+    if lane == "wow" and (
+        source_type != "tool" or media_type != "application/json"
+        or not _wow_evidence_ref(source_ref)
+        or activation_key is not None
+    ):
+        raise SourceError("WoW capture requires the fixed controller identity")
     from .index import INDEX
 
     source = RawSource.create(
@@ -584,6 +597,23 @@ def capture_system_evidence(category: str, facts: dict) -> dict:
     with _SOURCE_LOCK:
         return _capture_source(lane="system", source_type="tool", source_ref=f"system://{category}",
                                media_type="application/json", captured_at=None, content=content)
+
+
+def capture_wow_evidence(character_key: str, facts: dict, *, captured_at: str | None = None) -> dict:
+    """Capture one attested WoW addon character snapshot without model work."""
+    clean_key = re.sub(r"[^A-Za-z0-9._-]", "_", str(character_key or "").strip())
+    if not clean_key or not isinstance(facts, dict):
+        raise SourceError("WoW evidence requires a character key and JSON facts")
+    try:
+        content = json.dumps({"schema": "obsidience.wow-character.v1", "character": clean_key, "facts": facts},
+                             ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise SourceError("WoW evidence must contain finite JSON facts") from exc
+    if len(content.encode("utf-8")) > MAX_SOURCE_CHARS:
+        raise SourceError("WoW evidence exceeds the Source bound")
+    with _SOURCE_LOCK:
+        return _capture_source(lane="wow", source_type="tool", source_ref=f"wow://forever/{clean_key}",
+                               media_type="application/json", captured_at=captured_at, content=content)
 
 
 def ingest_source(
@@ -722,7 +752,7 @@ def list_sources() -> dict:
             }
     registered.update(row["path"] for row in rows)
     unregistered = []
-    for lane in (*SOURCE_LANE_EVENTS, "system"):
+    for lane in (*SOURCE_LANE_EVENTS, "system", "wow"):
         lane_root = CONFIG.source_dir / lane
         if lane_root.exists():
             for path in sorted(lane_root.rglob("*.md")):

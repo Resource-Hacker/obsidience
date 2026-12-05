@@ -84,6 +84,7 @@ flowchart TB
 | [Code graph](code-graph.md) | codebase-memory-mcp | The Code view of the graph pane and the agents' code index |
 | [Agent canvas](agent-canvas.md) | nodeterm | The Terminal pane's canvas of agent sessions |
 | [Media](media.md) | Jellyfin, Tiramisu, rclone, Prowlarr, TorBox | Optional media catalogue and acquisition |
+| [World of Warcraft + Squanch-On](wow-squanch-on.md) | [Squanch-On](https://github.com/Resource-Hacker/squanchers-squanch-on) | Living WoW: Forever companion sub-Agent (`Squancher`), Character Knowledge Graph, 3D waypoints, and in-game reader |
 
 Smaller dependencies (Markdown parsing, HTML extraction, JSON Schema
 validation, SQLite, NVML, the 3D force layout and the desktop plumbing such as

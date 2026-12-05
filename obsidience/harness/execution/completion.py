@@ -486,6 +486,28 @@ def _playback_claim_error(summary: str, context: dict) -> str | None:
     return None
 
 
+_WAYPOINT_CLAIM = re.compile(
+    r"\b(?:i(?:['’]ve| have)(?:\s+(?:already|just|now))?\s+(?:set|placed|put|dropped|copied|cleared)\b[^.!?\n]{0,60}\bwaypoint\b"
+    r"|waypoint\b[^.!?\n]{0,40}\b(?:is\s+(?:now\s+)?(?:set|placed|on\s+your\s+clipboard|copied|cleared)|has\s+been\s+(?:set|placed|copied|cleared)))",
+    re.I,
+)
+
+
+def _waypoint_claim_error(summary: str, context: dict) -> str | None:
+    """Reject a claimed waypoint set/copy when wow.waypoint did not run in this execution."""
+    if "wow.waypoint" not in context.get("_tool_receipt_articles", {}):
+        return None
+    if any(isinstance(item, dict) and item.get("tool") == "wow.waypoint"
+           and not item.get("not_dispatched")
+           for item in context.get("trace", [])):
+        return None
+    if _WAYPOINT_CLAIM.search(summary):
+        return ("No wow.waypoint call ran in this execution. A prior turn's clipboard or waypoint receipt "
+                "does not satisfy a new request. Call wow.waypoint now (it delivers directly into running WoW "
+                "even when unfocused), then report this turn's actual receipt.")
+    return None
+
+
 def public_claim_error(summary: str, context: dict) -> str | None:
     """The Executive completion's unsupported unlock/effect claim check.
 
@@ -504,6 +526,7 @@ def public_claim_error(summary: str, context: dict) -> str | None:
             or _playback_claim_error(summary, context)
             or _camera_turn_claim_error(summary, context) or _camera_inability_error(summary, context)
             or _screen_claim_error(summary, context)
+            or _waypoint_claim_error(summary, context)
             or _promised_action_error(summary, context))
 
 

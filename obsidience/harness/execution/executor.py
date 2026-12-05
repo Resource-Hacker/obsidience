@@ -564,6 +564,7 @@ async def compile_activation(
     interactive: bool = False,
     activation_id: str = "",
     run_id: str = "",
+    conversation_binding=None,
 ) -> dict:
     """Resolve and retrieve the canonical packet without starting model execution.
 
@@ -629,7 +630,8 @@ async def compile_activation(
                if "required_source" not in activation.bindings else {}),
             **({"runtime_context": runtime_context} if runtime_context else {}),
             **({"historical_execution": historical_execution} if historical_execution else {}),
-
+            **({"wow_roleplay": {**conversation_binding.metadata, "public_name": "Squancher"}}
+               if conversation_binding is not None and getattr(conversation_binding, "metadata", None) else {}),
         },
     )
     working = None
@@ -643,9 +645,13 @@ async def compile_activation(
         try:
             from .native_turn import recall_query as _recall_query
             from ..memory.hindsight import _needs_contextual_recall
+            from .adk.sessions import binding as _session_binding
             conv_id = str(bound_params["conversation_id"])
-            _turn = INDEX.conversation_turn(bound_params.get("reply_to_turn_id") or "") or {}
-            _rq_cur, _rq_prev = _recall_query(retrieval_query, conv_id, _turn.get("sequence"))
+            if _session_binding(conv_id) is not None:
+                _rq_cur, _rq_prev = _recall_query(retrieval_query, conv_id)
+            else:
+                _turn = INDEX.conversation_turn(bound_params.get("reply_to_turn_id") or "") or {}
+                _rq_cur, _rq_prev = _recall_query(retrieval_query, conv_id, _turn.get("sequence"))
             if _rq_prev and _needs_contextual_recall(_rq_cur, _rq_prev):
                 retrieval_query = f"{_rq_cur}\n{_rq_prev}"[:3000]
         except Exception:
@@ -698,6 +704,11 @@ async def compile_activation(
             f"### [[{note.ref}]] — {note.title}\n{note.body.strip()}" for note in required) + "\n\n" + brief
         context_refs = [note.ref for note in required] + context_refs
     context_refs = [note.ref for note in pinned] + context_refs
+    if conversation_binding is not None:
+        grounding = getattr(conversation_binding, "grounding", None) or {}
+        lanes = "\n\n".join(block for block in (grounding.get("wow", ""),) if block)
+        if lanes:
+            brief = lanes + ("\n\n" + brief if brief else "")
 
     observations = ""  # Historical memory is supplied by the Hindsight port.
     provider_sections: dict[str, str] = {}
@@ -761,12 +772,18 @@ def activation_messages(task: Note, activation: dict, *, agent_name: str,
     from ..conversation.runtime import VOICE_TRANSPORT_CONTRACT
     agent = task.kind == "agent"
     native_session = agent and bool(activation["params"].get("conversation_id"))
+    wow_roleplay = bool(activation.get("bindings", {}).get("wow_roleplay"))
+    executive_agent = agent and not wow_roleplay
     # The Executive's fixed decision protocol, voice reply rules, spoken turn
     # admission and recalled-memory rules and closing instruction are identical
     # for every turn and both transports, so they stay in the cached system
-    # message ahead of the native Tool schemas.
+    # message ahead of the native Tool schemas. Non-Executive agents (such as
+    # Squancher in WoW) do not run speech_admission, so they must never receive
+    # SPEECH_ADMISSION_PROTOCOL.
     system = "\n\n".join(filter(None, [
-        (f"You are {agent_name}, resolving the current owner request in Obsidience."
+        (f"You are {agent_name}, living inside World of Warcraft: Forever as an in-character companion Agent."
+         if wow_roleplay else
+         f"You are {agent_name}, resolving the current owner request in Obsidience."
          if agent else
          f"You are {agent_name}, executing one graph-selected Task in Obsidience."),
         LAWS,
@@ -774,8 +791,8 @@ def activation_messages(task: Note, activation: dict, *, agent_name: str,
         activation["provider_system"],
         "## Decision protocol\n" + NATIVE_PROTOCOL if agent else "",
         activation.get("provider_begin", "") if agent else "",
-        VOICE_TRANSPORT_CONTRACT if agent else "",
-        SPEECH_ADMISSION_PROTOCOL if agent else "",
+        VOICE_TRANSPORT_CONTRACT if executive_agent else "",
+        SPEECH_ADMISSION_PROTOCOL if executive_agent else "",
         memory_rules() if agent else "",
     ]))
     # Each Executive turn names only its transport; the rules it selects are fixed.
@@ -790,7 +807,9 @@ def activation_messages(task: Note, activation: dict, *, agent_name: str,
         # A per-turn reminder: the cached system rules alone did not keep
         # spoken replies short and plain.
         "transport: " + ("voice (spoken reply: plain text without Markdown; one or two short "
-                         "sentences unless detail is requested)" if response_contract else "text"),
+                         "sentences unless detail is requested)"
+                         if (response_contract or (wow_roleplay and activation["bindings"]["wow_roleplay"].get("source") == "voice"))
+                         else "text"),
         tv_state,
         # Owner speech cut off the previous spoken reply (per-turn, never cached).
         str(activation["params"].get("speech_interruption") or ""),
@@ -997,17 +1016,40 @@ async def run_task(task: Note, *args, **kwargs) -> dict:
     return await _run_execution(task, *args, **kwargs)
 
 
-async def run_conversation(agent: Note, **kwargs) -> dict:
-    """Execute an admitted Executive turn through its existing native loop."""
+async def run_conversation(agent: Note, *, conversation_binding=None, **kwargs) -> dict:
+    """Execute an admitted Agent turn through its existing native loop."""
     params = kwargs.get("runtime_params") or {}
-    if agent.ref != "Agents/Executive/Executive":
-        raise ValueError("Conversation execution requires the Executive identity")
+    token = None
+    if conversation_binding is not None:
+        from ..wow.squancher import SQUANCHER_AGENT_REF, SquancherTurn
+        from .adk import sessions
+        if isinstance(conversation_binding, SquancherTurn):
+            conversation_binding.validate()
+            if (agent.ref != SQUANCHER_AGENT_REF
+                    or set(params) != {"event", "request", "conversation_id", "reply_to_turn_id"}
+                    or params.get("request") != conversation_binding.text
+                    or params.get("conversation_id") != conversation_binding.conversation_id
+                    or params.get("reply_to_turn_id") != conversation_binding.turn_id
+                    or params.get("event") not in {"chat.request", "voice.activation"}
+                    or any(key in params for key in ("owner_command", "speech_interruption", "speech_follow_up"))):
+                raise ValueError("Named-Agent activation differs from its admitted Squancher turn")
+        else:
+            raise ValueError("Unsupported named-Agent conversation binding")
+    elif agent.ref != "Agents/Executive/Executive":
+        raise ValueError("Conversation execution requires the Executive identity or a trusted conversation owner")
     if (agent.kind != "agent" or not agent.meta.get("skills")
             or params.get("event") not in {"chat.request", "voice.activation", "task.continue"}
             or not all(isinstance(params.get(key), str) and params[key]
                        for key in ("request", "conversation_id", "reply_to_turn_id"))):
         raise ValueError("Conversation execution requires an admitted Agent and exact member turn")
-    return await _run_execution(agent, **{**kwargs, "interactive": True})
+    if conversation_binding is not None:
+        token = sessions.CONVERSATION_BINDING.set(conversation_binding)
+    try:
+        return await _run_execution(agent, conversation_binding=conversation_binding,
+                                    **{**kwargs, "interactive": True})
+    finally:
+        if token is not None:
+            sessions.CONVERSATION_BINDING.reset(token)
 
 
 async def _run_execution(task: Note, depth: int = 0, reasoning_effort: str | None = None,
@@ -1023,7 +1065,7 @@ async def _run_execution(task: Note, depth: int = 0, reasoning_effort: str | Non
                    activity_completion: dict | None = None,
                    verified_command=None,
                    steering=None,
-                   memory_recall=None, prepared_speech=None) -> dict:
+                   memory_recall=None, prepared_speech=None, conversation_binding=None) -> dict:
     if task.ref.startswith(("_", ".")) or task.meta.get("article_status") == "deprecated":
         return {"task_ref": task.ref, "status": "blocked",
                 "summary": "Only an accepted active Task definition may execute."}
@@ -1199,6 +1241,7 @@ async def _run_execution(task: Note, depth: int = 0, reasoning_effort: str | Non
                 accepted_resolver=res,
                 interactive=interactive,
                 activation_id=activation_id, run_id=run_id, emit_activity=prepared_speech is None,
+                conversation_binding=conversation_binding,
             )
         action_trace.latency("activation", duration_ms=(time.monotonic() - activation_started) * 1000)
         allowed = list(activation["spine"]["tools"])

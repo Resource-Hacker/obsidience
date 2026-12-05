@@ -26,8 +26,9 @@ from ...models import runtime as model_runtime
 from ...realtime import runtime as realtime
 from ...shell_port import scene as shell_scene
 from .routes import (
-    activity, applications, chat, checkouts, graphs, hardware, knowledge, lights, media, memory, models,
-    optimizations, realtime as realtime_routes, reviews, shell, sources, status, system, tasks, turns,
+    activity, applications, chat, checkouts, graphs, hardware, knowledge, lights,
+    mcp as mcp_routes, media, memory, models, optimizations, realtime as realtime_routes,
+    reviews, shell, sources, status, system, tasks, turns, wow as wow_routes,
 )
 
 
@@ -85,6 +86,23 @@ async def lifespan(app: FastAPI):
         intake = SourceIntake()
         resources.push_async_callback(asyncio.to_thread, intake.stop)
         await asyncio.to_thread(intake.start)
+        from ...mcp import close_lifecycle as close_mcp, open_lifecycle as open_mcp
+        await open_mcp()
+        resources.push_async_callback(close_mcp)
+        from ...wow import (
+            chat_tts as wow_chat_tts,
+            knowledge_sync as wow_sync,
+            live_inbox as wow_inbox,
+            proactive as wow_proactive,
+        )
+        await wow_sync.open_lifecycle()
+        resources.push_async_callback(wow_sync.close_lifecycle)
+        await wow_inbox.open_lifecycle()
+        resources.push_async_callback(wow_inbox.close_lifecycle)
+        await wow_chat_tts.open_lifecycle()
+        resources.push_async_callback(wow_chat_tts.close_lifecycle)
+        await wow_proactive.open_lifecycle(asyncio.get_running_loop())
+        resources.push_async_callback(wow_proactive.close_lifecycle)
         resources.push_async_callback(realtime.RUNTIME.shutdown)
         from ...realtime import tracking as camera_tracking
         resources.push_async_callback(camera_tracking.close_lifecycle)
@@ -104,7 +122,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Obsidience", lifespan=lifespan)
 for resource in (memory, graphs, media, lights, shell, status, models, hardware, system, applications,
                  realtime_routes, knowledge, sources, checkouts, reviews, optimizations, turns, tasks,
-                 activity, chat):
+                 activity, chat, mcp_routes, wow_routes):
     app.include_router(resource.router)
 
 # Workstation browsers visit arbitrary sites. Only non-browser local clients

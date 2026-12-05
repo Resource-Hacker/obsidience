@@ -34,8 +34,8 @@ starter Vault, this repository's code graph and its commit history.
 
 The Executive's knowledge graph: the Agent at the center, its subjects and
 Articles in craters on layered glass shells, hierarchy beams in each branch's
-colour and links between Articles as quiet threads. Darwin, Alexandria and
-Heimdall orbit as their own smaller graphs. When the Executive answers, a thin
+colour and links between Articles as quiet threads. Darwin, Alexandria,
+Heimdall, and Squancher orbit as their own smaller graphs. When the Executive answers, a thin
 pilot light runs the route and the main beam follows it to every Article in its
 Thinking Packet, which take labels, while every node on the way ripples its
 glass layer. The **Action Trace** follows the same turn: the request, the
@@ -427,6 +427,16 @@ The full manual is the documentation site, **[resource-hacker.github.io/obsidien
 - [Installation knowledge](obsidience/defaults/README.md): the starter Vault and
   how defaults are published.
 
+## World of Warcraft Companion (`Squanch-On`)
+
+<img src="docs/media/wow/squanchon-companion-system.png" alt="Living WoW: Forever companion powered by Obsidience and Squanch-On: Squancher's Talking-Head bubble, right-side options drawer, and forged-gold chat header bar" width="100%">
+
+Obsidience integrates with [**Squancher's Squanch-On**](https://github.com/Resource-Hacker/squanchers-squanch-on) (a standalone World of Warcraft: Forever addon) to run **Squancher** as a living, voice-driven, Hindsight-backed character sub-Agent with native 3D waypoints (`wow.waypoint`), interactive option drawers (`wow.panel`), live character sync (`wow.state`), in-world chat (`wow.chat`), reticle voice chirps, and an in-game Knowledge Reader & Character Knowledge Graph (`/sqreader`).
+
+- **[Obsidience + Squanch-On Setup & Usage Guide](https://resource-hacker.github.io/obsidience/integrations/wow-squanch-on/)** ([Markdown source](docs/integrations/wow-squanch-on.md))
+- **[Explore Squancher's Character Knowledge Graph in 3D](https://resource-hacker.github.io/obsidience/demo/)** — orbits live as a clickable satellite alongside Darwin, Alexandria, and Heimdall
+- **[Squancher's Squanch-On Addon Repository](https://github.com/Resource-Hacker/squanchers-squanch-on)**
+
 ## Media and Home
 
 [**Obsidience Media**](docs/modules/media.md) is an independent catalogue and
@@ -457,6 +467,7 @@ credentials and accepted grants stay private to each installation.
 | `obsidience/media/` | [**Media Module**](docs/modules/media.md): independent catalogue, discovery, acquisition and playback; provider units and mounts here, client adapters in `harness/media/` |
 | `obsidience/lights/` | [**Home Module**](docs/modules/home.md): lighting controller, commissioning and encrypted native Matter state |
 | `obsidience/tv/` | Existing shared layout: Media playback/delivery (`host/`), units (`systemd/`) and Home physical TV agent (`firetv-agent/`); see the [TV route](docs/modules/tv.md) |
+| `obsidience/wow/` | [**WoW + Squanch-On bridge addon**](docs/integrations/wow-squanch-on.md) (`Obsidience` addon paired with `harness/wow/` and `mcp_servers/wowhead_mcp.py`) |
 | `obsidience/defaults/vault/` | Reviewed, distributable starter Articles |
 | `obsidience/vault/` | Ignored live Articles and local audit repository |
 | `obsidience/evidence/` | Ignored immutable Sources, Inbox and evidence |

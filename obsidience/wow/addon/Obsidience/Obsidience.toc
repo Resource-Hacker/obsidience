@@ -1,0 +1,12 @@
+## Interface: 16001
+## Title: Obsidience
+## Notes: Obsidience Executive bridge, live RP chat/context capture, and character/game state exporter for World of Warcraft: Forever.
+## Author: Obsidience
+## Version: 0.2.0
+## OptionalDeps: SquanchOn
+## SavedVariables: ObsidienceDB
+
+Bridge.lua
+Export.lua
+Chat.lua
+KnowledgeFeed.lua

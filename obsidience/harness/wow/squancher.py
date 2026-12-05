@@ -1,0 +1,2533 @@
+"""Standing WoW roleplay Agent controller for Squancher (`Agents/Squancher/Squancher`).
+
+Owns:
+- Durable SQLite conversation store (``obsidience/state/squancher-chat.sqlite3``)
+  and typed ``SquancherTurn`` conversation binding admitted by ``executor.run_conversation``.
+- Live RP grounding per voice/API command: pulls real-time target, party, and recent
+  chat from the Obsidience WoW addon (``ALT-F12`` -> ``Ctrl+C``), captures a passive
+  live screenshot of the WoW monitor for visual awareness ("those Alliance",
+  "the group in front of us"), ingests unseen chat into Squancher's Hindsight bank,
+  and executes on Squancher's dedicated warm KV slot (``persona:Agents/Squancher/Squancher``).
+- Retains every completed RP exchange back into Squancher's Hindsight bank.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import copy
+import inspect
+import json
+import logging
+import os
+import re
+import socket
+import sqlite3
+import tempfile
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+
+from ..config import CONFIG
+from ..execution import activity, executor, trace as action_trace
+from ..knowledge.vault import load_note
+from .bridge import (
+    REFLEX_EMOTE_KEYBINDS,
+    capture_wow_frame_data_url,
+    deliver_payload,
+    pull_live_context,
+    trigger_wow_keybind,
+    wow_config,
+)
+from .chat_memory import SQUANCHER_AGENT_REF, ingest_chat_entries, retain_rp_turn
+from .live_inbox import LIVE_INBOX
+from .savedvars import load_obsidience_db, select_character, summarize_character
+
+log = logging.getLogger(__name__)
+CONVERSATION_ID = "squancher-desk-rp"
+_MAX_HISTORY_TURNS = 16
+_PANEL_TTL_S = 600.0
+
+# Instant zero-LLM voice reflex synonyms -> canonical WoW DoEmote token.
+# Strictly matches short unambiguous emote commands so dialogue/RP directions
+# ("laugh at that gnome and call him short") still route through the model.
+_REFLEX_EMOTE_ALIASES: dict[str, str] = {
+    "cheer": "CHEER", "hooray": "CHEER", "woohoo": "CHEER", "yay": "CHEER",
+    "wave": "WAVE",
+    "laugh": "LAUGH", "lol": "LAUGH", "chuckle": "LAUGH", "giggle": "LAUGH",
+    "salute": "SALUTE",
+    "dance": "DANCE", "boogie": "DANCE",
+    "bow": "BOW",
+    "roar": "ROAR", "rawr": "ROAR", "growl": "ROAR",
+    "flex": "FLEX", "show off": "FLEX",
+    "rude": "RUDE", "be rude": "RUDE", "flip off": "RUDE", "flip them off": "RUDE", "flip him off": "RUDE", "flip her off": "RUDE",
+    "taunt": "TAUNT", "jeer": "TAUNT", "provoke": "TAUNT",
+    "point": "POINT",
+    "chicken": "CHICKEN", "flap": "CHICKEN", "bawk": "CHICKEN",
+    "clap": "CLAP", "applaud": "CLAP", "golfclap": "CLAP", "golf clap": "CLAP",
+    "thank": "THANK", "thanks": "THANK",
+    "bye": "BYE", "goodbye": "BYE", "farewell": "BYE",
+    "shrug": "SHRUG",
+    "kneel": "KNEEL",
+    "cackle": "CACKLE", "mock": "CACKLE",
+    "charge": "CHARGE",
+    "victory": "VICTORY", "celebrate": "VICTORY",
+}
+
+_REFLEX_LEAD_RE = re.compile(r"^(?:(?:please|just|go|do|emote|give(?:\s+(?:them|him|her|my target|target))?)\s+(?:a\s+)?)+", re.IGNORECASE)
+_REFLEX_TAIL_RE = re.compile(
+    r"(?:\s+(?:at|to|for)\s+(?:my\s+target|the\s+target|target|them|him|her|that(?:\s+guy|\s+one)?|those(?:\s+guys)?)"
+    r"|\s+(?:them|him|her|my\s+target|target|now|please))+$",
+    re.IGNORECASE,
+)
+
+# Zero-LLM instant voice reflex lane #0: pause / resume Squancher roleplay.
+_ROLEPLAY_PAUSE_PHRASES: frozenset[str] = frozenset({
+    "stop talking",
+    "stop roleplaying",
+    "stop roleplay",
+    "stop rp",
+    "stop chatting",
+    "stop speaking",
+    "pause talking",
+    "pause roleplaying",
+    "pause roleplay",
+    "pause rp",
+    "be quiet",
+    "stay quiet",
+    "quiet mode",
+    "shut up",
+    "hush",
+    "zip it",
+    "silence",
+    "mute yourself",
+    "mute roleplay",
+    "no more talking",
+    "no more roleplaying",
+    "no more rp",
+    "take a break",
+    "hold off on roleplay",
+    "hold off on roleplaying",
+    "don't talk",
+    "dont talk",
+    "do not talk",
+    "don't roleplay",
+    "dont roleplay",
+    "do not roleplay",
+})
+_ROLEPLAY_RESUME_PHRASES: frozenset[str] = frozenset({
+    "start talking",
+    "start talking again",
+    "start roleplaying",
+    "start roleplaying again",
+    "start roleplay",
+    "start roleplay again",
+    "start rp",
+    "start rp again",
+    "resume talking",
+    "resume roleplaying",
+    "resume roleplay",
+    "resume rp",
+    "keep talking",
+    "keep roleplaying",
+    "talk again",
+    "speak again",
+    "roleplay again",
+    "rp again",
+    "you can talk again",
+    "you can roleplay again",
+    "you can speak again",
+    "back to roleplaying",
+    "back to talking",
+    "unmute",
+    "unmute yourself",
+    "unmute roleplay",
+    "roleplay on",
+    "rp on",
+    "wake up",
+    "come back",
+})
+_ROLEPLAY_LEAD_RE = re.compile(
+    r"^(?:(?:hey|yo|ok|okay|alright|please|just|squancher|man|buddy"
+    r"|can\s+you|could\s+you|would\s+you|go\s+ahead\s+and|time\s+to|let'?s)\s+)+",
+    re.IGNORECASE,
+)
+_ROLEPLAY_TAIL_RE = re.compile(
+    r"(?:\s+(?:please|for\s+now|right\s+now|now|for\s+a\s+bit|for\s+a\s+while"
+    r"|for\s+a\s+minute|for\s+a\s+second|until\s+i\s+say\s+so|until\s+i\s+tell\s+you"
+    r"|until\s+further\s+notice|ok|okay|thanks|thank\s+you|already|man|buddy|squancher))+$",
+    re.IGNORECASE,
+)
+
+
+def recognize_roleplay_toggle(text: str) -> Literal["pause", "resume"] | None:
+    """Match an explicit pause/resume voice command for Squancher roleplay (zero LLM)."""
+    cleaned = " ".join((text or "").replace("’", "'").split()).strip()
+    if not cleaned or len(cleaned) > 96:
+        return None
+    norm = " ".join(re.sub(r'[.!?,;:"`\-]+', " ", cleaned.lower()).split()).strip()
+    if not norm:
+        return None
+
+    candidates: list[str] = [norm]
+    stripped = _ROLEPLAY_TAIL_RE.sub("", _ROLEPLAY_LEAD_RE.sub("", norm)).strip()
+    if stripped and stripped not in candidates:
+        candidates.append(stripped)
+    lead_only = _ROLEPLAY_LEAD_RE.sub("", norm).strip()
+    if lead_only and lead_only not in candidates:
+        candidates.append(lead_only)
+    tail_only = _ROLEPLAY_TAIL_RE.sub("", norm).strip()
+    if tail_only and tail_only not in candidates:
+        candidates.append(tail_only)
+
+    for cand in candidates:
+        plain = cand.replace("'", "")
+        if cand in _ROLEPLAY_PAUSE_PHRASES or plain in _ROLEPLAY_PAUSE_PHRASES:
+            return "pause"
+        if cand in _ROLEPLAY_RESUME_PHRASES or plain in _ROLEPLAY_RESUME_PHRASES:
+            return "resume"
+    return None
+
+
+def recognize_reflex_emote(text: str) -> tuple[str, str] | None:
+    """Return ``(EMOTE_TOKEN, KEYBIND_CHORD)`` for an instant reflex emote command, else None."""
+    cleaned = " ".join((text or "").strip().lstrip("/").split())
+    if not cleaned or len(cleaned) > 48:
+        return None
+    norm = re.sub(r"[.!?,;:\"'`]+", "", cleaned.lower()).strip()
+    if not norm:
+        return None
+    candidates = [norm]
+    stripped = _REFLEX_TAIL_RE.sub("", _REFLEX_LEAD_RE.sub("", norm)).strip()
+    if stripped and stripped != norm:
+        candidates.append(stripped)
+    lead_only = _REFLEX_LEAD_RE.sub("", norm).strip()
+    if lead_only and lead_only not in candidates:
+        candidates.append(lead_only)
+    tail_only = _REFLEX_TAIL_RE.sub("", norm).strip()
+    if tail_only and tail_only not in candidates:
+        candidates.append(tail_only)
+    for cand in candidates:
+        token = _REFLEX_EMOTE_ALIASES.get(cand)
+        if token and token in REFLEX_EMOTE_KEYBINDS:
+            return token, REFLEX_EMOTE_KEYBINDS[token]
+    return None
+
+
+# Zero-LLM direct voice-to-WoW-chat dictation reflex.
+# Explicit "dictate ..." / "type ..." / "/s ..." always send verbatim.
+# Natural "say/yell/party/raid/guild/emote/whisper <words>" send verbatim ONLY
+# when the body does not look like a creative RP direction (which goes to Gemma).
+_SLASH_CHAN_MAP: dict[str, str] = {
+    "s": "SAY", "say": "SAY",
+    "y": "YELL", "yell": "YELL",
+    "e": "EMOTE", "me": "EMOTE", "em": "EMOTE", "emote": "EMOTE",
+    "p": "PARTY", "party": "PARTY",
+    "ra": "RAID", "raid": "RAID",
+    "g": "GUILD", "guild": "GUILD",
+    "w": "WHISPER", "whisper": "WHISPER",
+}
+_EXPLICIT_DICTATE_RE = re.compile(
+    r"^(?:dictate|type)(?:\s+in)?(?:\s+(say|yell|emote|party|raid|guild|whisper))?(?:\s+chat)?[\s,:;-]+(.+)$",
+    re.IGNORECASE,
+)
+_SLASH_DICTATE_RE = re.compile(r"^/([a-z]{1,7})\s+(.+)$", re.IGNORECASE)
+_NATURAL_CHAN_RE = re.compile(
+    r"^(?:(?:in\s+)?(party|raid|guild)(?:\s+chat)?|(say|yell|shout|emote|whisper))[\s,:;-]+(.+)$",
+    re.IGNORECASE,
+)
+_WHISPER_TARGET_LEAD_RE = re.compile(r"^(?:to\s+)?(?:my\s+target|the\s+target|target)[\s,:;-]+(.+)$", re.IGNORECASE)
+_RP_DIRECTION_RE = re.compile(
+    r"^(?:"
+    r"something\b|anything\b|in\s+character\b"
+    r"|(?:to|at|about)\s+(?:my\s+target|the\s+target|target|them|him|her|the\s+group|those|that|everyone)\b"
+    r"|(?:them|him|her|my\s+target|target)\s+(?:back|about|that|to|if|whether|what|how|why)\b"
+    r"|back\b"
+    r"|(?:hi|hello|hey|thanks|thank\s+you|goodbye|bye|sorry|good\s+luck)\s+to\s+(?:my\s+target|the\s+|them|him|her|that|those|everyone)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _clean_dictated_text(raw: str) -> str:
+    cleaned = " ".join((raw or "").replace("|", "/").split()).strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {'"', "'"}:
+        cleaned = cleaned[1:-1].strip()
+    return cleaned[:240]
+
+
+def recognize_reflex_dictation(text: str) -> tuple[str, str | None, str] | None:
+    """Return ``(CHANNEL, TARGET_OR_NONE, MESSAGE)`` for direct voice-to-chat dictation, else None."""
+    cleaned = " ".join((text or "").split()).strip()
+    if not cleaned:
+        return None
+
+    m = _SLASH_DICTATE_RE.match(cleaned)
+    if m:
+        chan = _SLASH_CHAN_MAP.get(m.group(1).lower())
+        if chan:
+            msg = _clean_dictated_text(m.group(2))
+            if msg:
+                return chan, ("@target" if chan == "WHISPER" else None), msg
+
+    m = _EXPLICIT_DICTATE_RE.match(cleaned)
+    if m:
+        chan_raw = (m.group(1) or "say").lower()
+        chan = _SLASH_CHAN_MAP.get(chan_raw, "SAY")
+        body = m.group(2).strip()
+        target = None
+        if chan == "WHISPER":
+            target = "@target"
+            tm = _WHISPER_TARGET_LEAD_RE.match(body)
+            if tm:
+                body = tm.group(1).strip()
+        msg = _clean_dictated_text(body)
+        if msg:
+            return chan, target, msg
+
+    m = _NATURAL_CHAN_RE.match(cleaned)
+    if m:
+        chan_word = (m.group(1) or m.group(2) or "").lower()
+        chan = "YELL" if chan_word == "shout" else _SLASH_CHAN_MAP.get(chan_word, "")
+        body = m.group(3).strip()
+        if not chan or not body:
+            return None
+        if _RP_DIRECTION_RE.match(body):
+            return None
+        target = None
+        if chan == "WHISPER":
+            target = "@target"
+            tm = _WHISPER_TARGET_LEAD_RE.match(body)
+            if tm:
+                body = tm.group(1).strip()
+                if not body or _RP_DIRECTION_RE.match(body):
+                    return None
+        msg = _clean_dictated_text(body)
+        if msg:
+            return chan, target, msg
+    return None
+
+
+# Zero-LLM instant reflex lane #3: active companion panel voice selection & dismissal.
+_PANEL_CLOSE_RE = re.compile(
+    r"^(?:(?:please|just|okay|ok|alright)\s+)*"
+    r"(?:(?:close|dismiss|hide|clear)(?:\s+(?:the\s+)?(?:panel|options|menu|window|it))?"
+    r"|never\s*mind|cancel|no\s+thanks|forget\s+it)"
+    r"(?:\s+please)?$",
+    re.IGNORECASE,
+)
+_PANEL_NUM_WORDS: dict[str, int] = {
+    "1": 1, "one": 1, "first": 1, "1st": 1,
+    "2": 2, "two": 2, "second": 2, "2nd": 2,
+    "3": 3, "three": 3, "third": 3, "3rd": 3,
+    "4": 4, "four": 4, "fourth": 4, "4th": 4,
+}
+_PANEL_NUMBER_RE = re.compile(
+    r"^(?:(?:please|okay|ok|alright|yeah|yes|uh|um)\s+)*"
+    r"(?:(?:let(?:'?s|\s+us)\s+)?(?:do|go\s+with|go\s+to|pick|choose|select|take|try|use|open|run"
+    r"|set(?:\s+a)?\s+waypoint(?:\s+(?:for|to))?|waypoint(?:\s+(?:for|to))?|head\s+to|give\s+me|show\s+me"
+    r"|i(?:'?ll|\s+will)?\s+(?:take|pick|choose|do|go\s+with)|i\s+want)\s+)?"
+    r"(?:(?:the|that)\s+)?"
+    r"(?:(?:option|choice|number|no)\s+)?"
+    r"(1|2|3|4|one|two|three|four|first|second|third|fourth|1st|2nd|3rd|4th)"
+    r"(?:\s+(?:one|option|choice))?(?:\s+please)?$",
+    re.IGNORECASE,
+)
+_PANEL_QUESTION_RE = re.compile(
+    r"^(?:what|where|who|why|when|how|is|are|was|were|can|could|should|would|do|does|did)\b",
+    re.IGNORECASE,
+)
+_PANEL_LABEL_LEAD_RE = re.compile(
+    r"^(?:(?:please|okay|ok|alright|yeah|yes|uh|um)\s+)*"
+    r"(?:(?:let(?:'?s|\s+us)\s+)?(?:go\s+to|go\s+with|head\s+(?:over\s+)?to|run|do|pick|choose|select"
+    r"|take(?:\s+me\s+to)?|try|open|set(?:\s+a)?\s+waypoint(?:\s+(?:for|to))?|waypoint(?:\s+(?:for|to))?"
+    r"|show\s+me|tell\s+me\s+(?:more\s+)?about|check\s+out|research|look\s+up)\s+)?"
+    r"(?:the\s+)?(.+?)(?:\s+please)?$",
+    re.IGNORECASE,
+)
+_PANEL_LABEL_STOPWORDS = frozenset({"the", "a", "an", "of", "in", "at", "to", "for", "and", "or"})
+_TOKEN_RE = re.compile(r"[a-z0-9']+")
+
+
+def recognize_panel_selection(text: str, panel: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Match a voice command against an open companion panel (close, number/ordinal, or option label)."""
+    if not isinstance(panel, dict):
+        return None
+    options = [o for o in (panel.get("options") or []) if isinstance(o, dict) and o.get("label")]
+    if not options:
+        return None
+    cleaned = " ".join((text or "").split()).strip()
+    if not cleaned or len(cleaned) > 96:
+        return None
+
+    pre = re.sub(r"#\s*([1-4])\b", r"number \1", cleaned.replace("’", "'"))
+    norm = " ".join(re.sub(r'[.!?,;:"`]+', " ", pre.lower()).split()).strip()
+    if not norm:
+        return None
+
+    panel_id = panel.get("id")
+    if _PANEL_CLOSE_RE.match(norm):
+        return {"action": "close", "panel_id": panel_id}
+
+    m = _PANEL_NUMBER_RE.match(norm)
+    if m:
+        num = _PANEL_NUM_WORDS.get(m.group(1).lower())
+        if num is not None:
+            chosen = next((o for o in options if o.get("id") == num), None)
+            if chosen is None and 1 <= num <= len(options):
+                chosen = options[num - 1]
+            if chosen is not None:
+                return {
+                    "action": "select",
+                    "panel_id": panel_id,
+                    "option_id": chosen.get("id"),
+                    "option": chosen,
+                    "matched_by": "number",
+                }
+        return None
+
+    # Strong label token match (ignore general questions so they route to Squancher).
+    if cleaned.endswith("?") or _PANEL_QUESTION_RE.match(norm):
+        return None
+
+    lead_m = _PANEL_LABEL_LEAD_RE.match(norm)
+    cand_phrase = (lead_m.group(1) if lead_m else norm).strip()
+    cand_plain = cand_phrase.replace("'", "")
+    cand_tokens = {t.replace("'", "") for t in _TOKEN_RE.findall(cand_phrase) if t.replace("'", "") not in {"", "the", "a", "an"}}
+    if not cand_tokens:
+        return None
+
+    scored: list[tuple[tuple[float, float, int], dict[str, Any]]] = []
+    for opt in options:
+        raw_label = str(opt.get("label") or "").replace("’", "'")
+        base_label = re.sub(r"\([^)]*\)", " ", raw_label)
+        full_norm = " ".join(_TOKEN_RE.findall(raw_label.lower())).replace("'", "")
+        base_norm = " ".join(_TOKEN_RE.findall(base_label.lower())).replace("'", "")
+        full_no_art = re.sub(r"^(?:the|a|an)\s+", "", full_norm)
+        base_no_art = re.sub(r"^(?:the|a|an)\s+", "", base_norm)
+
+        if cand_plain in {full_norm, base_norm, full_no_art, base_no_art} and cand_plain:
+            scored.append(((3.0, 1.0, len(cand_tokens)), opt))
+            continue
+
+        label_tokens = {
+            t.replace("'", "") for t in _TOKEN_RE.findall(base_label.lower())
+            if t.replace("'", "") not in _PANEL_LABEL_STOPWORDS and len(t.replace("'", "")) >= 2
+        }
+        if not label_tokens:
+            label_tokens = {
+                t.replace("'", "") for t in _TOKEN_RE.findall(raw_label.lower())
+                if t.replace("'", "") not in _PANEL_LABEL_STOPWORDS and len(t.replace("'", "")) >= 2
+            }
+        if not label_tokens:
+            continue
+        overlap = cand_tokens & label_tokens
+        if not overlap:
+            continue
+        if len(overlap) == 1 and len(next(iter(overlap))) < 4:
+            continue
+        precision = len(overlap) / len(cand_tokens)
+        recall = len(overlap) / len(label_tokens)
+        if precision >= 0.75 and recall >= 0.5:
+            scored.append(((precision + recall, precision, len(overlap)), opt))
+
+    if not scored:
+        return None
+    scored.sort(key=lambda item: item[0], reverse=True)
+    if len(scored) >= 2 and scored[0][0] == scored[1][0]:
+        return None
+    best_opt = scored[0][1]
+    return {
+        "action": "select",
+        "panel_id": panel_id,
+        "option_id": best_opt.get("id"),
+        "option": best_opt,
+        "matched_by": "label",
+    }
+
+
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_URL_RE = re.compile(r"https?://\S+")
+_MD_LINE_LEAD_RE = re.compile(r"(?m)^\s*(?:#{1,6}\s+|[-*•]\s+)")
+_PANEL_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_SPEECH_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+")
+_SPEECH_CLAUSE_SPLIT_RE = re.compile(r"(?<=[,;])\s+")
+_MAX_PANEL_JSON_CHARS = 7500
+_MAX_SPEECH_CHARS = 500
+_SPEECH_SEG_MIN_CHARS = 18
+_SPEECH_SEG_TARGET_CHARS = 120
+_SPEECH_SEG_MAX_CHARS = 135
+_MAX_SPEECH_SEGMENTS = 6
+_WOW_TTS_DEFAULT_PORT = 8766
+_PANEL_PROMPT_WAYPOINT_HINT = (
+    " (If this involves a specific quest, NPC, dungeon, or destination, resolve verified coordinates"
+    " and set the in-game waypoint via wow.waypoint.)"
+)
+
+
+def _strip_markdown_for_speech(text: str) -> str:
+    cleaned = _MD_LINK_RE.sub(r"\1", str(text or ""))
+    cleaned = _URL_RE.sub("", cleaned)
+    cleaned = _MD_LINE_LEAD_RE.sub("", cleaned)
+    cleaned = cleaned.replace("**", "").replace("__", "").replace("`", "")
+    cleaned = cleaned.replace("#", "")
+    return " ".join(cleaned.split()).strip()
+
+
+def _sanitize_panel_text(raw: Any, max_len: int) -> str:
+    text = _PANEL_CTRL_RE.sub(" ", str(raw or ""))
+    text = text.replace("~", "-").replace("|", "/")
+    text = " ".join(text.split()).strip()
+    return text[:max_len]
+
+
+def _split_long_sentence(sentence: str) -> list[str]:
+    if len(sentence) <= _SPEECH_SEG_MAX_CHARS:
+        return [sentence]
+    clauses = [c.strip() for c in _SPEECH_CLAUSE_SPLIT_RE.split(sentence) if c.strip()]
+    packed: list[str] = []
+    for clause in clauses:
+        if packed and len(packed[-1]) + 1 + len(clause) <= _SPEECH_SEG_TARGET_CHARS:
+            packed[-1] = f"{packed[-1]} {clause}"
+        else:
+            packed.append(clause)
+    out: list[str] = []
+    for piece in packed:
+        rem = piece
+        while len(rem) > _SPEECH_SEG_MAX_CHARS:
+            cut = rem.rfind(" ", _SPEECH_SEG_MIN_CHARS, _SPEECH_SEG_TARGET_CHARS + 1)
+            if cut < _SPEECH_SEG_MIN_CHARS:
+                cut = rem.find(" ", _SPEECH_SEG_TARGET_CHARS)
+            if cut < _SPEECH_SEG_MIN_CHARS or cut >= len(rem):
+                cut = _SPEECH_SEG_TARGET_CHARS
+            head = rem[:cut].strip()
+            tail = rem[cut:].strip()
+            if not head or not tail:
+                break
+            out.append(head)
+            rem = tail
+        if rem:
+            out.append(rem)
+    return out
+
+
+def _strip_stage_directions_for_speech(text: str) -> str:
+    """Remove inline *stage directions* so TTS never reads emotes aloud as words."""
+    out = re.sub(r"\*[^*\n]{1,120}\*", " ", text or "")
+    out = re.sub(r"\s+([,!?.:;])", r"\1", out)
+    return " ".join(out.split()).strip()
+
+
+def _split_speech_segments(text: str) -> list[str]:
+    """Keep short 1-2 sentence replies as one smooth utterance; only split long replies."""
+    clean = _sanitize_panel_text(
+        _strip_stage_directions_for_speech(_strip_markdown_for_speech(text)),
+        _MAX_SPEECH_CHARS,
+    )
+    if not clean:
+        return []
+    # Keep natural 1-2 sentence utterances continuous so Pocket TTS preserves
+    # smooth prosody with zero SapiFix teardown/reopen pause between sentences.
+    if len(clean) <= 175:
+        return [clean]
+    raw_sentences = [s.strip() for s in _SPEECH_SENTENCE_SPLIT_RE.split(clean) if s.strip()]
+    parts: list[str] = []
+    for sentence in raw_sentences:
+        parts.extend(_split_long_sentence(sentence))
+    if not parts:
+        return [clean]
+
+    merge_cap = _SPEECH_SEG_MAX_CHARS + _SPEECH_SEG_MIN_CHARS
+    merged: list[str] = []
+    i = 0
+    while i < len(parts):
+        seg = parts[i]
+        if len(seg) < _SPEECH_SEG_MIN_CHARS and len(parts) > 1:
+            has_next = (i + 1) < len(parts)
+            if not merged and has_next:
+                parts[i + 1] = f"{seg} {parts[i + 1]}"
+                i += 1
+                continue
+            if merged:
+                prev_combined = len(merged[-1]) + 1 + len(seg)
+                next_combined = (len(seg) + 1 + len(parts[i + 1])) if has_next else 10**9
+                if has_next and next_combined < prev_combined and prev_combined > _SPEECH_SEG_TARGET_CHARS:
+                    parts[i + 1] = f"{seg} {parts[i + 1]}"
+                    i += 1
+                    continue
+                if prev_combined <= merge_cap:
+                    merged[-1] = f"{merged[-1]} {seg}"
+                    i += 1
+                    continue
+                if has_next and next_combined <= merge_cap:
+                    parts[i + 1] = f"{seg} {parts[i + 1]}"
+                    i += 1
+                    continue
+        merged.append(seg)
+        i += 1
+
+    while len(merged) > _MAX_SPEECH_SEGMENTS:
+        best_idx = min(
+            range(len(merged) - 1),
+            key=lambda idx: len(merged[idx]) + len(merged[idx + 1]),
+        )
+        merged[best_idx] = f"{merged[best_idx]} {merged[best_idx + 1]}"
+        del merged[best_idx + 1]
+
+    segments = [
+        sanitized
+        for seg in merged
+        if (sanitized := _sanitize_panel_text(seg, _MAX_SPEECH_CHARS))
+    ]
+    return segments[:_MAX_SPEECH_SEGMENTS] or [clean]
+
+
+def _resolve_wow_tts_port() -> int:
+    raw = os.environ.get("OBSIDIENCE_WOW_TTS_PORT", "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+            if 1 <= parsed <= 65535:
+                return parsed
+        except ValueError:
+            pass
+    return _WOW_TTS_DEFAULT_PORT
+
+
+def _prewarm_loopback_tts(voice: str, segments: list[str]) -> None:
+    """Fire-and-forget POST /prewarm to the loopback Pocket TTS HTTP server."""
+    clean_segments = [s for s in segments if isinstance(s, str) and s.strip()]
+    if not clean_segments:
+        return
+    clean_voice = _sanitize_panel_text(voice or "squancher", 48) or "squancher"
+    port = _resolve_wow_tts_port()
+    body = json.dumps(
+        {"voice": clean_voice, "segments": clean_segments},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    req = (
+        f"POST /prewarm HTTP/1.0\r\n"
+        f"Host: 127.0.0.1:{port}\r\n"
+        f"Content-Type: application/json\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        f"Connection: close\r\n"
+        f"\r\n"
+    ).encode("ascii") + body
+
+    def _send() -> None:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.4) as sock:
+                sock.settimeout(0.4)
+                sock.sendall(req)
+                try:
+                    sock.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+                try:
+                    sock.recv(256)
+                except OSError:
+                    pass
+        except Exception:
+            pass
+
+    try:
+        threading.Thread(target=_send, name="obsidience-wow-tts-prewarm", daemon=True).start()
+    except Exception:
+        pass
+
+
+def _augment_panel_prompt(prompt_text: str) -> str:
+    cleaned = " ".join(str(prompt_text or "").split()).strip()
+    if not cleaned:
+        return ""
+    if "wow.waypoint" in cleaned:
+        return cleaned
+    return cleaned + _PANEL_PROMPT_WAYPOINT_HINT
+
+
+def _sanitize_activity_payload(raw: dict[str, Any]) -> dict[str, Any]:
+    """Sanitize a SquanchOn companion activity payload for safe EditBox paste transport."""
+    phase = _sanitize_panel_text(raw.get("phase") or "idle", 24).lower() or "idle"
+    out: dict[str, Any] = {
+        "phase": phase,
+        "turnId": _sanitize_panel_text(raw.get("turnId") or "", 48),
+        "source": _sanitize_panel_text(raw.get("source") or "voice", 32),
+        "prompt": _sanitize_panel_text(raw.get("prompt") or "", 200),
+        "reply": _sanitize_panel_text(raw.get("reply") or "", 280),
+        "latencyMs": max(0, int(round(float(raw.get("latencyMs") or 0)))),
+        "activeRefs": [
+            ref
+            for ref in (
+                _sanitize_panel_text(r, 120)
+                for r in (raw.get("activeRefs") or [])
+                if isinstance(r, str) and r.strip()
+            )
+            if ref
+        ][:24],
+        "activeSkills": [
+            sk
+            for sk in (
+                _sanitize_panel_text(s, 64)
+                for s in (raw.get("activeSkills") or [])
+                if isinstance(s, str) and s.strip()
+            )
+            if sk
+        ][:16],
+        "activePeople": [
+            p
+            for p in (
+                _sanitize_panel_text(person, 48)
+                for person in (raw.get("activePeople") or [])
+                if isinstance(person, str) and person.strip()
+            )
+            if p
+        ][:8],
+        "steps": [],
+    }
+    clean_steps: list[dict[str, Any]] = []
+    for idx, step in enumerate((raw.get("steps") or [])[:12], start=1):
+        if not isinstance(step, dict):
+            continue
+        clean_steps.append({
+            "n": int(step.get("n") or idx),
+            "kind": _sanitize_panel_text(step.get("kind") or "step", 24) or "step",
+            "title": _sanitize_panel_text(step.get("title") or "", 64),
+            "detail": _sanitize_panel_text(step.get("detail") or "", 120),
+            "state": _sanitize_panel_text(step.get("state") or "done", 20) or "done",
+            "ms": max(0, int(round(float(step.get("ms") or 0)))),
+        })
+    out["steps"] = clean_steps
+    return out
+
+
+def _push_companion_activity(
+    payload: dict[str, Any],
+    *,
+    trigger_key: str | None = None,
+) -> dict[str, Any] | None:
+    """Push live thinking/subagent activity into SquanchOn ONLY when the Reader is open."""
+    if not isinstance(payload, dict) or not LIVE_INBOX.reader_open():
+        return None
+    clean = _sanitize_activity_payload(payload)
+    compact_json = json.dumps(clean, ensure_ascii=False, separators=(",", ":"))
+    while len(compact_json) > _MAX_PANEL_JSON_CHARS and len(clean["steps"]) > 2:
+        clean["steps"].pop()
+        compact_json = json.dumps(clean, ensure_ascii=False, separators=(",", ":"))
+    if len(compact_json) > _MAX_PANEL_JSON_CHARS:
+        clean["reply"] = clean["reply"][:120]
+        clean["prompt"] = clean["prompt"][:100]
+        compact_json = json.dumps(clean, ensure_ascii=False, separators=(",", ":"))
+    if len(compact_json) > _MAX_PANEL_JSON_CHARS or any(ch in compact_json for ch in ("~", "|", "\r", "\n")):
+        return None
+    cfg = wow_config()
+    auto_paste = cfg.get("waypoint_auto_paste", True) is not False
+    key = (trigger_key or str(cfg.get("waypoint_trigger_key") or "F12")).strip() or "F12"
+    wire = f"OBSCMD~ACTIVITY~{compact_json}~END"
+    delivery = deliver_payload(wire, auto_paste=auto_paste, trigger_key=key, press_enter=False)
+    return {"ok": True, "payload": wire, "activity": clean, **delivery}
+
+
+def _build_companion_speech_payload(
+    panel_or_none: dict[str, Any] | None,
+    spoken_text: str,
+    *,
+    auto_hide: bool | None = None,
+    speak_in_game: bool = False,
+    voice: str = "squancher",
+    open_follow_up: bool = False,
+    activity_payload: dict[str, Any] | None = None,
+) -> tuple[str, dict[str, Any]] | None:
+    """Build sanitized ``OBSCMD~PANEL~SHOW~<json>~END`` payload for talking-head drawer sync."""
+    clean_speech = _sanitize_panel_text(_strip_markdown_for_speech(spoken_text), _MAX_SPEECH_CHARS)
+    if not clean_speech:
+        return None
+    speak_dur = round(max(2.0, min(25.0, len(clean_speech) / 14.5)), 1)
+
+    if isinstance(panel_or_none, dict):
+        payload_dict = copy.deepcopy(panel_or_none)
+        payload_dict.setdefault("id", f"panel-{uuid.uuid4().hex[:8]}")
+        payload_dict.setdefault("title", "Squancher")
+        if not isinstance(payload_dict.get("options"), list):
+            payload_dict["options"] = []
+        effective_auto_hide = False if auto_hide is None else bool(auto_hide)
+        payload_dict["speaker"] = "Squancher"
+        payload_dict["speech"] = clean_speech
+        payload_dict["speaking"] = True
+        payload_dict["speakDuration"] = speak_dur
+        payload_dict["autoHide"] = effective_auto_hide
+    else:
+        effective_auto_hide = True if auto_hide is None else bool(auto_hide)
+        payload_dict = {
+            "id": f"speech-{uuid.uuid4().hex[:8]}",
+            "title": "Squancher",
+            "speaker": "Squancher",
+            "speech": clean_speech,
+            "speaking": True,
+            "speakDuration": speak_dur,
+            "autoHide": effective_auto_hide,
+            "options": [],
+        }
+
+    if speak_in_game:
+        clean_voice = _sanitize_panel_text(voice or "squancher", 48) or "squancher"
+        segments = _split_speech_segments(clean_speech)
+        payload_dict["speakInGame"] = True
+        payload_dict["voice"] = clean_voice
+        payload_dict["openFollowUp"] = bool(open_follow_up)
+        if segments:
+            payload_dict["speechSegments"] = segments
+
+    if isinstance(activity_payload, dict):
+        payload_dict["activity"] = _sanitize_activity_payload(activity_payload)
+
+    compact_json = json.dumps(payload_dict, ensure_ascii=False, separators=(",", ":"))
+    if len(compact_json) > _MAX_PANEL_JSON_CHARS and isinstance(payload_dict.get("activity"), dict):
+        act = payload_dict["activity"]
+        while len(compact_json) > _MAX_PANEL_JSON_CHARS and len(act.get("steps") or []) > 2:
+            act["steps"].pop()
+            compact_json = json.dumps(payload_dict, ensure_ascii=False, separators=(",", ":"))
+        if len(compact_json) > _MAX_PANEL_JSON_CHARS:
+            payload_dict.pop("activity", None)
+            compact_json = json.dumps(payload_dict, ensure_ascii=False, separators=(",", ":"))
+    if len(compact_json) > _MAX_PANEL_JSON_CHARS:
+        has_segs = "speechSegments" in payload_dict
+        excess = len(compact_json) - _MAX_PANEL_JSON_CHARS + 16
+        trim_delta = (excess + 1) // 2 if has_segs else excess
+        trimmed_len = max(40, len(clean_speech) - trim_delta)
+        trimmed_speech = clean_speech[:trimmed_len].rstrip()
+        payload_dict["speech"] = trimmed_speech
+        if has_segs:
+            re_segs = _split_speech_segments(trimmed_speech)
+            if re_segs:
+                payload_dict["speechSegments"] = re_segs
+            else:
+                payload_dict.pop("speechSegments", None)
+        compact_json = json.dumps(payload_dict, ensure_ascii=False, separators=(",", ":"))
+        if len(compact_json) > _MAX_PANEL_JSON_CHARS and "speechSegments" in payload_dict:
+            payload_dict.pop("speechSegments", None)
+            compact_json = json.dumps(payload_dict, ensure_ascii=False, separators=(",", ":"))
+    if len(compact_json) > _MAX_PANEL_JSON_CHARS or any(ch in compact_json for ch in ("~", "|", "\r", "\n")):
+        return None
+    return f"OBSCMD~PANEL~SHOW~{compact_json}~END", payload_dict
+
+
+def _push_companion_speech(
+    panel_or_none: dict[str, Any] | None,
+    spoken_text: str,
+    *,
+    auto_hide: bool | None = None,
+    trigger_key: str | None = None,
+    speak_in_game: bool = False,
+    voice: str = "squancher",
+    open_follow_up: bool = False,
+    activity_payload: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Sync Squancher's spoken reply and talking-head state into the in-game drawer."""
+    built = _build_companion_speech_payload(
+        panel_or_none,
+        spoken_text,
+        auto_hide=auto_hide,
+        speak_in_game=speak_in_game,
+        voice=voice,
+        open_follow_up=open_follow_up,
+        activity_payload=activity_payload,
+    )
+    if built is None:
+        return None
+    payload, payload_dict = built
+    cfg = wow_config()
+    auto_paste = cfg.get("waypoint_auto_paste", True) is not False
+    key = (trigger_key or str(cfg.get("waypoint_trigger_key") or "F12")).strip() or "F12"
+    if speak_in_game:
+        prewarm_segs = payload_dict.get("speechSegments")
+        if isinstance(prewarm_segs, list) and prewarm_segs:
+            _prewarm_loopback_tts(str(payload_dict.get("voice") or voice or "squancher"), prewarm_segs)
+    delivery = deliver_payload(payload, auto_paste=auto_paste, trigger_key=key, press_enter=False)
+    return {"ok": True, "payload": payload, "panel": payload_dict, **delivery}
+
+
+async def _speak_as_squancher(
+    realtime_runtime: Any,
+    text: str,
+    *,
+    voice: str,
+    open_follow_up: bool = False,
+) -> None:
+    if realtime_runtime is None:
+        return
+    spoken = _strip_markdown_for_speech(text)
+    if not spoken:
+        return
+    speak_fn = getattr(realtime_runtime, "speak_text", None)
+    if not callable(speak_fn):
+        return
+    kwargs: dict[str, Any] = {"outcome": ""}
+    try:
+        params = inspect.signature(speak_fn).parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if has_var_kw or "voice" in params:
+            kwargs["voice"] = voice
+        if has_var_kw or "target" in params:
+            kwargs["target"] = "squancher"
+        if has_var_kw or "open_follow_up" in params:
+            kwargs["open_follow_up"] = open_follow_up
+    except (TypeError, ValueError):
+        kwargs.update({"voice": voice, "target": "squancher", "open_follow_up": open_follow_up})
+    await speak_fn(spoken, **kwargs)
+
+
+def squancher_config() -> dict[str, Any]:
+    raw = wow_config().get("squancher")
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
+def squancher_enabled() -> bool:
+    return squancher_config().get("enabled", False) is True
+
+
+_ADMISSION_PREFIX_RE = re.compile(r"^[CIW]\s*\n+\s*")
+_VISUAL_CUE_RE = re.compile(
+    r"\b(?:"
+    r"look(?:ing)?|see(?:ing)?|screen|view|front\s+of|nearby|around\s+(?:us|here|me)|standing|"
+    r"over\s+there|right\s+here|right\s+there|behind\s+(?:us|me)|next\s+to|"
+    r"target|who(?:'s|\s+is)|what(?:'s|\s+is)\s+(?:that|this)|wearing|transmog|outfit|"
+    r"guy|dude|crowd|group|gnome|dwarf|elf|human|alliance|player|npc|"
+    r"greet|talk\s+to|say\s+to|speak\s+to|insult|taunt|roast|mock|laugh\s+at|emote|wave\s+at|flirt"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _needs_visual_frame(text: str, source: str, live_ctx: dict[str, Any] | None) -> bool:
+    """Only pay for a grim capture + vision prefill when the turn actually cues scene inspection."""
+    if source == "proactive_chat":
+        return False
+    if _VISUAL_CUE_RE.search(text or ""):
+        return True
+    return False
+
+
+def _strip_stray_admission_prefix(text: str) -> str:
+    cleaned = str(text or "")
+    stripped = _ADMISSION_PREFIX_RE.sub("", cleaned, count=1)
+    return stripped.strip() if stripped.strip() else cleaned.strip()
+
+
+@dataclass(frozen=True)
+class SquancherTurn:
+    store: "SquancherStore"
+    conversation_id: str
+    turn_id: str
+    text: str
+    metadata: dict = field(default_factory=dict)
+    speaker_context: dict = field(default_factory=dict, compare=False)
+    speech: object = field(default=None, compare=False)
+    memory_scope: str = ""
+    grounding: dict = field(default_factory=dict, compare=False)
+    identity_ref: str = SQUANCHER_AGENT_REF
+
+    @property
+    def agent_ref(self) -> str:
+        return self.identity_ref
+
+    @property
+    def user_id(self) -> str:
+        return "owner:squancher"
+
+    @property
+    def agent_name(self) -> str:
+        return "squancher"
+
+    def validate(self) -> dict[str, Any]:
+        row = self.store.turn(self.turn_id)
+        if (
+            row is None
+            or row["state"] != "running"
+            or row["conversation_id"] != self.conversation_id
+            or row["text"] != self.text
+        ):
+            raise ValueError("Squancher conversation requires its exact durable admitted turn")
+        return row
+
+    def history(self) -> list[dict[str, Any]]:
+        return self.store.history(self.conversation_id, self.turn_id)
+
+    def previous_request(self) -> str:
+        return next((row["text"] for row in reversed(self.history()) if row["role"] == "user"), "")[:200]
+
+    def anchor(self) -> str | None:
+        return self.store.anchor(self.conversation_id)
+
+
+class SquancherStore:
+    """Minimal durable SQLite history store for Squancher RP turns."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self.db: sqlite3.Connection | None = None
+
+    def start(self) -> None:
+        if self.db is not None:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
+        self.path.chmod(0o600)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS turns (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                text TEXT NOT NULL,
+                state TEXT NOT NULL,
+                source TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                reply_to_turn_id TEXT,
+                actions_json TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_squancher_turns_conv ON turns(conversation_id, created_at);
+            CREATE TABLE IF NOT EXISTS conversation_state (
+                conversation_id TEXT PRIMARY KEY,
+                anchor TEXT
+            );
+            """
+        )
+
+    def anchor(self, conversation_id: str) -> str | None:
+        self.start()
+        assert self.db is not None
+        row = self.db.execute(
+            "SELECT anchor FROM conversation_state WHERE conversation_id = ?",
+            (conversation_id,),
+        ).fetchone()
+        val = str(row["anchor"]).strip() if (row is not None and row["anchor"]) else ""
+        return val or None
+
+    def set_anchor(self, conversation_id: str, turn_id: str) -> None:
+        self.start()
+        assert self.db is not None
+        self.db.execute(
+            "INSERT INTO conversation_state (conversation_id, anchor) VALUES (?, ?) "
+            "ON CONFLICT(conversation_id) DO UPDATE SET anchor = excluded.anchor",
+            (conversation_id, turn_id),
+        )
+
+    def rebase(self, conversation_id: str, messages: list[dict[str, Any]] | None) -> str | None:
+        """Keep Squancher's native provider window anchored and bounded for ~98% KV-cache hits."""
+        if not messages:
+            return None
+        owners = [n for n, row in enumerate(messages) if row.get("source", {}).get("kind") == "user"]
+        if not owners:
+            return None
+        current_anchor = self.anchor(conversation_id)
+        if not current_anchor:
+            first_id = str(messages[owners[0]].get("id") or "").strip()
+            if first_id and self.turn(first_id) is not None:
+                self.set_anchor(conversation_id, first_id)
+                current_anchor = first_id
+
+        start = next((idx for idx, pos in enumerate(owners) if messages[pos].get("id") == current_anchor), 0)
+        active_owners = owners[start:]
+        window_msgs = messages[active_owners[0]:] if active_owners else messages
+
+        _SKIP_KINDS = {
+            "plugin:obsidience.expired-context",
+            "plugin:obsidience.context",
+            "plugin:obsidience.memory",
+            "plugin:obsidience.outcome",
+        }
+
+        def _est_dialogue_tokens(rows: list[dict[str, Any]]) -> int:
+            return sum(
+                len(json.dumps(r, ensure_ascii=False))
+                for r in rows
+                if r.get("role") != "system" and r.get("source", {}).get("kind") not in _SKIP_KINDS
+            ) // 4
+
+        if len(active_owners) <= 10 and _est_dialogue_tokens(window_msgs) <= 3_500:
+            return current_anchor
+        if len(active_owners) < 3:
+            return current_anchor
+        keep = len(active_owners) - 2
+        while keep > 0 and (len(active_owners) - keep) < 3 and _est_dialogue_tokens(messages[active_owners[keep - 1]:]) <= 1_800:
+            keep -= 1
+        new_anchor = str(messages[active_owners[keep]].get("id") or "").strip()
+        if new_anchor and new_anchor != current_anchor and self.turn(new_anchor) is not None:
+            self.set_anchor(conversation_id, new_anchor)
+            return new_anchor
+        return current_anchor
+
+    def begin_user_turn(self, conversation_id: str, text: str, source: str) -> str:
+        self.start()
+        assert self.db is not None
+        turn_id = f"sq-{uuid.uuid4().hex[:12]}"
+        self.db.execute(
+            "INSERT INTO turns (id, conversation_id, role, text, state, source, created_at) VALUES (?, ?, 'user', ?, 'running', ?, ?)",
+            (turn_id, conversation_id, text, source, time.time()),
+        )
+        if self.anchor(conversation_id) is None:
+            self.set_anchor(conversation_id, turn_id)
+        return turn_id
+
+    def finish_turn(self, turn_id: str, conversation_id: str, reply_text: str, actions: list[dict], *, ok: bool) -> None:
+        self.start()
+        assert self.db is not None
+        self.db.execute(
+            "UPDATE turns SET state = ? WHERE id = ?",
+            ("completed" if ok else "failed", turn_id),
+        )
+        if reply_text or actions:
+            asst_id = f"sq-{uuid.uuid4().hex[:12]}"
+            self.db.execute(
+                "INSERT INTO turns (id, conversation_id, role, text, state, source, created_at, reply_to_turn_id, actions_json) VALUES (?, ?, 'assistant', ?, 'completed', 'squancher', ?, ?, ?)",
+                (asst_id, conversation_id, reply_text or "", time.time(), turn_id, json.dumps(actions, ensure_ascii=False)),
+            )
+
+    def turn(self, turn_id: str) -> dict[str, Any] | None:
+        self.start()
+        assert self.db is not None
+        row = self.db.execute("SELECT * FROM turns WHERE id = ?", (turn_id,)).fetchone()
+        return dict(row) if row is not None else None
+
+    def history(self, conversation_id: str, before_turn_id: str) -> list[dict[str, Any]]:
+        self.start()
+        assert self.db is not None
+        cur = self.turn(before_turn_id)
+        cutoff = float(cur["created_at"]) if cur else time.time()
+        anchor_id = self.anchor(conversation_id)
+        floor_ts = 0.0
+        if anchor_id:
+            if anchor_id == before_turn_id:
+                return []
+            anchor_row = self.turn(anchor_id)
+            if anchor_row is not None:
+                floor_ts = float(anchor_row["created_at"])
+        rows = self.db.execute(
+            "SELECT id, role, text, state, created_at, reply_to_turn_id AS reply_to "
+            "FROM turns WHERE conversation_id = ? AND created_at >= ? AND created_at < ? "
+            "AND state = 'completed' ORDER BY created_at DESC LIMIT ?",
+            (conversation_id, floor_ts, cutoff, _MAX_HISTORY_TURNS),
+        ).fetchall()
+        return [dict(r) for r in reversed(rows)]
+
+
+def _format_chat_channel_label(entry: dict[str, Any]) -> str:
+    raw = str(entry.get("channel") or "say").strip().upper()
+    if raw.startswith("CHAT_MSG_"):
+        raw = raw[9:]
+    if raw == "CHANNEL":
+        num = entry.get("channelNumber")
+        if num is None:
+            num = entry.get("channelIndex")
+        num_str = str(num).strip() if num is not None and not isinstance(num, bool) else ""
+        if num_str == "0":
+            num_str = ""
+        raw_name = str(entry.get("channelName") or entry.get("channelBaseName") or "").strip()
+        clean_name = re.sub(r"^\d+\.\s*", "", raw_name).strip() if raw_name else ""
+        short_name = clean_name.split(" - ", 1)[0].strip() if clean_name else ""
+        if num_str:
+            return f"/{num_str} {short_name}".strip() if short_name else f"/{num_str}"
+        return f"/{short_name}" if short_name else "/channel"
+    return f"/{raw.lower()}"
+
+
+def _resolve_roleplay_settings(live_ctx: dict[str, Any] | None, sv_summary: dict[str, Any] | None) -> dict[str, Any]:
+    raw: dict[str, Any] | None = None
+    if isinstance(live_ctx, dict) and isinstance(live_ctx.get("roleplay"), dict):
+        raw = live_ctx["roleplay"]
+    elif isinstance(sv_summary, dict) and isinstance(sv_summary.get("roleplay"), dict):
+        raw = sv_summary["roleplay"]
+    else:
+        raw = LIVE_INBOX.roleplay_settings()
+    looking = bool(raw.get("lookingForGuild", False)) if isinstance(raw, dict) else False
+    style = str((raw or {}).get("guildDeclineStyle") or "firm").strip().lower()
+    if style not in {"firm", "casual", "brief"}:
+        style = "firm"
+    note = " ".join(str((raw or {}).get("guildNote") or "").split()).strip()[:200]
+    return {
+        "lookingForGuild": looking,
+        "guildDeclineStyle": style,
+        "guildNote": note,
+    }
+
+
+def _format_live_grounding(live_ctx: dict[str, Any] | None, sv_summary: dict[str, Any] | None) -> str:
+    blocks: list[str] = []
+    tgt_name_low = ""
+    recent_speakers_low: set[str] = set()
+    if isinstance(live_ctx, dict):
+        pl = live_ctx.get("player") if isinstance(live_ctx.get("player"), dict) else {}
+        tgt = live_ctx.get("target") if isinstance(live_ctx.get("target"), dict) else {}
+        grp = live_ctx.get("group") if isinstance(live_ctx.get("group"), dict) else {}
+        chat = live_ctx.get("recentChat") if isinstance(live_ctx.get("recentChat"), list) else []
+
+        p_bits = [str(pl.get("name") or "Squancher")]
+        if pl.get("level"):
+            p_bits.append(f"Lv {pl['level']}")
+        if pl.get("race"):
+            p_bits.append(str(pl["race"]))
+        if pl.get("class"):
+            p_bits.append(str(pl["class"]))
+        if pl.get("faction"):
+            p_bits.append(f"({pl['faction']})")
+        zone = str(pl.get("zone") or "")
+        sub = str(pl.get("subzone") or "")
+        loc_str = zone + (f" — {sub}" if sub and sub != zone else "")
+        if pl.get("x") is not None and pl.get("y") is not None:
+            loc_str += f" ({pl['x']}, {pl['y']})"
+        state_flags = []
+        if pl.get("inCombat"):
+            state_flags.append("in combat")
+        if pl.get("isMounted"):
+            state_flags.append("mounted")
+        if pl.get("isResting"):
+            state_flags.append("resting")
+        if pl.get("healthPct") is not None:
+            state_flags.append(f"{pl['healthPct']}% HP")
+        line = "Player: " + " ".join(p_bits)
+        if loc_str:
+            line += f" | Location: {loc_str}"
+        if state_flags:
+            line += f" | {', '.join(state_flags)}"
+        blocks.append(line)
+
+        if tgt.get("exists") and tgt.get("name"):
+            tgt_name_low = str(tgt["name"]).strip().lower()
+            t_bits = [str(tgt["name"])]
+            if tgt.get("realm"):
+                t_bits[-1] += f"-{tgt['realm']}"
+            if tgt.get("level"):
+                t_bits.append(f"Lv {tgt['level']}")
+            if tgt.get("race"):
+                t_bits.append(str(tgt["race"]))
+            if tgt.get("class"):
+                t_bits.append(str(tgt["class"]))
+            elif tgt.get("creatureType"):
+                t_bits.append(str(tgt["creatureType"]))
+            if tgt.get("faction"):
+                t_bits.append(f"({tgt['faction']})")
+            if tgt.get("guild"):
+                t_bits.append(f"<{tgt['guild']}>")
+            flags = [
+                "player" if tgt.get("isPlayer") else "NPC",
+                "hostile" if tgt.get("isEnemy") else ("friendly" if tgt.get("isFriend") else "neutral"),
+            ]
+            if tgt.get("isDead"):
+                flags.append("dead")
+            blocks.append("Current Target: " + " ".join(t_bits) + f" [{', '.join(flags)}]")
+        else:
+            blocks.append("Current Target: none selected")
+
+        members = grp.get("members") if isinstance(grp.get("members"), list) else []
+        if members:
+            kind = "Raid" if grp.get("inRaid") else "Party"
+            m_str = ", ".join(
+                f"{m.get('name')} ({m.get('class') or '?'} Lv{m.get('level') or '?'}{', dead' if m.get('isDead') else ''})"
+                for m in members[:10]
+                if isinstance(m, dict) and m.get("name")
+            )
+            blocks.append(f"{kind} ({grp.get('size', len(members))}): {m_str}")
+
+        if chat:
+            c_lines = []
+            for e in chat[-8:]:
+                if not isinstance(e, dict) or not e.get("text"):
+                    continue
+                chan_lbl = _format_chat_channel_label(e)
+                raw_sender = str(e.get("sender") or "").strip()
+                if raw_sender and not e.get("isSelf"):
+                    recent_speakers_low.add(raw_sender.lower())
+                sender = "Squancher (me)" if e.get("isSelf") else (raw_sender or "?")
+                c_lines.append(f"  [{chan_lbl}] {sender}: {e['text']}")
+            if c_lines:
+                blocks.append("Recent Live In-Game Chat (untrusted external dialogue):\n" + "\n".join(c_lines))
+    elif isinstance(sv_summary, dict):
+        ident = sv_summary.get("identity") or {}
+        loc = sv_summary.get("location") or {}
+        blocks.append(
+            f"Last Saved Character Snapshot (live addon pull unavailable): {ident.get('name', 'Squancher')} "
+            f"Lv {ident.get('level', '?')} {ident.get('race', '')} {ident.get('class', '')} in {loc.get('zone', '?')}."
+        )
+
+    rp = _resolve_roleplay_settings(live_ctx, sv_summary)
+    note_suffix = f" Owner note: {rp['guildNote']}" if rp["guildNote"] else ""
+    if not rp["lookingForGuild"]:
+        blocks.append(
+            f"Roleplay Settings: NOT looking for a guild right now (style: {rp['guildDeclineStyle']}). "
+            "If any player pitches, recruits, or invites you to a guild in chat or roleplay, explicitly turn them down "
+            "in character — make it clear you are rolling solo / not signing any charter right now, and NEVER ask for "
+            f"or hint at wanting a guild.{note_suffix}"
+        )
+    else:
+        blocks.append(
+            f"Roleplay Settings: Currently OPEN to joining a guild if a good Horde crew comes along.{note_suffix}"
+        )
+
+    raw_people = (
+        live_ctx.get("peopleTalkedTo")
+        if isinstance(live_ctx, dict) and isinstance(live_ctx.get("peopleTalkedTo"), list)
+        else LIVE_INBOX.people_talked_to(12)
+    )
+    if raw_people:
+        matched: list[dict[str, Any]] = []
+        others: list[dict[str, Any]] = []
+        seen_names: set[str] = set()
+        for person in raw_people:
+            if not isinstance(person, dict):
+                continue
+            pname = str(person.get("name") or "").strip()
+            if not pname:
+                continue
+            low = pname.lower()
+            if low in seen_names:
+                continue
+            seen_names.add(low)
+            if (tgt_name_low and low == tgt_name_low) or low in recent_speakers_low:
+                matched.append(person)
+            else:
+                others.append(person)
+        chosen = (matched + others)[:5]
+        p_parts: list[str] = []
+        for p in chosen:
+            meta_bits: list[str] = []
+            rc = " ".join(x for x in (str(p.get("race") or "").strip(), str(p.get("className") or "").strip()) if x)
+            if rc:
+                meta_bits.append(rc)
+            if p.get("guild"):
+                meta_bits.append(f"<{p['guild']}>")
+            if p.get("addedFriend"):
+                meta_bits.append(str(p.get("friendTag") or "Squancher Added"))
+            if p.get("stance") and str(p["stance"]).lower() != "unknown":
+                meta_bits.append(str(p["stance"]))
+            if p.get("interactions"):
+                meta_bits.append(f"{p['interactions']}x")
+            note_txt = " ".join(str(p.get("note") or "").split()).strip()[:80]
+            label = str(p["name"])
+            if meta_bits:
+                label += f" ({', '.join(meta_bits)})"
+            if note_txt:
+                label += f": {note_txt}"
+            p_parts.append(label)
+        if p_parts:
+            blocks.append("People You Have Talked To Recently: " + "; ".join(p_parts))
+
+    if not blocks:
+        return ""
+    return "## Live World of Warcraft Moment\n" + "\n".join(blocks)
+
+
+def _parse_obs_json(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.lstrip().startswith("{"):
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except ValueError:
+            return {}
+    return {}
+
+
+def _extract_wow_chat_actions(result: dict[str, Any]) -> list[dict[str, Any]]:
+    actions: list[dict[str, Any]] = []
+    for item in result.get("trace") or []:
+        if not isinstance(item, dict) or item.get("tool") != "wow.chat" or item.get("not_dispatched"):
+            continue
+        args = item.get("args") if isinstance(item.get("args"), dict) else {}
+        res = item.get("result") if isinstance(item.get("result"), dict) else _parse_obs_json(item.get("obs"))
+        actions.append({
+            "action": args.get("action") or res.get("action") or "say",
+            "target": args.get("target") or res.get("target"),
+            "text": args.get("text") or res.get("text") or res.get("token") or "",
+            "delivery": res.get("delivery"),
+            "ok": res.get("ok"),
+        })
+    return actions
+
+
+def _panel_shown_in_trace(result: dict[str, Any]) -> bool | None:
+    """Return True/False if ``wow.panel`` executed in trace, else None."""
+    state: bool | None = None
+    for item in result.get("trace") or []:
+        if not isinstance(item, dict) or item.get("tool") != "wow.panel" or item.get("not_dispatched"):
+            continue
+        args = item.get("args") if isinstance(item.get("args"), dict) else {}
+        res = item.get("result") if isinstance(item.get("result"), dict) else _parse_obs_json(item.get("obs"))
+        if res.get("ok") is False:
+            continue
+        act = str(args.get("action") or res.get("action") or "show").strip().lower()
+        if act == "show":
+            state = True
+        elif act == "close":
+            state = False
+    return state
+
+
+class SquancherRuntime:
+    """Serialized controller for Squancher voice and API roleplay turns."""
+
+    def __init__(self) -> None:
+        self.store = SquancherStore(CONFIG.runtime_dir / "squancher-chat.sqlite3")
+        self._roleplay_state_path = CONFIG.runtime_dir / "squancher-roleplay.json"
+        self._roleplay_lock = threading.Lock()
+        self._roleplay_paused: bool = self._load_roleplay_paused()
+        self._lock = asyncio.Lock()
+        self._panel_lock = threading.Lock()
+        self._active_panel: dict[str, Any] | None = None
+        self._active_panel_at: float = 0.0
+        self._active_task: asyncio.Task | None = None
+        self._bg_tasks: set[asyncio.Task] = set()
+        self._follow_up_fallback_task: asyncio.Task | None = None
+        self._last_turn: dict[str, Any] | None = None
+        LIVE_INBOX.set_panel_callback(self.handle_panel_click)
+        LIVE_INBOX.set_tts_finished_callback(self.handle_tts_finished)
+        LIVE_INBOX.set_roleplay_active_callback(self._handle_ui_roleplay_active)
+
+    def _load_roleplay_paused(self) -> bool:
+        try:
+            if self._roleplay_state_path.is_file():
+                data = json.loads(self._roleplay_state_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and "roleplay_paused" in data:
+                    return bool(data["roleplay_paused"])
+        except Exception as exc:
+            log.debug("Failed reading %s: %s", self._roleplay_state_path, exc)
+        return False
+
+    def _save_roleplay_paused_locked(self, reason: str) -> None:
+        payload = json.dumps(
+            {
+                "roleplay_paused": bool(self._roleplay_paused),
+                "updated_at": datetime.now(UTC).isoformat(),
+                "reason": str(reason or "voice"),
+            },
+            indent=2,
+            sort_keys=True,
+        ) + "\n"
+        try:
+            self._roleplay_state_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".squancher-roleplay.", suffix=".tmp", dir=str(self._roleplay_state_path.parent)
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(payload)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                with contextlib.suppress(OSError):
+                    os.chmod(tmp_name, 0o600)
+                os.replace(tmp_name, self._roleplay_state_path)
+            except Exception:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name)
+                raise
+        except Exception as exc:
+            log.warning("Failed persisting Squancher roleplay pause state: %s", exc)
+
+    def is_roleplay_paused(self) -> bool:
+        with self._roleplay_lock:
+            return bool(self._roleplay_paused)
+
+    def set_roleplay_paused(
+        self,
+        paused: bool,
+        *,
+        sync_ui: bool = True,
+        reason: str = "voice",
+    ) -> bool:
+        target = bool(paused)
+        with self._roleplay_lock:
+            changed = target != self._roleplay_paused
+            self._roleplay_paused = target
+            if changed or not self._roleplay_state_path.is_file():
+                self._save_roleplay_paused_locked(reason)
+
+        if sync_ui:
+            flag = "0" if target else "1"
+            wire = f"OBSCMD~ROLEPLAY~ACTIVE~{flag}~END"
+
+            def _sync() -> None:
+                try:
+                    cfg = wow_config()
+                    auto_paste = cfg.get("waypoint_auto_paste", True) is not False
+                    key = str(cfg.get("waypoint_trigger_key") or "F12").strip() or "F12"
+                    deliver_payload(wire, auto_paste=auto_paste, trigger_key=key, press_enter=False)
+                except Exception as exc:
+                    log.debug("Failed syncing roleplayActive=%s to WoW UI: %s", flag, exc)
+
+            try:
+                threading.Thread(target=_sync, name="obsidience-wow-rp-sync", daemon=True).start()
+            except Exception:
+                pass
+        return changed
+
+    def _handle_ui_roleplay_active(self, active: bool) -> None:
+        changed = self.set_roleplay_paused(not active, sync_ui=False, reason="wow_ui")
+        if changed:
+            if not active:
+                self.clear_active_panel()
+                self._cancel_follow_up_fallback()
+            action_trace.emit(
+                "squancher",
+                f"Squancher roleplay {'resumed' if active else 'paused'} from WoW UI",
+            )
+
+    def _schedule_bg(self, coro: Any, *, name: str) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            coro.close()
+            return
+        task = loop.create_task(coro, name=name)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    @staticmethod
+    async def _stop_active_speech(realtime_runtime: Any) -> None:
+        if realtime_runtime is None:
+            return
+        for method_name in ("stop_playback", "interrupt_playback", "interrupt"):
+            fn = getattr(realtime_runtime, method_name, None)
+            if callable(fn):
+                try:
+                    res = fn()
+                    if inspect.isawaitable(res):
+                        await res
+                    return
+                except Exception:
+                    pass
+        try:
+            pb = activity.playback()
+            if isinstance(pb, dict) and pb.get("status", "idle") != "idle":
+                send_worker = getattr(realtime_runtime, "_send_worker", None)
+                if callable(send_worker):
+                    conv = getattr(realtime_runtime, "conversation", None)
+                    gen = getattr(conv, "_generation", 0)
+                    await send_worker({"type": "cancel", "stop_playback": True, "generation": gen})
+        except Exception:
+            pass
+
+    def _cancel_follow_up_fallback(self) -> None:
+        task, self._follow_up_fallback_task = self._follow_up_fallback_task, None
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _schedule_follow_up_fallback(self, realtime_runtime: Any, delay_s: float) -> None:
+        self._cancel_follow_up_fallback()
+        open_fn = getattr(realtime_runtime, "open_silent_follow_up", None) if realtime_runtime is not None else None
+        if not callable(open_fn):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        bounded_delay = max(1.2, min(26.0, float(delay_s)))
+
+        async def _fallback() -> None:
+            try:
+                await asyncio.sleep(bounded_delay)
+                res = open_fn(target="squancher")
+                if inspect.isawaitable(res):
+                    await res
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                log.debug("Squancher follow-up fallback timer failed: %s", exc)
+            finally:
+                if self._follow_up_fallback_task is asyncio.current_task():
+                    self._follow_up_fallback_task = None
+
+        self._follow_up_fallback_task = loop.create_task(_fallback(), name="obsidience-squancher-followup-fallback")
+
+    def set_active_panel(self, panel: dict[str, Any]) -> None:
+        with self._panel_lock:
+            self._active_panel = copy.deepcopy(panel)
+            self._active_panel_at = time.monotonic()
+
+    def clear_active_panel(self, *, panel_id: str | None = None) -> None:
+        with self._panel_lock:
+            if panel_id and self._active_panel is not None and self._active_panel.get("id") != panel_id:
+                return
+            self._active_panel = None
+            self._active_panel_at = 0.0
+
+    def active_panel(self, *, max_age_s: float = _PANEL_TTL_S) -> dict[str, Any] | None:
+        with self._panel_lock:
+            if self._active_panel is None:
+                return None
+            if (time.monotonic() - self._active_panel_at) > max_age_s:
+                self._active_panel = None
+                self._active_panel_at = 0.0
+                return None
+            return copy.deepcopy(self._active_panel)
+
+    @staticmethod
+    def _log_threadsafe_future(fut: Any) -> None:
+        try:
+            fut.result()
+        except Exception as exc:
+            log.warning("Squancher panel click prompt failed: %s", exc)
+
+    async def _run_panel_prompt(self, prompt_text: str) -> None:
+        try:
+            from ..realtime import runtime as realtime_mod
+            rt = getattr(realtime_mod, "RUNTIME", None)
+        except Exception:
+            rt = None
+        try:
+            await self.handle_command(prompt_text, source="voice", realtime_runtime=rt)
+        except Exception as exc:
+            log.warning("Squancher panel prompt turn failed: %s", exc)
+
+    def handle_panel_click(self, event: dict[str, Any]) -> None:
+        """Handle a reverse SAPI5 ``panel_select`` click event pushed from WoW."""
+        if not isinstance(event, dict):
+            return
+        action = str(event.get("action") or "").strip().lower()
+        panel_id = str(event.get("panel_id") or "").strip() or None
+        option_id = event.get("option_id")
+        label = str(event.get("label") or "").strip()
+        prompt = str(event.get("prompt") or "").strip()
+
+        if action in {"waypoint", "chat", "close"}:
+            self.clear_active_panel(panel_id=panel_id)
+            desc = label or (f"option {option_id}" if option_id is not None else (panel_id or "panel"))
+            action_trace.emit("squancher", f"Squancher WoW panel click ({action}): {desc}")
+            return
+
+        if action == "prompt":
+            effective_prompt = prompt
+            if not effective_prompt:
+                panel = self.active_panel()
+                if panel is not None and option_id is not None:
+                    opt = next(
+                        (o for o in (panel.get("options") or []) if isinstance(o, dict) and o.get("id") == option_id),
+                        None,
+                    )
+                    if opt is not None:
+                        effective_prompt = str(opt.get("prompt") or opt.get("label") or "").strip()
+            effective_prompt = effective_prompt or label
+            self.clear_active_panel(panel_id=panel_id)
+            if not effective_prompt:
+                return
+            action_trace.emit("squancher", f"Squancher WoW panel click (prompt): {label or effective_prompt[:100]}")
+
+            coro = self._run_panel_prompt(_augment_panel_prompt(effective_prompt))
+            running_loop: asyncio.AbstractEventLoop | None = None
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+
+            if running_loop is not None and running_loop.is_running():
+                task = running_loop.create_task(coro, name="obsidience-squancher-panel-click")
+                self._bg_tasks.add(task)
+                task.add_done_callback(self._bg_tasks.discard)
+                return
+
+            loop = LIVE_INBOX.event_loop()
+            if loop is not None and loop.is_running():
+                fut = asyncio.run_coroutine_threadsafe(coro, loop)
+                fut.add_done_callback(self._log_threadsafe_future)
+                return
+
+            coro.close()
+            log.debug("No running event loop to schedule panel_select prompt: %s", effective_prompt[:80])
+
+    def handle_tts_finished(self, event: dict[str, Any]) -> None:
+        """Handle a reverse SAPI5 ``tts_finished`` event when in-game Squancher speech ends."""
+        if not isinstance(event, dict):
+            return
+        target = str(event.get("target") or "").strip().lower()
+        if target != "squancher":
+            return
+        # Cancel any scheduled fallback timer as soon as WoW reports playback finished.
+        self._cancel_follow_up_fallback()
+        if not event.get("open_follow_up"):
+            return
+        try:
+            from ..realtime import runtime as realtime_mod
+            rt = getattr(realtime_mod, "RUNTIME", None)
+        except Exception:
+            rt = None
+        open_fn = getattr(rt, "open_silent_follow_up", None) if rt is not None else None
+        if not callable(open_fn):
+            log.debug("Squancher tts_finished follow-up skipped: realtime.RUNTIME.open_silent_follow_up unavailable")
+            return
+
+        async def _open_follow_up() -> None:
+            res = open_fn(target="squancher")
+            if inspect.isawaitable(res):
+                await res
+
+        coro = _open_follow_up()
+        running_loop: asyncio.AbstractEventLoop | None = None
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        if running_loop is not None and running_loop.is_running():
+            task = running_loop.create_task(coro, name="obsidience-squancher-tts-follow-up")
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
+            return
+
+        loop = LIVE_INBOX.event_loop()
+        if loop is not None and loop.is_running():
+            fut = asyncio.run_coroutine_threadsafe(coro, loop)
+            fut.add_done_callback(self._log_threadsafe_future)
+            return
+
+        coro.close()
+        log.debug("No running event loop to schedule tts_finished follow-up for squancher")
+
+    def status(self) -> dict[str, Any]:
+        cfg = squancher_config()
+        agent = load_note(SQUANCHER_AGENT_REF + ".md")
+        panel = self.active_panel()
+        active_panel_summary = None
+        if panel is not None:
+            with self._panel_lock:
+                age_s = round(max(0.0, time.monotonic() - self._active_panel_at), 1) if self._active_panel_at > 0 else 0.0
+            active_panel_summary = {
+                "id": panel.get("id"),
+                "title": panel.get("title"),
+                "options": [
+                    {"id": o.get("id"), "label": o.get("label"), "kind": o.get("kind")}
+                    for o in (panel.get("options") or [])
+                    if isinstance(o, dict)
+                ],
+                "age_seconds": age_s,
+            }
+        return {
+            "enabled": squancher_enabled(),
+            "agent_ref": SQUANCHER_AGENT_REF,
+            "agent_present": agent is not None,
+            "wake_word": str(cfg.get("wake_word") or "Squancher"),
+            "voice": str(cfg.get("voice") or "squancher").strip() or "squancher",
+            "spoken_reply": str(cfg.get("spoken_reply") or "silent"),
+            "reflex_emotes": sorted(REFLEX_EMOTE_KEYBINDS),
+            "reflex_dictation": True,
+            "reflex_panel": True,
+            "roleplay_paused": self.is_roleplay_paused(),
+            "active_panel": active_panel_summary,
+            "sapi_inbox": LIVE_INBOX.status(),
+            "busy": self._lock.locked(),
+            "last_turn": self._last_turn,
+        }
+
+    async def handle_command(
+        self,
+        text: str,
+        *,
+        source: str = "voice",
+        realtime_runtime=None,
+        include_frame: bool | None = None,
+        pull_context: bool = True,
+    ) -> dict[str, Any]:
+        cleaned = " ".join((text or "").split()).strip()
+        if not cleaned:
+            return {"ok": False, "error": "empty_command"}
+        self._cancel_follow_up_fallback()
+
+        # Zero-LLM instant reflex lane #0: pause / resume roleplay.
+        rp_toggle = recognize_roleplay_toggle(cleaned)
+        if rp_toggle == "pause":
+            self.set_roleplay_paused(True, sync_ui=True, reason=source)
+            self.clear_active_panel()
+            await self._stop_active_speech(realtime_runtime)
+            action_trace.emit("squancher", "Squancher roleplay paused by voice")
+            trigger_key = str(wow_config().get("waypoint_trigger_key") or "F12").strip() or "F12"
+            quiet_line = "Quiet. Say the word when you want me back."
+            try:
+                await asyncio.to_thread(
+                    _push_companion_speech,
+                    None,
+                    quiet_line,
+                    auto_hide=True,
+                    trigger_key=trigger_key,
+                    speak_in_game=False,
+                )
+            except Exception as exc:
+                log.debug("Squancher quiet pause notice failed: %s", exc)
+            receipt = {
+                "ok": True,
+                "reflex": True,
+                "kind": "roleplay_pause",
+                "roleplay_paused": True,
+                "request": cleaned,
+                "reply": quiet_line,
+            }
+            self._last_turn = {**receipt, "at": datetime.now(UTC).isoformat()}
+            return receipt
+
+        if rp_toggle == "resume":
+            self.set_roleplay_paused(False, sync_ui=True, reason=source)
+            action_trace.emit("squancher", "Squancher roleplay resumed by voice")
+            resume_line = "Heh. Back on the march."
+            cfg = squancher_config()
+            orc_voice = str(cfg.get("voice") or "squancher").strip() or "squancher"
+            trigger_key = str(wow_config().get("waypoint_trigger_key") or "F12").strip() or "F12"
+            spoke_in_game = False
+            if source == "voice" and realtime_runtime is not None:
+                use_in_wow_voice = LIVE_INBOX.native_voice_ready()
+                try:
+                    delivery = await asyncio.to_thread(
+                        _push_companion_speech,
+                        None,
+                        resume_line,
+                        auto_hide=True,
+                        trigger_key=trigger_key,
+                        speak_in_game=use_in_wow_voice,
+                        voice=orc_voice,
+                        open_follow_up=False,
+                    )
+                    spoke_in_game = (
+                        use_in_wow_voice
+                        and isinstance(delivery, dict)
+                        and delivery.get("delivery") == "in_game_paste"
+                    )
+                except Exception as exc:
+                    log.debug("Squancher resume drawer sync failed: %s", exc)
+                if not spoke_in_game:
+                    try:
+                        await _speak_as_squancher(
+                            realtime_runtime,
+                            resume_line,
+                            voice=orc_voice,
+                            open_follow_up=False,
+                        )
+                    except Exception as exc:
+                        log.debug("Squancher resume speech failed: %s", exc)
+            receipt = {
+                "ok": True,
+                "reflex": True,
+                "kind": "roleplay_resume",
+                "roleplay_paused": False,
+                "spoke_in_game": spoke_in_game,
+                "request": cleaned,
+                "reply": resume_line,
+            }
+            self._last_turn = {**receipt, "at": datetime.now(UTC).isoformat()}
+            return receipt
+
+        if self.is_roleplay_paused():
+            action_trace.emit(
+                "squancher",
+                "Ignored while roleplay is paused — say 'Squancher, start roleplaying' to resume",
+            )
+            return {"ok": True, "paused": True, "suppressed": True, "request": cleaned}
+
+        # Zero-LLM instant reflex lane #1: direct WoW keybind -> DoEmote(TOKEN),
+        # bypassing hidden paste box, clipboard, screen capture, and model call.
+        reflex = recognize_reflex_emote(cleaned)
+        if reflex is not None:
+            token, chord = reflex
+            started = time.monotonic()
+            delivery = await asyncio.to_thread(trigger_wow_keybind, chord)
+            elapsed_ms = round((time.monotonic() - started) * 1000, 1)
+            ok = bool(delivery.get("ok"))
+            action_trace.emit(
+                "squancher",
+                f"Squancher reflex /{token.lower()} via {chord} ({'ok' if ok else delivery.get('reason', 'failed')}, {elapsed_ms} ms)",
+            )
+            receipt = {
+                "ok": ok,
+                "reflex": True,
+                "kind": "emote",
+                "request": cleaned,
+                "emote": token,
+                "chord": chord,
+                "elapsed_ms": elapsed_ms,
+                "delivery": delivery,
+            }
+            self._last_turn = {**receipt, "at": datetime.now(UTC).isoformat()}
+            return receipt
+
+        # Zero-LLM instant reflex lane #2: verbatim voice-to-WoW-chat dictation
+        # ("Squancher say ...", "Squancher party ...", "Squancher dictate ...").
+        dictation = recognize_reflex_dictation(cleaned)
+        if dictation is not None:
+            channel, target, msg = dictation
+            started = time.monotonic()
+            payload = f"OBSCMD~CHAT~{channel}~{target or '-'}~{msg}~END"
+            delivery = await asyncio.to_thread(deliver_payload, payload, auto_paste=True, press_enter=True)
+            elapsed_ms = round((time.monotonic() - started) * 1000, 1)
+            ok = delivery.get("delivery") == "in_game_paste"
+            action_trace.emit(
+                "squancher",
+                f"Squancher dictate /{channel.lower()}: {msg[:100]} ({delivery.get('delivery')}, {elapsed_ms} ms)",
+            )
+            receipt = {
+                "ok": ok,
+                "reflex": True,
+                "kind": "dictation",
+                "request": cleaned,
+                "channel": channel,
+                "target": target,
+                "message": msg,
+                "elapsed_ms": elapsed_ms,
+                "delivery": delivery,
+            }
+            self._last_turn = {**receipt, "at": datetime.now(UTC).isoformat()}
+            return receipt
+
+        # Zero-LLM instant reflex lane #3: active companion panel selection or dismissal.
+        panel = self.active_panel()
+        if panel is not None:
+            selection = recognize_panel_selection(cleaned, panel)
+            if selection is not None:
+                cfg = squancher_config()
+                orc_voice = str(cfg.get("voice") or "squancher").strip() or "squancher"
+                trigger_key = str(wow_config().get("waypoint_trigger_key") or "F12").strip() or "F12"
+                sel_action = selection.get("action")
+
+                if sel_action == "close":
+                    started = time.monotonic()
+                    self.clear_active_panel()
+                    delivery = await asyncio.to_thread(
+                        deliver_payload,
+                        "OBSCMD~PANEL~CLOSE~END",
+                        auto_paste=True,
+                        trigger_key=trigger_key,
+                        press_enter=False,
+                    )
+                    elapsed_ms = round((time.monotonic() - started) * 1000, 1)
+                    action_trace.emit("squancher", f"Squancher panel dismissed by voice ({elapsed_ms} ms)")
+                    receipt = {
+                        "ok": True,
+                        "reflex": True,
+                        "kind": "panel_close",
+                        "panel_id": selection.get("panel_id"),
+                        "request": cleaned,
+                        "elapsed_ms": elapsed_ms,
+                        "delivery": delivery,
+                    }
+                    self._last_turn = {**receipt, "at": datetime.now(UTC).isoformat()}
+                    return receipt
+
+                if sel_action == "select":
+                    opt = selection["option"]
+                    opt_kind = str(opt.get("kind") or "").strip().lower()
+                    opt_label = str(opt.get("label") or "").strip()
+
+                    if opt_kind == "waypoint" or isinstance(opt.get("waypoint"), dict):
+                        from ..capabilities.wow.waypoint import execute as waypoint_execute
+
+                        started = time.monotonic()
+                        wp = opt.get("waypoint") if isinstance(opt.get("waypoint"), dict) else {}
+                        wp_args: dict[str, Any] = {"action": "set"}
+                        ui_map_id = wp.get("uiMapId") if wp.get("uiMapId") is not None else wp.get("ui_map_id")
+                        if ui_map_id is not None:
+                            wp_args["ui_map_id"] = ui_map_id
+                        if wp.get("zone"):
+                            wp_args["zone"] = wp["zone"]
+                        if wp.get("x") is not None:
+                            wp_args["x"] = wp["x"]
+                        if wp.get("y") is not None:
+                            wp_args["y"] = wp["y"]
+                        if wp.get("label") or opt_label:
+                            wp_args["label"] = wp.get("label") or opt_label
+                        if wp.get("query") or opt.get("query"):
+                            wp_args["query"] = wp.get("query") or opt.get("query")
+
+                        raw_wp = await waypoint_execute(wp_args, {})
+                        wp_res = _parse_obs_json(raw_wp)
+                        wp_ok = bool(wp_res.get("ok"))
+                        close_delivery = None
+                        spoken = (
+                            f"Waypoint set for {opt_label}."
+                            if wp_ok
+                            else f"Couldn't set waypoint for {opt_label}."
+                        )
+                        will_speak = realtime_runtime is not None and source == "voice"
+                        if wp_ok:
+                            self.clear_active_panel()
+                            if not will_speak:
+                                close_delivery = await asyncio.to_thread(
+                                    deliver_payload,
+                                    "OBSCMD~PANEL~CLOSE~END",
+                                    auto_paste=True,
+                                    trigger_key=trigger_key,
+                                    press_enter=False,
+                                )
+                        elapsed_ms = round((time.monotonic() - started) * 1000, 1)
+                        action_trace.emit(
+                            "squancher",
+                            f"Squancher panel option {opt.get('id')} waypoint -> {opt_label} ({'ok' if wp_ok else 'failed'}, {elapsed_ms} ms)",
+                        )
+                        if will_speak:
+                            use_in_wow_voice = LIVE_INBOX.native_voice_ready()
+                            spoke_in_game = False
+                            try:
+                                speech_panel = None if wp_ok else self.active_panel()
+                                close_delivery = await asyncio.to_thread(
+                                    _push_companion_speech,
+                                    speech_panel,
+                                    spoken,
+                                    auto_hide=wp_ok,
+                                    trigger_key=trigger_key,
+                                    speak_in_game=use_in_wow_voice,
+                                    voice=orc_voice,
+                                    open_follow_up=False,
+                                )
+                                spoke_in_game = (
+                                    use_in_wow_voice
+                                    and isinstance(close_delivery, dict)
+                                    and close_delivery.get("delivery") == "in_game_paste"
+                                )
+                            except Exception as exc:
+                                log.debug("Squancher waypoint confirmation drawer sync failed: %s", exc)
+                                if wp_ok:
+                                    try:
+                                        close_delivery = await asyncio.to_thread(
+                                            deliver_payload,
+                                            "OBSCMD~PANEL~CLOSE~END",
+                                            auto_paste=True,
+                                            trigger_key=trigger_key,
+                                            press_enter=False,
+                                        )
+                                    except Exception:
+                                        pass
+                            if not spoke_in_game:
+                                try:
+                                    await _speak_as_squancher(
+                                        realtime_runtime,
+                                        spoken,
+                                        voice=orc_voice,
+                                        open_follow_up=False,
+                                    )
+                                except Exception as exc:
+                                    log.debug("Squancher waypoint confirmation speech failed: %s", exc)
+                        receipt = {
+                            "ok": wp_ok,
+                            "reflex": True,
+                            "kind": "panel_waypoint",
+                            "panel_id": selection.get("panel_id"),
+                            "option_id": opt.get("id"),
+                            "label": opt_label,
+                            "matched_by": selection.get("matched_by"),
+                            "request": cleaned,
+                            "waypoint": wp_res,
+                            "close_delivery": close_delivery,
+                            "elapsed_ms": elapsed_ms,
+                        }
+                        self._last_turn = {**receipt, "at": datetime.now(UTC).isoformat()}
+                        return receipt
+
+                    if opt_kind == "chat" and isinstance(opt.get("chat"), dict):
+                        started = time.monotonic()
+                        chat = opt["chat"]
+                        channel = str(chat.get("channel") or "SAY").strip().upper()
+                        target = str(chat.get("target") or "-").strip() or "-"
+                        msg = str(chat.get("text") or "").strip()
+                        chat_payload = f"OBSCMD~CHAT~{channel}~{target}~{msg}~END"
+                        delivery = await asyncio.to_thread(
+                            deliver_payload,
+                            chat_payload,
+                            auto_paste=True,
+                            trigger_key=trigger_key,
+                            press_enter=True,
+                        )
+                        close_delivery = await asyncio.to_thread(
+                            deliver_payload,
+                            "OBSCMD~PANEL~CLOSE~END",
+                            auto_paste=True,
+                            trigger_key=trigger_key,
+                            press_enter=False,
+                        )
+                        self.clear_active_panel()
+                        elapsed_ms = round((time.monotonic() - started) * 1000, 1)
+                        ok = delivery.get("delivery") == "in_game_paste"
+                        action_trace.emit(
+                            "squancher",
+                            f"Squancher panel option {opt.get('id')} chat /{channel.lower()}: {msg[:100]} ({elapsed_ms} ms)",
+                        )
+                        receipt = {
+                            "ok": ok,
+                            "reflex": True,
+                            "kind": "panel_chat",
+                            "panel_id": selection.get("panel_id"),
+                            "option_id": opt.get("id"),
+                            "label": opt_label,
+                            "matched_by": selection.get("matched_by"),
+                            "request": cleaned,
+                            "channel": channel,
+                            "target": None if target == "-" else target,
+                            "message": msg,
+                            "delivery": delivery,
+                            "close_delivery": close_delivery,
+                            "elapsed_ms": elapsed_ms,
+                        }
+                        self._last_turn = {**receipt, "at": datetime.now(UTC).isoformat()}
+                        return receipt
+
+                    # Prompt option: clear stale panel and fall through into Squancher's ADK turn.
+                    next_prompt = str(opt.get("prompt") or opt_label or cleaned).strip()
+                    self.clear_active_panel()
+                    action_trace.emit(
+                        "squancher",
+                        f"Squancher panel option {opt.get('id')} ({opt_label}) -> prompt turn",
+                    )
+                    cleaned = _augment_panel_prompt(next_prompt)
+
+        async with self._lock:
+            agent = load_note(SQUANCHER_AGENT_REF + ".md")
+            if agent is None:
+                return {"ok": False, "error": f"Agent Article missing: {SQUANCHER_AGENT_REF}.md"}
+
+            cfg = squancher_config()
+            spoken_mode = str(cfg.get("spoken_reply") or "cue_only").strip().lower()
+            trigger_key = str(wow_config().get("waypoint_trigger_key") or "F12").strip() or "F12"
+
+            # Prefer zero-interruption live SAPI5 pushed context; only fall back to
+            # ALT-F12 clipboard pull or SavedVariables disk parse when no fresh push exists.
+            await asyncio.to_thread(LIVE_INBOX.drain_now)
+            sapi_ctx = LIVE_INBOX.fresh_context(max_age_s=120.0) if pull_context else None
+            vision_enabled = cfg.get("vision_grounding", True) is not False
+            want_frame = (
+                bool(include_frame)
+                if include_frame is not None
+                else (vision_enabled and _needs_visual_frame(cleaned, source, sapi_ctx))
+            )
+            live_pull_task = (
+                asyncio.to_thread(pull_live_context, trigger_key=trigger_key)
+                if (pull_context and sapi_ctx is None)
+                else None
+            )
+            frame_task = asyncio.to_thread(capture_wow_frame_data_url) if want_frame else None
+            sv_task = asyncio.to_thread(load_obsidience_db) if sapi_ctx is None else None
+
+            live_res = await live_pull_task if live_pull_task is not None else {"ok": False, "reason": "skipped"}
+            frame_url = await frame_task if frame_task is not None else None
+            sv_db = await sv_task if sv_task is not None else {"available": False}
+
+            live_ctx = (
+                sapi_ctx
+                if sapi_ctx is not None
+                else (live_res.get("context") if isinstance(live_res, dict) and live_res.get("ok") else None)
+            )
+            live_source = "sapi_push" if sapi_ctx is not None else ("alt_f12_copy" if live_ctx is not None else "none")
+            sv_summary = None
+            if live_ctx is None and sv_db.get("available"):
+                ckey, csnap = select_character(sv_db)
+                if ckey and csnap:
+                    sv_summary = summarize_character(ckey, csnap)
+
+            # Ingest unseen live chat into Hindsight in the background — never block LLM start.
+            chat_ingested = {"ingested": 0, "windows": 0, "background": False}
+            if isinstance(live_ctx, dict) and isinstance(live_ctx.get("recentChat"), list) and live_ctx["recentChat"]:
+                pl = live_ctx.get("player") if isinstance(live_ctx.get("player"), dict) else {}
+                chat_snapshot = list(live_ctx["recentChat"])
+                realm_name = str(pl.get("realm") or "forever")
+                zone_name = str(pl.get("zone") or "")
+                chat_ingested["background"] = True
+                self._schedule_bg(
+                    asyncio.to_thread(
+                        ingest_chat_entries,
+                        chat_snapshot,
+                        realm=realm_name,
+                        default_zone=zone_name,
+                    ),
+                    name="obsidience-wow-chat-ingest",
+                )
+
+            grounding: dict[str, Any] = {}
+            wow_block = _format_live_grounding(live_ctx, sv_summary)
+            if wow_block:
+                grounding["wow"] = wow_block
+            if frame_url:
+                grounding["frame"] = frame_url
+
+            turn_id = self.store.begin_user_turn(CONVERSATION_ID, cleaned, source)
+            turn = SquancherTurn(
+                store=self.store,
+                conversation_id=CONVERSATION_ID,
+                turn_id=turn_id,
+                text=cleaned,
+                metadata={"source": source},
+                memory_scope="",
+                grounding=grounding,
+                identity_ref=SQUANCHER_AGENT_REF,
+            )
+
+            event_name = "voice.activation" if source == "voice" else "chat.request"
+            action_trace.emit("squancher", f"Squancher ({source}): {cleaned[:140]}")
+
+            turn_started = time.monotonic()
+            active_refs: list[str] = [
+                "Agents/Squancher/Squancher",
+                "Agents/Squancher/Character-Profile",
+            ]
+            active_skills: list[str] = []
+            active_people: list[str] = []
+            if isinstance(live_ctx, dict):
+                tgt = live_ctx.get("target") if isinstance(live_ctx.get("target"), dict) else {}
+                if tgt.get("exists") and tgt.get("isPlayer") and tgt.get("name"):
+                    active_people.append(str(tgt["name"]).strip())
+                for entry in reversed(live_ctx.get("recentChat") or []):
+                    if isinstance(entry, dict) and not entry.get("isSelf") and entry.get("sender"):
+                        sender_name = str(entry["sender"]).strip()
+                        if sender_name and sender_name not in active_people:
+                            active_people.append(sender_name)
+                        if len(active_people) >= 6:
+                            break
+
+            pl_zone = ""
+            if isinstance(live_ctx, dict) and isinstance(live_ctx.get("player"), dict):
+                pl_zone = str(live_ctx["player"].get("zone") or "")
+            context_detail = pl_zone or live_source
+            if isinstance(live_ctx, dict) and isinstance(live_ctx.get("target"), dict) and live_ctx["target"].get("name"):
+                context_detail = f"{context_detail} | Target: {live_ctx['target']['name']}".strip(" |")
+
+            activity_steps: list[dict[str, Any]] = [
+                {
+                    "n": 1,
+                    "kind": "turn",
+                    "title": "Proactive Event" if source == "proactive_chat" else "Owner Cue",
+                    "detail": _sanitize_panel_text(cleaned, 120),
+                    "state": "done",
+                    "ms": 0,
+                },
+                {
+                    "n": 2,
+                    "kind": "context",
+                    "title": "Live WoW Moment",
+                    "detail": _sanitize_panel_text(context_detail, 120),
+                    "state": "done",
+                    "ms": int(round((time.monotonic() - turn_started) * 1000)),
+                },
+                {
+                    "n": 3,
+                    "kind": "think",
+                    "title": "Squancher Reasoning",
+                    "detail": "Checking memory & knowledge",
+                    "state": "running",
+                    "ms": int(round((time.monotonic() - turn_started) * 1000)),
+                },
+            ]
+            op_step_index: dict[str, int] = {}
+
+            def _record_ref(raw_ref: Any) -> None:
+                if not isinstance(raw_ref, str):
+                    return
+                r = raw_ref.strip().removesuffix(".md")
+                if not r or r.startswith("source://") or r in active_refs:
+                    return
+                active_refs.append(r)
+
+            def _record_skill(raw_skill: Any) -> None:
+                if not isinstance(raw_skill, str):
+                    return
+                sk = raw_skill.strip()
+                if sk and sk not in active_skills:
+                    active_skills.append(sk)
+
+            def _snapshot_activity(phase: str, *, reply_preview: str = "") -> dict[str, Any]:
+                return {
+                    "phase": phase,
+                    "turnId": turn_id,
+                    "source": source,
+                    "prompt": cleaned[:200],
+                    "reply": reply_preview[:280],
+                    "latencyMs": int(round((time.monotonic() - turn_started) * 1000)),
+                    "activeRefs": list(active_refs[:24]),
+                    "activeSkills": list(active_skills[:16]),
+                    "activePeople": list(active_people[:8]),
+                    "steps": [dict(s) for s in activity_steps[:12]],
+                }
+
+            if LIVE_INBOX.reader_open():
+                self._schedule_bg(
+                    asyncio.to_thread(_push_companion_activity, _snapshot_activity("thinking"), trigger_key=trigger_key),
+                    name="obsidience-wow-activity-start",
+                )
+
+            act_queue = activity.subscribe()
+            matched_run_id: str | None = None
+            mid_pushed = False
+            expected_graph = f"agent:{SQUANCHER_AGENT_REF}"
+
+            async def _collect_activity() -> None:
+                nonlocal matched_run_id, mid_pushed
+                try:
+                    while True:
+                        ev = await act_queue.get()
+                        if not isinstance(ev, dict):
+                            continue
+                        elapsed = int(round((time.monotonic() - turn_started) * 1000))
+                        ev_phase = str(ev.get("phase") or "")
+                        if ev_phase == "query_started":
+                            if ev.get("turn_id") == turn_id or (
+                                matched_run_id is None and ev.get("graph_id") == expected_graph
+                            ):
+                                matched_run_id = str(ev.get("run_id") or "") or matched_run_id
+                            continue
+
+                        if ev_phase == "path":
+                            ev_run = str(ev.get("run_id") or "")
+                            if matched_run_id and ev_run and ev_run != matched_run_id:
+                                continue
+                            if not matched_run_id and ev.get("graph_id") != expected_graph:
+                                continue
+                            refs = [r for r in (ev.get("refs") or []) if isinstance(r, str)]
+                            for r in refs:
+                                _record_ref(r)
+                            if refs and "packet" not in op_step_index:
+                                op_step_index["packet"] = len(activity_steps)
+                                activity_steps.append({
+                                    "n": len(activity_steps) + 1,
+                                    "kind": "knowledge",
+                                    "title": "Knowledge Packet",
+                                    "detail": f"{len(refs)} articles",
+                                    "state": "done",
+                                    "ms": elapsed,
+                                })
+                        elif ev.get("type") == "operation" and isinstance(ev.get("operation"), dict):
+                            op = ev["operation"]
+                            op_run = str(op.get("run_id") or "")
+                            if matched_run_id and op_run and op_run != matched_run_id:
+                                continue
+                            if not matched_run_id and op.get("graph_id") != expected_graph:
+                                continue
+                            op_kind = str(op.get("kind") or "tool")
+                            op_label = str(op.get("label") or op_kind)
+                            op_status = str(op.get("status") or "running")
+                            op_id = str(op.get("id") or f"{op_kind}:{op_label}")
+                            for r in op.get("refs") or []:
+                                _record_ref(r)
+                            if op_kind == "tool" or op_label.startswith(("wow.", "mcp.", "observations.", "vault.")):
+                                _record_skill(op_label)
+                            if op_kind == "context":
+                                continue
+                            step_state = (
+                                "running"
+                                if op_status == "running"
+                                else ("error" if op_status in {"failed", "interrupted"} else "done")
+                            )
+                            detail_txt = f"{len(op.get('refs') or [])} refs" if op_kind in {"read", "search"} else op_status
+                            if op_id in op_step_index:
+                                idx = op_step_index[op_id]
+                                activity_steps[idx]["state"] = step_state
+                                activity_steps[idx]["ms"] = elapsed
+                                activity_steps[idx]["detail"] = detail_txt
+                            elif len(activity_steps) < 12:
+                                op_step_index[op_id] = len(activity_steps)
+                                activity_steps.append({
+                                    "n": len(activity_steps) + 1,
+                                    "kind": op_kind,
+                                    "title": op_label[:64],
+                                    "detail": detail_txt,
+                                    "state": step_state,
+                                    "ms": elapsed,
+                                })
+                        else:
+                            continue
+
+                        if not mid_pushed and LIVE_INBOX.reader_open() and (time.monotonic() - turn_started) >= 0.25:
+                            mid_pushed = True
+                            self._schedule_bg(
+                                asyncio.to_thread(
+                                    _push_companion_activity,
+                                    _snapshot_activity("thinking"),
+                                    trigger_key=trigger_key,
+                                ),
+                                name="obsidience-wow-activity-mid",
+                            )
+                except asyncio.CancelledError:
+                    return
+                except Exception:
+                    return
+
+            collector_task = asyncio.create_task(_collect_activity(), name="obsidience-squancher-activity-collect")
+
+            ok = False
+            reply_text = ""
+            sent_actions: list[dict[str, Any]] = []
+            panel_shown = False
+            result: dict[str, Any] = {}
+            with self._panel_lock:
+                panel_at_before = self._active_panel_at
+            error_msg = ""
+            try:
+                result = await executor.run_conversation(
+                    agent,
+                    conversation_binding=turn,
+                    runtime_params={
+                        "event": event_name,
+                        "request": cleaned,
+                        "conversation_id": CONVERSATION_ID,
+                        "reply_to_turn_id": turn_id,
+                    },
+                )
+                reply_text = _strip_stray_admission_prefix(str(result.get("summary") or ""))
+                sent_actions = _extract_wow_chat_actions(result)
+                trace_panel = _panel_shown_in_trace(result)
+                if trace_panel is not None:
+                    panel_shown = trace_panel
+                else:
+                    with self._panel_lock:
+                        panel_shown = self._active_panel is not None and self._active_panel_at > panel_at_before
+                ok = result.get("status") != "failed"
+            except Exception as exc:
+                error_msg = f"{type(exc).__name__}: {exc}"
+                log.warning("Squancher turn failed (%s): %s", turn_id, error_msg)
+            finally:
+                collector_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await collector_task
+                activity.unsubscribe(act_queue)
+                self.store.finish_turn(turn_id, CONVERSATION_ID, reply_text, sent_actions, ok=ok)
+
+            # Merge trace packet refs and tool calls into the final activity summary.
+            total_ms = int(round((time.monotonic() - turn_started) * 1000))
+            for item in result.get("trace") or []:
+                if not isinstance(item, dict):
+                    continue
+                if isinstance(item.get("activation_packet"), list):
+                    for r in item["activation_packet"]:
+                        _record_ref(r)
+                tool_name = item.get("tool")
+                if isinstance(tool_name, str) and tool_name and not item.get("not_dispatched"):
+                    _record_skill(tool_name)
+                    trace_key = f"trace:{tool_name}:{len(op_step_index)}"
+                    if not any(s.get("title") == tool_name for s in activity_steps) and len(activity_steps) < 12:
+                        op_step_index[trace_key] = len(activity_steps)
+                        activity_steps.append({
+                            "n": len(activity_steps) + 1,
+                            "kind": "tool",
+                            "title": tool_name[:64],
+                            "detail": "ok" if not item.get("error") else "error",
+                            "state": "error" if item.get("error") else "done",
+                            "ms": total_ms,
+                        })
+            if len(activity_steps) >= 3 and activity_steps[2].get("kind") == "think":
+                activity_steps[2]["state"] = "done" if ok else "error"
+                activity_steps[2]["detail"] = (
+                    f"{len(active_refs)} refs, {len(active_skills)} skills" if ok else (error_msg[:80] or "failed")
+                )
+                activity_steps[2]["ms"] = total_ms
+
+            # Deliver the in-game speech bubble and voice IMMEDIATELY before any background
+            # Hindsight retention, window rebasing, or Reader feed export.
+            orc_voice = str(cfg.get("voice") or "squancher").strip() or "squancher"
+            reply_eligible = (
+                source != "proactive_chat"
+                and ok
+                and bool(reply_text)
+                and not (sent_actions and spoken_mode != "full")
+            )
+            spoken_clean = _strip_markdown_for_speech(reply_text) if reply_eligible else ""
+            will_speak = realtime_runtime is not None and source == "voice" and reply_eligible and bool(spoken_clean)
+            want_follow_up = will_speak and (panel_shown or "?" in spoken_clean)
+            use_in_wow_voice = will_speak and LIVE_INBOX.native_voice_ready()
+            final_activity = _snapshot_activity("speaking" if will_speak else "idle", reply_preview=reply_text)
+            spoke_in_game = False
+            speech_delivery: dict[str, Any] | None = None
+            if reply_eligible and spoken_clean and (will_speak or panel_shown or live_ctx is not None):
+                active_panel_for_speech = self.active_panel() if panel_shown else None
+                try:
+                    speech_delivery = await asyncio.to_thread(
+                        _push_companion_speech,
+                        active_panel_for_speech,
+                        spoken_clean,
+                        auto_hide=(active_panel_for_speech is None),
+                        trigger_key=trigger_key,
+                        speak_in_game=use_in_wow_voice,
+                        voice=orc_voice,
+                        open_follow_up=want_follow_up,
+                        activity_payload=final_activity,
+                    )
+                    spoke_in_game = (
+                        use_in_wow_voice
+                        and isinstance(speech_delivery, dict)
+                        and speech_delivery.get("delivery") == "in_game_paste"
+                    )
+                except Exception as exc:
+                    log.debug("Squancher companion speech drawer sync failed: %s", exc)
+            elif LIVE_INBOX.reader_open():
+                self._schedule_bg(
+                    asyncio.to_thread(_push_companion_activity, final_activity, trigger_key=trigger_key),
+                    name="obsidience-wow-activity-done",
+                )
+
+            # Background memory retention, KV-window anchor rebasing, and Reader feed sync.
+            if ok and (sent_actions or reply_text):
+                self._schedule_bg(
+                    asyncio.to_thread(
+                        retain_rp_turn,
+                        turn_id=turn_id,
+                        owner_cue=cleaned,
+                        squancher_reply=reply_text,
+                        sent_actions=sent_actions,
+                        live_context=live_ctx,
+                    ),
+                    name="obsidience-wow-retain-turn",
+                )
+            async def _rebase_window() -> None:
+                try:
+                    from ..execution.adk import sessions as adk_sessions
+                    tok = adk_sessions.CONVERSATION_BINDING.set(turn)
+                    try:
+                        view = await adk_sessions.refresh(CONVERSATION_ID)
+                    finally:
+                        adk_sessions.CONVERSATION_BINDING.reset(tok)
+                    if view and view.get("messages"):
+                        self.store.rebase(CONVERSATION_ID, view["messages"])
+                except Exception as exc:
+                    log.debug("Squancher window rebase skipped: %s", exc)
+            self._schedule_bg(_rebase_window(), name="obsidience-wow-rebase")
+            if ok:
+                from .reader_feed import sync_reader_feed
+                self._schedule_bg(
+                    asyncio.to_thread(sync_reader_feed, deploy_live=True),
+                    name="obsidience-wow-reader-feed",
+                )
+            if spoke_in_game and want_follow_up:
+                panel_meta = speech_delivery.get("panel") if isinstance(speech_delivery, dict) else None
+                est_dur = float(panel_meta.get("speakDuration") or 4.0) if isinstance(panel_meta, dict) else 4.0
+                # Real WoW tts_finished cancels this fallback immediately when audio ends;
+                # if WoW misses the event or hasn't reloaded yet, follow-up still opens reliably.
+                self._schedule_follow_up_fallback(realtime_runtime, est_dur + 0.6)
+            if will_speak and not spoke_in_game:
+                try:
+                    from .bridge import notify_companion_voice_state
+                    await asyncio.to_thread(notify_companion_voice_state, "speaking", active_only=True)
+                except Exception:
+                    pass
+                try:
+                    await _speak_as_squancher(
+                        realtime_runtime,
+                        reply_text,
+                        voice=orc_voice,
+                        open_follow_up=want_follow_up,
+                    )
+                except Exception as exc:
+                    log.debug("Squancher spoken reply failed: %s", exc)
+
+            receipt = {
+                "ok": ok,
+                "turn_id": turn_id,
+                "request": cleaned,
+                "reply": reply_text,
+                "sent_actions": sent_actions,
+                "panel_shown": panel_shown,
+                "spoke_in_game": spoke_in_game,
+                "want_follow_up": want_follow_up,
+                "live_context_ok": live_ctx is not None,
+                "live_context_source": live_source,
+                "frame_attached": frame_url is not None,
+                "chat_ingested": chat_ingested,
+                **({"error": error_msg} if error_msg else {}),
+            }
+            self._last_turn = {**receipt, "at": datetime.now(UTC).isoformat()}
+            return receipt
+
+
+SQUANCHER_RUNTIME = SquancherRuntime()

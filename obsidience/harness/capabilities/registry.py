@@ -23,6 +23,7 @@ MODEL_RESOURCE_TOOLS = frozenset({"model.configure", "model.benchmark", "harness
 READ_ONLY_CAPABILITIES = frozenset({
     "source.read", "vault.read", "vault.search", "vault.list", "vault.validate", "harness.status",
     "vault.maintenance", "observations.recall", "media.library", "computer.hardware",
+    "mcp.inspect", "wow.state",
 })
 
 # The one code-owned Tool definition: each registered name with the description
@@ -65,7 +66,13 @@ DESCRIPTIONS = MappingProxyType({
     "web.fetch": "Fetch one URL or up to ten URLs using exactly url or urls.",
     "web.search": "Search public web leads (unverified snippets—use web.fetch on a result URL before citing).",
     "window.activate": "Focus one current app or pane by target or handle.",
-    "window.place": "Move/resize a window or Obsidience pane directly (external apps use kind:'application'; omit tile to move surfaces; verify placement)."
+    "window.place": "Move/resize a window or Obsidience pane directly (external apps use kind:'application'; omit tile to move surfaces; verify placement).",
+    "mcp.inspect": "Read-only discovery of configured external/local MCP servers and their tool schemas (action:'servers'|'tools', optional server).",
+    "mcp.call": "Call a tool on a configured MCP server with server, tool, and arguments object (e.g. server:'wowhead' for WoW Forever NPCs/coords/tooltips/news, or any server from mcp.inspect).",
+    "wow.chat": "Send one in-character World of Warcraft Forever chat line or emote via the Obsidience addon (action:'say'|'yell'|'emote'|'party'|'raid'|'guild'|'whisper'|'channel'|'general'|'do_emote', text up to 250 chars or emote token, optional target player name, '@target', or channel number like '1'). Delivered via hardware-event Enter with zero chat-box leak.",
+    "wow.panel": "Show or close an interactive in-game World of Warcraft Forever companion panel with 1-4 numbered options via the Obsidience addon (action:'show'|'close', title, optional summary, options with label, detail, kind:'waypoint'|'prompt'|'chat', tag, waypoint/query, prompt, or chat). Auto-resolves waypoint queries via wowhead MCP; selections work by clicking in WoW or speaking the option number/name.",
+    "wow.state": "Read World of Warcraft Forever character data exported by the Obsidience WoW addon (section:'summary'|'character'|'stats'|'gear'|'talents'|'professions'|'quests'|'pet'|'bags'|'reputations'|'spells'|'alts'|'all', optional character). Strictly read-only disk read with explicit snapshot freshness metadata.",
+    "wow.waypoint": "Set or clear an in-game World of Warcraft Forever waypoint via the Obsidience addon (action:'set'|'clear', query or zone/ui_map_id + x,y 0-100, optional label, mode:'auto'|'clipboard'). Auto-resolves NPC/trainer coords via wowhead MCP when query is given and delivers seamlessly when WoW is running (or copies to clipboard).",
 })
 ADAPTERS = MappingProxyType({
     name: f"obsidience.harness.capabilities.{name}" for name in DESCRIPTIONS
@@ -364,6 +371,63 @@ def argument_schemas() -> dict[str, dict]:
         "source.handoff":obj({"title":text(300),"content":text(500000)},("title","content")),
         "web.search":obj({"query":text(2000),"limit":{"type":"integer","minimum":1,"maximum":20}},("query",)),
         "web.fetch":{"anyOf":[obj({"url":text(8192)},("url",)),obj({"urls":array(text(8192),10,1)},("urls",))]},
+        "mcp.inspect":obj({
+            "action":{"enum":["servers","tools"]},
+            "server":text(120),
+            "refresh":{"type":"boolean"},
+        },("action",)),
+        "mcp.call":obj({
+            "server":text(120),
+            "tool":text(160),
+            "arguments":{"type":"object","additionalProperties":True,"description":"Tool argument object matching mcp.inspect schema."},
+        },("server","tool")),
+        "wow.chat":obj({
+            "action":{"enum":["say","yell","emote","party","raid","guild","whisper","channel","general","do_emote"]},
+            "text":text(250),
+            "target":text(64,empty=True),
+        },("action","text")),
+        "wow.panel":obj({
+            "action":{"enum":["show","close"]},
+            "title":text(64,empty=True),
+            "summary":text(240,empty=True),
+            "options":array(obj({
+                "label":text(52),
+                "detail":text(100,empty=True),
+                "kind":{"enum":["waypoint","prompt","chat"]},
+                "tag":text(24,empty=True),
+                "query":text(200,empty=True),
+                "waypoint":obj({
+                    "ui_map_id":{"type":"integer","minimum":1},
+                    "uiMapId":{"type":"integer","minimum":1},
+                    "zone":text(120,empty=True),
+                    "x":{"type":"number","minimum":0,"maximum":100},
+                    "y":{"type":"number","minimum":0,"maximum":100},
+                    "label":text(80,empty=True),
+                    "query":text(200,empty=True),
+                }),
+                "prompt":text(300,empty=True),
+                "chat":obj({
+                    "channel":{"enum":["SAY","YELL","EMOTE","PARTY","RAID","GUILD","WHISPER","CHANNEL",
+                                       "say","yell","emote","party","raid","guild","whisper","channel"]},
+                    "target":text(64,empty=True),
+                    "text":text(240),
+                },("channel","text")),
+            },("label",)),4,1),
+        }),
+        "wow.state":obj({
+            "section":{"enum":["summary","character","stats","gear","talents","professions","quests","pet","bags","reputations","spells","alts","all"]},
+            "character":text(120,empty=True),
+        }),
+        "wow.waypoint":obj({
+            "action":{"enum":["set","clear"]},
+            "query":text(200),
+            "zone":text(120),
+            "ui_map_id":{"type":"integer","minimum":1},
+            "x":{"type":"number","minimum":0,"maximum":100},
+            "y":{"type":"number","minimum":0,"maximum":100},
+            "label":text(120,empty=True),
+            "mode":{"enum":["auto","clipboard"]},
+        }),
         "model.inspect":obj({"model_id":text(200)},("model_id",)),
         "model.source":obj({"model_id":text(200)},("model_id",)),
         "model.benchmark":obj({"model_id":text(200),"devices":array(text(100),8,1)},("model_id",)),

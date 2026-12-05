@@ -1,0 +1,8 @@
+<Bindings>
+  <Binding name="OBSIDIENCE_BRIDGE_PASTE" description="Open hidden Obsidience bridge paste receiver (default F12)." header="OBSIDIENCE" category="ADDONS">
+    if ObsidienceBridge and ObsidienceBridge.OpenPaste then ObsidienceBridge:OpenPaste() end
+  </Binding>
+  <Binding name="OBSIDIENCE_BRIDGE_COPY" description="Copy live Obsidience RP context (default ALT-F12)." category="ADDONS">
+    if ObsidienceBridge and ObsidienceBridge.OpenCopy then ObsidienceBridge:OpenCopy() end
+  </Binding>
+</Bindings>
