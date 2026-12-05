@@ -710,10 +710,13 @@ def _push_companion_activity(
     payload: dict[str, Any],
     *,
     trigger_key: str | None = None,
+    active_only: bool | None = None,
 ) -> dict[str, Any] | None:
-    """Push live thinking/subagent activity into SquanchOn ONLY when the Reader is open."""
-    if not isinstance(payload, dict) or not LIVE_INBOX.reader_open():
+    """Push live thinking/subagent activity into SquanchOn (Reader or active WoW HUD)."""
+    if not isinstance(payload, dict):
         return None
+    reader_open = LIVE_INBOX.reader_open()
+    require_active = (not reader_open) if active_only is None else bool(active_only)
     clean = _sanitize_activity_payload(payload)
     compact_json = json.dumps(clean, ensure_ascii=False, separators=(",", ":"))
     while len(compact_json) > _MAX_PANEL_JSON_CHARS and len(clean["steps"]) > 2:
@@ -729,7 +732,13 @@ def _push_companion_activity(
     auto_paste = cfg.get("waypoint_auto_paste", True) is not False
     key = (trigger_key or str(cfg.get("waypoint_trigger_key") or "F12")).strip() or "F12"
     wire = f"OBSCMD~ACTIVITY~{compact_json}~END"
-    delivery = deliver_payload(wire, auto_paste=auto_paste, trigger_key=key, press_enter=False)
+    delivery = deliver_payload(
+        wire,
+        auto_paste=auto_paste,
+        trigger_key=key,
+        press_enter=False,
+        active_only=require_active,
+    )
     return {"ok": True, "payload": wire, "activity": clean, **delivery}
 
 
@@ -2272,7 +2281,8 @@ class SquancherRuntime:
                     "steps": [dict(s) for s in activity_steps[:12]],
                 }
 
-            if LIVE_INBOX.reader_open():
+            stream_activity = LIVE_INBOX.reader_open() or (live_ctx is not None)
+            if stream_activity:
                 self._schedule_bg(
                     asyncio.to_thread(_push_companion_activity, _snapshot_activity("thinking"), trigger_key=trigger_key),
                     name="obsidience-wow-activity-start",
@@ -2280,11 +2290,12 @@ class SquancherRuntime:
 
             act_queue = activity.subscribe()
             matched_run_id: str | None = None
-            mid_pushed = False
+            mid_pushes = 0
+            last_mid_push_at = turn_started
             expected_graph = f"agent:{SQUANCHER_AGENT_REF}"
 
             async def _collect_activity() -> None:
-                nonlocal matched_run_id, mid_pushed
+                nonlocal matched_run_id, mid_pushes, last_mid_push_at
                 try:
                     while True:
                         ev = await act_queue.get()
@@ -2359,15 +2370,18 @@ class SquancherRuntime:
                         else:
                             continue
 
-                        if not mid_pushed and LIVE_INBOX.reader_open() and (time.monotonic() - turn_started) >= 0.25:
-                            mid_pushed = True
+                        now_mono = time.monotonic()
+                        if stream_activity and mid_pushes < 2 and (now_mono - last_mid_push_at) >= 0.35:
+                            mid_pushes += 1
+                            last_mid_push_at = now_mono
+                            phase_now = "tool" if active_skills else "thinking"
                             self._schedule_bg(
                                 asyncio.to_thread(
                                     _push_companion_activity,
-                                    _snapshot_activity("thinking"),
+                                    _snapshot_activity(phase_now),
                                     trigger_key=trigger_key,
                                 ),
-                                name="obsidience-wow-activity-mid",
+                                name=f"obsidience-wow-activity-mid-{mid_pushes}",
                             )
                 except asyncio.CancelledError:
                     return
@@ -2481,7 +2495,7 @@ class SquancherRuntime:
                     )
                 except Exception as exc:
                     log.debug("Squancher companion speech drawer sync failed: %s", exc)
-            elif LIVE_INBOX.reader_open():
+            elif stream_activity:
                 self._schedule_bg(
                     asyncio.to_thread(_push_companion_activity, final_activity, trigger_key=trigger_key),
                     name="obsidience-wow-activity-done",

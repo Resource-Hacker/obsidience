@@ -282,16 +282,23 @@ def deliver_payload(
     auto_paste: bool = True,
     trigger_key: str | None = None,
     press_enter: bool = False,
+    active_only: bool = False,
 ) -> dict[str, Any]:
     """Deliver a tagged Obsidience payload into the running WoW addon's hidden EditBox.
 
     When ``press_enter=True``, dispatches a real hardware Enter keypress right
     after Ctrl+V so Blizzard hardware-event-protected APIs (``SendChatMessage``
     for SAY/YELL, ``DoEmote``) execute cleanly inside ``OnEnterPressed``.
+    When ``active_only=True``, skips delivery if WoW is not already the focused
+    window so background live trace updates never steal desktop focus.
     """
     key = (trigger_key or str(wow_config().get("waypoint_trigger_key") or "F12")).strip() or "F12"
     env = graphical_env()
     wow_win, prev_addr = find_wow_window(env) if auto_paste else (None, None)
+
+    if active_only:
+        if not auto_paste or wow_win is None or str(prev_addr or "") != str(wow_win.get("address") or ""):
+            return {"delivery": "skipped_inactive", "reason": "wow_not_focused"}
 
     if not auto_paste or wow_win is None:
         subprocess.run(
