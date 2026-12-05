@@ -347,6 +347,7 @@ def _parse_allies_and_rivals(note: Any) -> list[dict[str, Any]]:
 
         people.append({
             "name": display_name,
+            "kind": "npc",
             "race": _infer_pattern(combined, _RACE_PATTERNS),
             "classFile": _infer_pattern(combined, _CLASS_PATTERNS),
             "guild": "",
@@ -411,6 +412,13 @@ def _merge_savedvars_people(base_people: list[dict[str, Any]]) -> list[dict[str,
                         existing[field] = str(val).strip()
                 if p.get("level") and not existing.get("level"):
                     existing["level"] = p["level"]
+                guid_val = str(p.get("guid") or "").strip()
+                if guid_val.startswith("Player-") or (
+                    isinstance(p.get("interactions"), (int, float))
+                    and p["interactions"] > 0
+                    and " " not in name
+                ):
+                    existing["kind"] = "player"
                 if p.get("interactions"):
                     existing["interactions"] = max(int(existing.get("interactions") or 0), int(p["interactions"]))
                 if p.get("lastSeen"):
@@ -427,8 +435,18 @@ def _merge_savedvars_people(base_people: list[dict[str, Any]]) -> list[dict[str,
                 if stance not in {"ally", "friendly", "neutral", "rival", "unknown"}:
                     stance = "unknown"
                 summary = str(p.get("summary") or p.get("note") or "").strip()[:320]
+                guid_val = str(p.get("guid") or "").strip()
+                p_kind = str(p.get("kind") or "").strip().lower()
+                if p_kind not in {"player", "npc"}:
+                    if guid_val.startswith("Player-"):
+                        p_kind = "player"
+                    elif (guid_val and not guid_val.startswith("Player-")) or (" " in name):
+                        p_kind = "npc"
+                    else:
+                        p_kind = "player"
                 item: dict[str, Any] = {
                     "name": name,
+                    "kind": p_kind,
                     "race": str(p.get("race") or "").strip(),
                     "classFile": str(p.get("classFile") or "").strip(),
                     "guild": str(p.get("guild") or "").strip(),
