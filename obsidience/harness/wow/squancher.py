@@ -774,6 +774,8 @@ def _build_companion_speech_payload(
     voice: str = "squancher",
     open_follow_up: bool = False,
     activity_payload: dict[str, Any] | None = None,
+    user_prompt: str = "",
+    turn_id: str = "",
 ) -> tuple[str, dict[str, Any]] | None:
     """Build sanitized ``OBSCMD~PANEL~SHOW~<json>~END`` payload for talking-head drawer sync."""
     clean_speech = _sanitize_panel_text(_strip_markdown_for_speech(spoken_text), _MAX_SPEECH_CHARS)
@@ -818,6 +820,13 @@ def _build_companion_speech_payload(
         payload_dict["openFollowUp"] = bool(open_follow_up)
         if segments:
             payload_dict["speechSegments"] = segments
+
+    clean_prompt = _sanitize_panel_text(user_prompt, 220) if user_prompt else ""
+    if clean_prompt:
+        payload_dict["userPrompt"] = clean_prompt
+    clean_turn_id = _sanitize_panel_text(turn_id, 64) if turn_id else ""
+    if clean_turn_id:
+        payload_dict["turnId"] = clean_turn_id
 
     if isinstance(activity_payload, dict):
         payload_dict["activity"] = _sanitize_activity_payload(activity_payload)
@@ -864,6 +873,8 @@ def _push_companion_speech(
     voice: str = "squancher",
     open_follow_up: bool = False,
     activity_payload: dict[str, Any] | None = None,
+    user_prompt: str = "",
+    turn_id: str = "",
 ) -> dict[str, Any] | None:
     """Sync Squancher's spoken reply and talking-head state into the in-game drawer."""
     built = _build_companion_speech_payload(
@@ -875,6 +886,8 @@ def _push_companion_speech(
         voice=voice,
         open_follow_up=open_follow_up,
         activity_payload=activity_payload,
+        user_prompt=user_prompt,
+        turn_id=turn_id,
     )
     if built is None:
         return None
@@ -2489,6 +2502,8 @@ class SquancherRuntime:
                         voice=orc_voice,
                         open_follow_up=want_follow_up,
                         activity_payload=final_activity,
+                        user_prompt=(cleaned if source != "proactive_chat" else ""),
+                        turn_id=turn_id,
                     )
                     spoke_in_game = (
                         use_in_wow_voice
@@ -2556,6 +2571,11 @@ class SquancherRuntime:
                     )
                 except Exception as exc:
                     log.debug("Squancher spoken reply failed: %s", exc)
+                    try:
+                        from .bridge import notify_companion_voice_state
+                        await asyncio.to_thread(notify_companion_voice_state, "idle", active_only=True)
+                    except Exception:
+                        pass
 
             receipt = {
                 "ok": ok,
