@@ -714,6 +714,91 @@ def _sanitize_display_markdown(text: str, max_len: int) -> str:
     return cleaned[:max_len]
 
 
+def _sanitize_catalog_payload(raw_catalog: Any) -> dict[str, Any] | None:
+    """Sanitize a structured AtlasLoot-style catalog payload for safe wire transport."""
+    if not isinstance(raw_catalog, dict):
+        return None
+    raw_items = raw_catalog.get("items")
+    if not isinstance(raw_items, list) or not raw_items:
+        return None
+
+    def _clean_wp(wp_raw: Any) -> dict[str, Any] | None:
+        if not isinstance(wp_raw, dict):
+            return None
+        um = wp_raw.get("uiMapId") or wp_raw.get("ui_map_id")
+        x = wp_raw.get("x")
+        y = wp_raw.get("y")
+        if um is None or x is None or y is None:
+            return None
+        try:
+            res: dict[str, Any] = {"uiMapId": int(um), "x": round(float(x), 1), "y": round(float(y), 1)}
+        except (TypeError, ValueError):
+            return None
+        z = _sanitize_panel_text(wp_raw.get("zone") or "", 48)
+        lbl = _sanitize_panel_text(wp_raw.get("label") or "", 48)
+        if z:
+            res["zone"] = z
+        if lbl:
+            res["label"] = lbl
+        return res
+
+    clean_items: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+    for row in raw_items[:18]:
+        if not isinstance(row, dict):
+            continue
+        try:
+            iid = int(row.get("id") or 0)
+        except (TypeError, ValueError):
+            continue
+        nm = _sanitize_panel_text(row.get("name") or "", 64)
+        if iid <= 0 or not nm or iid in seen_ids:
+            continue
+        seen_ids.add(iid)
+        try:
+            q = max(0, min(6, int(row.get("q") if row.get("q") is not None else row.get("quality", 1))))
+        except (TypeError, ValueError):
+            q = 1
+        entry: dict[str, Any] = {"id": iid, "name": nm, "q": q}
+        for key, maxl in (("slot", 24), ("type", 24), ("stats", 48), ("src", 68), ("grp", 32)):
+            val = _sanitize_panel_text(row.get(key) or "", maxl)
+            if val:
+                entry[key] = val
+        for num_k in ("ilvl", "rlvl"):
+            v = row.get(num_k)
+            if isinstance(v, int) and v > 0:
+                entry[num_k] = v
+        rate = row.get("rate")
+        if isinstance(rate, (int, float)) and rate > 0:
+            entry["rate"] = round(float(rate), 1)
+        if row.get("now") is True:
+            entry["now"] = True
+        wp = _clean_wp(row.get("wp"))
+        if wp:
+            entry["wp"] = wp
+        clean_items.append(entry)
+
+    if not clean_items:
+        return None
+
+    out: dict[str, Any] = {
+        "kind": _sanitize_panel_text(raw_catalog.get("kind") or "loot", 20).lower() or "loot",
+        "title": _sanitize_panel_text(raw_catalog.get("title") or "Loot Table", 64) or "Loot Table",
+        "subtitle": _sanitize_panel_text(raw_catalog.get("subtitle") or f"{len(clean_items)} items", 96),
+        "items": clean_items,
+    }
+    raw_groups = raw_catalog.get("groups")
+    if isinstance(raw_groups, list):
+        grps = [_sanitize_panel_text(g, 32) for g in raw_groups if isinstance(g, str) and g.strip()]
+        grps = [g for g in dict.fromkeys(grps) if g][:6]
+        if grps:
+            out["groups"] = grps
+    cat_wp = _clean_wp(raw_catalog.get("waypoint"))
+    if cat_wp:
+        out["waypoint"] = cat_wp
+    return out
+
+
 def _sanitize_turn_items(raw_items: Any) -> list[dict[str, Any]]:
     """Sanitize compact WoW item records for safe wire transport (no pipes/tildes)."""
     if not isinstance(raw_items, list):
@@ -842,6 +927,17 @@ def _humanize_activity_step(
         etype = str(det.get("entity_type") or inner.get("entity_type") or "").strip()
         eid = det.get("entity_id") or inner.get("entity_id") or det.get("id") or inner.get("id")
         ename = str(det.get("entity_name") or "").strip()
+
+        if mtool == "wowhead_loot_table":
+            title = "Loot Table"
+            qdisp = query or ename or "drops"
+            if err_txt:
+                desc = f"{qdisp} · {err_txt}"
+            elif count_val is not None:
+                desc = f"{qdisp} · {count_val} items"
+            else:
+                desc = f"{qdisp} · searching..." if is_running else qdisp
+            return ("search", title, desc, "Loot Table", f"mcp:loot:{qdisp.lower()}")
 
         if mtool == "wowhead_gear_upgrades":
             title = "Gear Upgrades"
@@ -985,6 +1081,7 @@ def _build_companion_speech_payload(
     user_prompt: str = "",
     turn_id: str = "",
     items: list[dict[str, Any]] | None = None,
+    catalog: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]] | None:
     """Build sanitized ``OBSCMD~PANEL~SHOW~<json>~END`` payload for talking-head drawer sync."""
     clean_speech = _sanitize_panel_text(_strip_markdown_for_speech(spoken_text), _MAX_SPEECH_CHARS)
@@ -1041,10 +1138,21 @@ def _build_companion_speech_payload(
     if clean_items:
         payload_dict["items"] = clean_items
 
+    clean_catalog = _sanitize_catalog_payload(catalog)
+    if clean_catalog:
+        payload_dict["catalog"] = clean_catalog
+        if auto_hide is None:
+            payload_dict["autoHide"] = False
+
     if isinstance(activity_payload, dict):
         payload_dict["activity"] = _sanitize_activity_payload(activity_payload)
 
     compact_json = json.dumps(payload_dict, ensure_ascii=False, separators=(",", ":"))
+    if len(compact_json) > _MAX_PANEL_JSON_CHARS and isinstance(payload_dict.get("catalog"), dict):
+        cat_items = payload_dict["catalog"].get("items")
+        while len(compact_json) > _MAX_PANEL_JSON_CHARS and isinstance(cat_items, list) and len(cat_items) > 4:
+            cat_items.pop()
+            compact_json = json.dumps(payload_dict, ensure_ascii=False, separators=(",", ":"))
     if len(compact_json) > _MAX_PANEL_JSON_CHARS and isinstance(payload_dict.get("activity"), dict):
         act = payload_dict["activity"]
         while len(compact_json) > _MAX_PANEL_JSON_CHARS and len(act.get("steps") or []) > 2:
@@ -1052,6 +1160,14 @@ def _build_companion_speech_payload(
             compact_json = json.dumps(payload_dict, ensure_ascii=False, separators=(",", ":"))
         if len(compact_json) > _MAX_PANEL_JSON_CHARS:
             payload_dict.pop("activity", None)
+            compact_json = json.dumps(payload_dict, ensure_ascii=False, separators=(",", ":"))
+    if len(compact_json) > _MAX_PANEL_JSON_CHARS and isinstance(payload_dict.get("catalog"), dict):
+        cat_items = payload_dict["catalog"].get("items")
+        while len(compact_json) > _MAX_PANEL_JSON_CHARS and isinstance(cat_items, list) and cat_items:
+            cat_items.pop()
+            compact_json = json.dumps(payload_dict, ensure_ascii=False, separators=(",", ":"))
+        if not cat_items:
+            payload_dict.pop("catalog", None)
             compact_json = json.dumps(payload_dict, ensure_ascii=False, separators=(",", ":"))
     if len(compact_json) > _MAX_PANEL_JSON_CHARS and isinstance(payload_dict.get("items"), list):
         while len(compact_json) > _MAX_PANEL_JSON_CHARS and payload_dict["items"]:
@@ -1095,6 +1211,7 @@ def _push_companion_speech(
     user_prompt: str = "",
     turn_id: str = "",
     items: list[dict[str, Any]] | None = None,
+    catalog: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Sync Squancher's spoken reply and talking-head state into the in-game drawer."""
     built = _build_companion_speech_payload(
@@ -1109,6 +1226,7 @@ def _push_companion_speech(
         user_prompt=user_prompt,
         turn_id=turn_id,
         items=items,
+        catalog=catalog,
     )
     if built is None:
         return None
@@ -2572,6 +2690,7 @@ class SquancherRuntime:
             op_step_index: dict[str, int] = {}
             sig_step_index: dict[str, int] = {"ctx:live": 0, "think:live": 1}
             turn_items: dict[int, dict[str, Any]] = {}
+            turn_catalog: dict[str, Any] | None = None
 
             def _record_ref(raw_ref: Any) -> None:
                 if not isinstance(raw_ref, str):
@@ -2687,7 +2806,7 @@ class SquancherRuntime:
             expected_graphs = {agent_short, f"agent:{SQUANCHER_AGENT_REF}"}
 
             async def _collect_activity() -> None:
-                nonlocal matched_run_id, mid_pushes, last_mid_push_at
+                nonlocal matched_run_id, mid_pushes, last_mid_push_at, turn_catalog
                 try:
                     while True:
                         ev = await act_queue.get()
@@ -2738,6 +2857,8 @@ class SquancherRuntime:
                                 _record_ref(r)
                             if isinstance(op_detail.get("items"), list):
                                 _record_turn_items(turn_items, op_detail["items"])
+                            if isinstance(op_detail.get("catalog"), dict) and op_detail["catalog"].get("items"):
+                                turn_catalog = op_detail["catalog"]
                             if op_kind == "context":
                                 continue
                             step_state = (
@@ -2890,8 +3011,12 @@ class SquancherRuntime:
             elif active_panel_for_speech and active_panel_for_speech.get("options"):
                 n_opts = len(active_panel_for_speech["options"])
                 outcome_title = "Choices Ready"
-                extra_links = f" · {len(turn_items_list)} item links" if turn_items_list else ""
+                extra_links = f" · {len(turn_catalog['items'])} catalog items" if turn_catalog else (f" · {len(turn_items_list)} item links" if turn_items_list else "")
                 outcome_detail = f"{n_opts} picks staged{extra_links}"
+                outcome_state = "done"
+            elif turn_catalog and turn_catalog.get("items"):
+                outcome_title = "Loot Table Ready"
+                outcome_detail = f"{len(turn_catalog['items'])} items · {turn_catalog.get('title') or 'Catalog'}"
                 outcome_state = "done"
             elif waypoint_pinned:
                 outcome_title = "Waypoint Pinned"
@@ -2941,7 +3066,7 @@ class SquancherRuntime:
                         active_panel_for_speech,
                         spoken_clean,
                         display_text=reply_text,
-                        auto_hide=(active_panel_for_speech is None),
+                        auto_hide=(active_panel_for_speech is None and turn_catalog is None),
                         trigger_key=trigger_key,
                         speak_in_game=use_in_wow_voice,
                         voice=orc_voice,
@@ -2955,6 +3080,7 @@ class SquancherRuntime:
                         ),
                         turn_id=turn_id,
                         items=turn_items_list or None,
+                        catalog=turn_catalog,
                     )
                     spoke_in_game = (
                         use_in_wow_voice

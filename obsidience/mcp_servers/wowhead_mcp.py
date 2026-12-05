@@ -156,6 +156,20 @@ TOOLS = [
             "required": ["slot", "level"],
         },
     },
+    {
+        "name": "wowhead_loot_table",
+        "description": "Fetch a structured AtlasLoot-style drop table or item catalog for any WoW mob, boss, dungeon, vendor, or profession recipe query (e.g. 'Razormane Quilboar', 'Ragefire Chasm', 'Taragaman the Hungerer', 'Grimtak'). Returns real WoW item IDs, quality, drop rates (%), slot/type, stats, boss/category groups, and map waypoint so the in-game AtlasLoot drawer opens automatically.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Mob/NPC name, boss name, dungeon name, vendor name, or profession query."},
+                "kind": {"type": "string", "enum": ["auto", "npc", "dungeon", "vendor", "recipe"], "description": "Lookup type (default 'auto')."},
+                "npc_id": {"type": "integer", "minimum": 1, "description": "Optional exact Wowhead NPC ID if already known."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 24, "description": "Max catalog items (default 16)."},
+            },
+            "required": ["query"],
+        },
+    },
 ]
 
 
@@ -954,6 +968,551 @@ async def _search_gear_upgrades(
     }
 
 
+_WOWHEAD_SLOT_NAMES: dict[int, str] = {
+    1: "Head", 2: "Neck", 3: "Shoulder", 4: "Shirt", 5: "Chest", 6: "Waist",
+    7: "Legs", 8: "Feet", 9: "Wrist", 10: "Hands", 11: "Finger", 12: "Trinket",
+    13: "One-Hand", 14: "Shield", 15: "Ranged", 16: "Back", 17: "Two-Hand",
+    18: "Bag", 19: "Tabard", 20: "Chest", 21: "Main Hand", 22: "Off Hand",
+    23: "Held Off-hand", 24: "Ammo", 25: "Thrown", 26: "Ranged", 28: "Relic",
+}
+
+_WOWHEAD_ARMOR_SUBCLASS: dict[int, str] = {
+    0: "Misc", 1: "Cloth", 2: "Leather", 3: "Mail", 4: "Plate", 6: "Shield",
+}
+
+_WOWHEAD_WEAPON_SUBCLASS: dict[int, str] = {
+    0: "Axe", 1: "2H Axe", 2: "Bow", 3: "Gun", 4: "Mace", 5: "2H Mace",
+    6: "Polearm", 7: "Sword", 8: "2H Sword", 10: "Staff", 13: "Fist",
+    15: "Dagger", 16: "Thrown", 18: "Crossbow", 19: "Wand", 20: "Fishing Pole",
+}
+
+_WOWHEAD_CLASS_LABEL: dict[int, str] = {
+    0: "Consumable", 1: "Container", 2: "Weapon", 4: "Armor",
+    6: "Ammo", 7: "Trade Goods", 9: "Recipe", 12: "Quest", 15: "Misc",
+}
+
+_STAT_LINE_RE = re.compile(r"\+(\d+)\s+(Agility|Stamina|Strength|Intellect|Spirit|Armor|Attack Power|Spell Power|Defense|Fire Resistance|Frost Resistance|Nature Resistance|Shadow Resistance|Arcane Resistance)\b", re.IGNORECASE)
+_DPS_RE = re.compile(r"\((\d+(?:\.\d+)?)\s+damage per second\)", re.IGNORECASE)
+_ILVL_RE = re.compile(r"Item Level\s*(?:<!--ilvl-->)?\s*(\d+)", re.IGNORECASE)
+_RLVL_RE = re.compile(r"Requires Level\s*(?:<!--rlvl-->)?\s*(\d+)", re.IGNORECASE)
+_ARMOR_RE = re.compile(r"<!--amr-->\s*(\d+)\s*Armor", re.IGNORECASE)
+_LISTVIEW_RE = re.compile(r"new Listview\(\{template:\s*'item',\s*id:\s*'([^']+)'.*?data:\s*(\[.*?\])\s*\}\);", re.S)
+
+
+def _compact_stat_summary(stats: dict[str, Any] | None, armor: int = 0) -> str:
+    parts: list[str] = []
+    if isinstance(stats, dict):
+        abbr = {
+            "agility": "Agi", "stamina": "Sta", "strength": "Str",
+            "intellect": "Int", "spirit": "Spi", "attack power": "AP",
+            "spell power": "SP", "extraarmor": "Armor", "armor": "Armor",
+        }
+        for k, v in stats.items():
+            if isinstance(v, (int, float)) and v:
+                short = abbr.get(str(k).strip().lower(), str(k).strip()[:10])
+                parts.append(f"+{int(v)} {short}")
+                if len(parts) >= 3:
+                    break
+    if not parts and armor and armor > 0:
+        parts.append(f"{int(armor)} Armor")
+    return ", ".join(parts)
+
+
+async def _hydrate_forever_tooltip_item(client: httpx.AsyncClient, item_id: int) -> dict[str, Any] | None:
+    """Fast tooltip hydration for WoW: Forever & Classic item IDs (name, quality, slot, type, stats)."""
+    for edition in ("forever", "classic"):
+        try:
+            resp = await client.get(
+                f"https://nether.wowhead.com/{edition}/tooltip/item/{int(item_id)}?locale=0",
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=8.0,
+            )
+            if resp.status_code != 200:
+                continue
+            data = resp.json()
+            if not isinstance(data, dict) or not data.get("name"):
+                continue
+            raw_html = str(data.get("tooltip") or "")
+            clean = _clean_html(raw_html)
+            ilvl_m = _ILVL_RE.search(raw_html) or _ILVL_RE.search(clean)
+            rlvl_m = _RLVL_RE.search(raw_html) or _RLVL_RE.search(clean)
+            armor_m = _ARMOR_RE.search(raw_html)
+            slot_m = re.search(r"<table[^>]*><tr><td>([^<]+)</td><th>(?:<!--[^>]+-->)*<span[^>]*>([^<]+)</span>", raw_html)
+            slot_s = _clean_html(slot_m.group(1)) if slot_m else ""
+            type_s = _clean_html(slot_m.group(2)) if slot_m else ""
+            stats_found: dict[str, int] = {}
+            for sm in _STAT_LINE_RE.finditer(clean):
+                stats_found[sm.group(2).title()] = int(sm.group(1))
+            armor_v = int(armor_m.group(1)) if armor_m else 0
+            stats_summary = _compact_stat_summary(stats_found, armor_v)
+            if not stats_summary:
+                dps_m = _DPS_RE.search(clean)
+                if dps_m:
+                    stats_summary = f"{dps_m.group(1)} DPS"
+            return {
+                "id": int(item_id),
+                "name": str(data.get("name") or "").strip(),
+                "quality": int(data.get("quality") if data.get("quality") is not None else 1),
+                "slot": slot_s,
+                "armor_type": type_s,
+                "item_level": int(ilvl_m.group(1)) if ilvl_m else 0,
+                "req_level": int(rlvl_m.group(1)) if rlvl_m else 0,
+                "armor": armor_v,
+                "stats_text": stats_summary,
+            }
+        except Exception:
+            continue
+    return None
+
+
+async def _fetch_dungeon_loot(client: httpx.AsyncClient, entry: dict[str, Any], limit: int) -> dict[str, Any] | None:
+    path = str(entry.get("path") or "").strip()
+    if not path:
+        return None
+    det = _extract_mcp_json(await _http_mcp_call(client, "https://azeroth.wiki/api/mcp", "get_entity", {"path": path}))
+    if not isinstance(det, dict) or not isinstance(det.get("data"), dict):
+        return None
+    data = det["data"]
+    d_name = str(data.get("name") or entry.get("name") or "Dungeon").strip()
+    lvl_range = str(data.get("levelRange") or "").strip("() ")
+    encounters = data.get("encounters") if isinstance(data.get("encounters"), list) else []
+
+    boss_item_pairs: list[tuple[str, int, float | None]] = []
+    seen_ids: set[int] = set()
+    boss_names: list[str] = []
+    for enc in encounters:
+        if not isinstance(enc, dict):
+            continue
+        bname = str(enc.get("name") or "Boss").strip()
+        if bname and bname not in boss_names:
+            boss_names.append(bname)
+        rates = enc.get("lootRates") if isinstance(enc.get("lootRates"), dict) else {}
+        for raw_iid in (enc.get("loot") or []):
+            try:
+                iid = int(raw_iid)
+            except (TypeError, ValueError):
+                continue
+            if iid <= 0 or iid in seen_ids:
+                continue
+            seen_ids.add(iid)
+            rate_v = rates.get(str(iid))
+            rate_f = round(float(rate_v), 1) if isinstance(rate_v, (int, float)) and rate_v > 0 else None
+            boss_item_pairs.append((bname, iid, rate_f))
+
+    # Balance across bosses so every boss shows up when limit < total drops
+    if len(boss_item_pairs) > limit and boss_names:
+        per_boss: dict[str, list[tuple[str, int, float | None]]] = {b: [] for b in boss_names}
+        for pair in boss_item_pairs:
+            per_boss.setdefault(pair[0], []).append(pair)
+        balanced: list[tuple[str, int, float | None]] = []
+        idx_pos = 0
+        while len(balanced) < limit:
+            added_any = False
+            for b in boss_names:
+                lst = per_boss.get(b) or []
+                if idx_pos < len(lst):
+                    balanced.append(lst[idx_pos])
+                    added_any = True
+                    if len(balanced) >= limit:
+                        break
+            if not added_any:
+                break
+            idx_pos += 1
+        selected = balanced
+    else:
+        selected = boss_item_pairs[:limit]
+
+    hydrated = await asyncio.gather(*(_hydrate_forever_tooltip_item(client, iid) for _, iid, _ in selected))
+    items: list[dict[str, Any]] = []
+    for (bname, iid, rate_f), meta in zip(selected, hydrated):
+        if not isinstance(meta, dict):
+            continue
+        row: dict[str, Any] = {
+            "id": iid,
+            "name": meta["name"],
+            "quality": meta["quality"],
+            "quality_name": _QUALITY_NAMES.get(meta["quality"], "Common"),
+            "slot": meta["slot"],
+            "armor_type": meta["armor_type"],
+            "item_level": meta["item_level"],
+            "req_level": meta["req_level"],
+            "stats_text": meta["stats_text"],
+            "source": bname,
+            "group": bname,
+        }
+        if rate_f is not None:
+            row["drop_rate"] = rate_f
+        items.append(row)
+
+    d_wp_tuple = _DUNGEON_WAYPOINTS.get(d_name.lower())
+    wp = None
+    if d_wp_tuple:
+        wp = {"uiMapId": d_wp_tuple[0], "zone": d_wp_tuple[1], "x": d_wp_tuple[2][0], "y": d_wp_tuple[2][1], "label": d_name}
+
+    sub_parts = []
+    if lvl_range:
+        sub_parts.append(f"Lv {lvl_range} Dungeon")
+    else:
+        sub_parts.append("Dungeon")
+    if boss_names:
+        sub_parts.append(f"{len(boss_names)} bosses")
+    sub_parts.append(f"{len(items)} drops")
+
+    return {
+        "catalog_kind": "dungeon",
+        "title": d_name,
+        "subtitle": " · ".join(sub_parts),
+        "groups": boss_names[:6],
+        **({"waypoint": wp} if wp else {}),
+        "count": len(items),
+        "items": items,
+    }
+
+
+async def _fetch_npc_loot(
+    client: httpx.AsyncClient,
+    *,
+    query: str,
+    npc_id: int | None = None,
+    prefer_vendor: bool = False,
+    limit: int = 16,
+) -> dict[str, Any]:
+    resolved_id = int(npc_id) if npc_id and int(npc_id) > 0 else None
+    resolved_name = query.strip()
+
+    if resolved_id is None:
+        # Resolve NPC ID via Wowhead Classic suggestions API (fast & unblocked)
+        try:
+            sug = await client.get(
+                "https://www.wowhead.com/classic/search/suggestions-template",
+                params={"q": resolved_name},
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=8.0,
+            )
+            if sug.status_code == 200:
+                sdata = sug.json()
+                results = sdata.get("results") if isinstance(sdata, dict) else []
+                qlow = resolved_name.lower()
+                npc_hits = [r for r in (results or []) if isinstance(r, dict) and r.get("type") == 1 and r.get("id")]
+                exact = next((r for r in npc_hits if str(r.get("name") or "").strip().lower() == qlow), None)
+                pick = exact or (npc_hits[0] if npc_hits else None)
+                if pick:
+                    resolved_id = int(pick["id"])
+                    resolved_name = str(pick.get("name") or resolved_name).strip()
+        except Exception:
+            pass
+
+    if resolved_id is None:
+        srch = await _search_entities(client, resolved_name, "npcs", "forever", 5)
+        for hit in srch.get("results") or []:
+            if isinstance(hit, dict) and hit.get("id"):
+                resolved_id = int(hit["id"])
+                resolved_name = str(hit.get("name") or resolved_name).strip()
+                break
+
+    if resolved_id is None:
+        return {
+            "catalog_kind": "loot",
+            "title": resolved_name,
+            "subtitle": "NPC not found",
+            "count": 0,
+            "items": [],
+            "error": f"Could not resolve NPC '{resolved_name}'",
+        }
+
+    # Fetch Wowhead Classic NPC page + Forever tooltip concurrently
+    npc_page_task = client.get(
+        f"https://www.wowhead.com/classic/npc={resolved_id}",
+        headers={"User-Agent": "Mozilla/5.0"},
+        timeout=12.0,
+    )
+    npc_tip_task = _fetch_tooltip(client, "npc", resolved_id, "forever")
+    page_resp, tip_res = await asyncio.gather(npc_page_task, npc_tip_task, return_exceptions=True)
+
+    npc_subtitle = ""
+    npc_wp: dict[str, Any] | None = None
+    if isinstance(tip_res, dict):
+        if tip_res.get("name"):
+            resolved_name = str(tip_res["name"]).strip()
+        tip_txt = str(tip_res.get("tooltip_text") or "")
+        # Extract level/type line from tooltip text
+        m_lvl = re.search(r"Level\s+[\d?\-–]+(?:\s*\([^)]+\))?(?:\s+[A-Za-z]+)?", tip_txt)
+        if m_lvl:
+            npc_subtitle = m_lvl.group(0).strip()
+        if isinstance(tip_res.get("map"), dict):
+            zname = str(tip_res["map"].get("zone_name") or "").strip()
+            if zname:
+                npc_subtitle = f"{npc_subtitle} · {zname}".strip(" ·")
+            pts = tip_res["map"].get("coords")
+            um = tip_res["map"].get("ui_map_id")
+            if isinstance(pts, list) and pts and um:
+                med = _median_coord([[float(p[0]), float(p[1])] for p in pts if isinstance(p, (list, tuple)) and len(p) >= 2])
+                if med:
+                    npc_wp = {"uiMapId": int(um), "zone": zname, "x": round(med[0], 1), "y": round(med[1], 1), "label": resolved_name}
+
+    listviews: dict[str, list[dict[str, Any]]] = {}
+    if isinstance(page_resp, httpx.Response) and page_resp.status_code == 200:
+        for m in _LISTVIEW_RE.finditer(page_resp.text):
+            lid = m.group(1)
+            if lid in {"drops", "sells", "skinning", "pickpocketing"}:
+                try:
+                    arr = json.loads(m.group(2))
+                    if isinstance(arr, list):
+                        listviews[lid] = [r for r in arr if isinstance(r, dict)]
+                except json.JSONDecodeError:
+                    continue
+
+    catalog_kind = "vendor" if (prefer_vendor and listviews.get("sells")) or (not listviews.get("drops") and listviews.get("sells")) else "loot"
+    raw_rows = listviews.get("sells" if catalog_kind == "vendor" else "drops") or []
+
+    parsed: list[tuple[float, dict[str, Any]]] = []
+    seen_item_ids: set[int] = set()
+    for row in raw_rows:
+        try:
+            iid = int(row.get("id") or 0)
+        except (TypeError, ValueError):
+            continue
+        name_s = str(row.get("name") or "").strip()
+        if iid <= 0 or not name_s or iid in seen_item_ids:
+            continue
+        # Skip Season-of-Discovery-only drops on Classic NPCs when standard Era/Dungeon mode data is absent
+        modes_obj = row.get("modes") if isinstance(row.get("modes"), dict) else None
+        if modes_obj and isinstance(modes_obj.get("mode"), list):
+            mode_list = modes_obj["mode"]
+            if mode_list and 0 not in mode_list and 1 not in mode_list:
+                continue
+        if 205000 <= iid <= 235000 and catalog_kind == "loot":
+            continue
+        seen_item_ids.add(iid)
+        quality = int(row.get("quality") if row.get("quality") is not None else 1)
+        classs = int(row.get("classs") if row.get("classs") is not None else 15)
+        subclass = int(row.get("subclass") if row.get("subclass") is not None else 0)
+        slot_id = int(row.get("slot") or 0)
+        slot_name = _WOWHEAD_SLOT_NAMES.get(slot_id, "")
+        if classs == 4:
+            type_name = _WOWHEAD_ARMOR_SUBCLASS.get(subclass, "Armor")
+        elif classs == 2:
+            type_name = _WOWHEAD_WEAPON_SUBCLASS.get(subclass, "Weapon")
+        else:
+            type_name = _WOWHEAD_CLASS_LABEL.get(classs, "Misc")
+
+        count_v = row.get("count")
+        outof_v = row.get("outof")
+        rate_f: float | None = None
+        if isinstance(count_v, (int, float)) and isinstance(outof_v, (int, float)) and outof_v > 0 and count_v > 0:
+            rate_f = round(min(100.0, max(0.05, 100.0 * float(count_v) / float(outof_v))), 1)
+            if rate_f == 0.0:
+                rate_f = 0.1
+
+        is_gear = classs in {2, 4} or slot_id > 0
+        is_quest = classs == 12
+        is_common_world = bool(row.get("commondrop"))
+        if catalog_kind == "vendor":
+            group = "Gear" if is_gear else ("Recipes" if classs == 9 else "Goods")
+        elif is_quest:
+            group = "Quest"
+        elif is_gear:
+            group = "Gear"
+        elif classs in {0, 1}:
+            group = "Consumables"
+        elif classs in {7, 9}:
+            group = "Trade & Recipes"
+        else:
+            group = "Junk & Misc"
+
+        # Skip ultra-rare (<0.3%) random world-drop clutter when better drops exist
+        is_notable = (
+            catalog_kind == "vendor"
+            or is_quest
+            or (rate_f is not None and rate_f >= 1.0)
+            or (not is_common_world and (rate_f is None or rate_f >= 0.4))
+            or (quality >= 3 and (rate_f is None or rate_f >= 0.4))
+        )
+
+        # Rank score: guaranteed/quest & high-rate notable drops first, gear boosted, grey trash downranked
+        score = 0.0
+        if is_notable:
+            score += 100.0
+        if is_quest:
+            score += 45.0
+        if is_gear and quality >= 2:
+            score += 28.0 + quality * 8.0
+        elif is_gear:
+            score += 8.0
+        if rate_f is not None:
+            score += min(60.0, rate_f * 0.9)
+            if rate_f >= 15.0 and quality >= 1:
+                score += 18.0
+        if quality == 0:
+            score -= 22.0
+        if is_common_world and rate_f is not None and rate_f < 0.8:
+            score -= 35.0
+
+        rec: dict[str, Any] = {
+            "id": iid,
+            "name": name_s,
+            "quality": quality,
+            "quality_name": _QUALITY_NAMES.get(quality, "Common"),
+            "slot": slot_name,
+            "armor_type": type_name,
+            "item_level": int(row.get("level") or 0),
+            "req_level": int(row.get("reqlevel") or 0),
+            "source": resolved_name,
+            "group": group,
+        }
+        if rate_f is not None:
+            rec["drop_rate"] = rate_f
+        parsed.append((score, rec))
+
+    # Also include skinning drops (if any, up to 3) so hunters/skinners see them!
+    if catalog_kind == "loot" and listviews.get("skinning"):
+        for srow in listviews["skinning"][:3]:
+            try:
+                iid = int(srow.get("id") or 0)
+            except (TypeError, ValueError):
+                continue
+            nm = str(srow.get("name") or "").strip()
+            if iid > 0 and nm and iid not in seen_item_ids:
+                seen_item_ids.add(iid)
+                cnt, outof = srow.get("count"), srow.get("outof")
+                rf = round(min(100.0, 100.0 * float(cnt) / float(outof)), 1) if cnt and outof else None
+                parsed.append((115.0, {
+                    "id": iid,
+                    "name": nm,
+                    "quality": int(srow.get("quality") or 1),
+                    "quality_name": _QUALITY_NAMES.get(int(srow.get("quality") or 1), "Common"),
+                    "slot": "",
+                    "armor_type": "Skinning",
+                    "item_level": int(srow.get("level") or 0),
+                    "req_level": 0,
+                    "source": f"Skinning: {resolved_name}",
+                    "group": "Skinning",
+                    **({"drop_rate": rf} if rf is not None else {}),
+                }))
+
+    parsed.sort(key=lambda pair: (pair[0], pair[1].get("drop_rate") or 0.0, pair[1].get("quality") or 0), reverse=True)
+    picked = [rec for _, rec in parsed[:limit]]
+
+    # Hydrate stats for top 6 gear drops in parallel so the AtlasLoot rows show live stats
+    gear_indices = [idx for idx, it in enumerate(picked) if it.get("slot") and it.get("quality", 0) >= 2][:6]
+    if gear_indices:
+        gear_tips = await asyncio.gather(*(_hydrate_forever_tooltip_item(client, picked[i]["id"]) for i in gear_indices))
+        for idx, meta in zip(gear_indices, gear_tips):
+            if isinstance(meta, dict):
+                if meta.get("stats_text"):
+                    picked[idx]["stats_text"] = meta["stats_text"]
+                if meta.get("req_level") and not picked[idx].get("req_level"):
+                    picked[idx]["req_level"] = meta["req_level"]
+
+    groups_seen: list[str] = []
+    for it in picked:
+        g = str(it.get("group") or "")
+        if g and g not in groups_seen:
+            groups_seen.append(g)
+
+    count_noun = "items sold" if catalog_kind == "vendor" else "drops"
+    full_sub = f"{npc_subtitle} · {len(picked)} {count_noun}".strip(" ·")
+    return {
+        "catalog_kind": catalog_kind,
+        "npc_id": resolved_id,
+        "title": resolved_name,
+        "subtitle": full_sub,
+        "groups": groups_seen[:5],
+        **({"waypoint": npc_wp} if npc_wp else {}),
+        "count": len(picked),
+        "items": picked,
+    }
+
+
+async def _fetch_loot_table(
+    client: httpx.AsyncClient,
+    *,
+    query: str,
+    kind: str = "auto",
+    npc_id: int | None = None,
+    limit: int = 16,
+) -> dict[str, Any]:
+    q = (query or "").strip()
+    if not q and not npc_id:
+        return {"error": "query is required", "count": 0, "items": []}
+    lim = max(1, min(24, int(limit or 16)))
+    k = (kind or "auto").strip().lower()
+
+    # 1. Dungeon check (explicit or auto-matched via azeroth.wiki dungeons)
+    if k in {"dungeon", "auto"} and q and not npc_id:
+        try:
+            ds = _extract_mcp_json(await _http_mcp_call(
+                client, "https://azeroth.wiki/api/mcp", "search", {"query": q, "kind": "dungeon", "limit": 4}
+            ))
+            entries = ds.get("entries") if isinstance(ds, dict) else []
+            qlow = q.lower()
+            match_entry = None
+            for ent in entries or []:
+                if not isinstance(ent, dict):
+                    continue
+                ename = str(ent.get("name") or "").strip().lower()
+                if k == "dungeon" or ename == qlow or qlow in ename or ename in qlow:
+                    match_entry = ent
+                    break
+            if match_entry:
+                res = await _fetch_dungeon_loot(client, match_entry, lim)
+                if res and res.get("count", 0) > 0:
+                    return res
+        except Exception:
+            pass
+
+    # 2. Recipe catalog check
+    if k == "recipe" and q:
+        try:
+            rs = _extract_mcp_json(await _http_mcp_call(
+                client, "https://azeroth.wiki/api/mcp", "search", {"query": q, "kind": "recipe", "limit": lim}
+            ))
+            entries = [e for e in (rs.get("entries") or []) if isinstance(e, dict) and e.get("path")][:min(lim, 12)] if isinstance(rs, dict) else []
+            dets = await asyncio.gather(*(
+                _http_mcp_call(client, "https://azeroth.wiki/api/mcp", "get_entity", {"path": e["path"]})
+                for e in entries
+            ))
+            items: list[dict[str, Any]] = []
+            groups: list[str] = []
+            for ent, raw_d in zip(entries, dets):
+                d = _extract_mcp_json(raw_d)
+                rec = d.get("data") if isinstance(d, dict) and isinstance(d.get("data"), dict) else {}
+                created = rec.get("creates") if isinstance(rec.get("creates"), dict) else {}
+                iid = created.get("id") or rec.get("itemId")
+                if not isinstance(iid, int) or iid <= 0:
+                    continue
+                prof = str((ent.get("facts") or [""])[0] or rec.get("profession") or "Crafted").strip()
+                skill_req = (ent.get("facts") or [None, None])[1] if len(ent.get("facts") or []) > 1 else None
+                if prof and prof not in groups:
+                    groups.append(prof)
+                items.append({
+                    "id": iid,
+                    "name": str(created.get("name") or ent.get("name") or "").strip(),
+                    "quality": int(created.get("quality") or 1),
+                    "quality_name": _QUALITY_NAMES.get(int(created.get("quality") or 1), "Common"),
+                    "slot": "",
+                    "armor_type": prof,
+                    "item_level": 0,
+                    "req_level": int(skill_req) if isinstance(skill_req, int) else 0,
+                    "source": f"{prof} ({skill_req})" if skill_req else prof,
+                    "group": prof,
+                })
+            if items:
+                return {
+                    "catalog_kind": "recipe",
+                    "title": f"{q.title()} Recipes",
+                    "subtitle": f"{len(items)} craftable items",
+                    "groups": groups[:5],
+                    "count": len(items),
+                    "items": items,
+                }
+        except Exception:
+            pass
+
+    # 3. NPC / Mob / Boss / Vendor drop table
+    return await _fetch_npc_loot(client, query=q, npc_id=npc_id, prefer_vendor=(k == "vendor"), limit=lim)
+
+
 async def handle_call(client: httpx.AsyncClient, name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "wowhead_search":
         return await _search_entities(
@@ -983,6 +1542,14 @@ async def handle_call(client: httpx.AsyncClient, name: str, args: dict[str, Any]
             armor_type=str(args.get("armor_type") or ""),
             faction=str(args.get("faction") or "horde"),
             limit=int(args.get("limit") or 5),
+        )
+    if name == "wowhead_loot_table":
+        return await _fetch_loot_table(
+            client,
+            query=str(args.get("query") or ""),
+            kind=str(args.get("kind") or "auto"),
+            npc_id=int(args["npc_id"]) if args.get("npc_id") else None,
+            limit=int(args.get("limit") or 16),
         )
     raise ValueError(f"Unknown tool: {name}")
 

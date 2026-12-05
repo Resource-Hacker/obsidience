@@ -141,6 +141,147 @@ def _extract_compact_items(payload: object, *, recommended_default: bool = False
     return out
 
 
+def _compact_stats_str(raw_stats: object, armor: object = None, stats_text: object = None) -> str:
+    if isinstance(stats_text, str) and stats_text.strip():
+        return stats_text.strip()[:48]
+    parts: list[str] = []
+    if isinstance(raw_stats, dict):
+        abbr = {
+            "agility": "Agi", "stamina": "Sta", "strength": "Str",
+            "intellect": "Int", "spirit": "Spi", "attack power": "AP",
+            "spell power": "SP", "extraarmor": "Armor", "armor": "Armor",
+        }
+        for k, v in raw_stats.items():
+            if isinstance(v, (int, float)) and v:
+                parts.append(f"+{int(v)} {abbr.get(str(k).strip().lower(), str(k).strip()[:8])}")
+                if len(parts) >= 3:
+                    break
+    if not parts and isinstance(armor, (int, float)) and armor > 0:
+        parts.append(f"{int(armor)} Armor")
+    return ", ".join(parts)[:48]
+
+
+def _compact_wp(raw_wp: object) -> dict | None:
+    if not isinstance(raw_wp, dict):
+        return None
+    um = raw_wp.get("uiMapId") or raw_wp.get("ui_map_id")
+    x = raw_wp.get("x")
+    y = raw_wp.get("y")
+    if um is None or x is None or y is None:
+        return None
+    try:
+        out: dict = {"uiMapId": int(um), "x": round(float(x), 1), "y": round(float(y), 1)}
+    except (TypeError, ValueError):
+        return None
+    if raw_wp.get("zone"):
+        out["zone"] = str(raw_wp["zone"]).strip()[:48]
+    if raw_wp.get("label"):
+        out["label"] = str(raw_wp["label"]).strip()[:48]
+    return out
+
+
+def _extract_compact_catalog(payload: object, tool_name: str) -> dict | None:
+    """Extract a rich AtlasLoot-style catalog dict from wowhead_loot_table or wowhead_gear_upgrades."""
+    if not isinstance(payload, dict):
+        return None
+    raw_items = payload.get("items")
+    if not isinstance(raw_items, list) or not raw_items:
+        return None
+
+    is_loot = tool_name == "wowhead_loot_table" or bool(payload.get("catalog_kind"))
+    is_upgrades = tool_name == "wowhead_gear_upgrades" or (bool(payload.get("slot")) and payload.get("level") is not None)
+    if not is_loot and not is_upgrades:
+        return None
+
+    items_out: list[dict] = []
+    seen_ids: set[int] = set()
+    groups_seen: list[str] = []
+
+    for row in raw_items[:18]:
+        if not isinstance(row, dict):
+            continue
+        try:
+            iid = int(row.get("id") or row.get("item_id") or 0)
+        except (TypeError, ValueError):
+            continue
+        name_s = str(row.get("name") or "").strip()
+        if iid <= 0 or not name_s or iid in seen_ids:
+            continue
+        seen_ids.add(iid)
+        q = _coerce_item_quality(row.get("quality"))
+        entry: dict = {"id": iid, "name": name_s[:64], "q": q}
+        slot_s = str(row.get("slot") or "").strip()
+        type_s = str(row.get("armor_type") or "").strip()
+        if slot_s:
+            entry["slot"] = slot_s[:24]
+        if type_s:
+            entry["type"] = type_s[:24]
+        if isinstance(row.get("item_level"), int) and row["item_level"] > 0:
+            entry["ilvl"] = row["item_level"]
+        if isinstance(row.get("req_level"), int) and row["req_level"] > 0:
+            entry["rlvl"] = row["req_level"]
+        if isinstance(row.get("drop_rate"), (int, float)) and row["drop_rate"] > 0:
+            entry["rate"] = round(float(row["drop_rate"]), 1)
+        if row.get("equippable_now") is True:
+            entry["now"] = True
+        stats_s = _compact_stats_str(row.get("stats"), row.get("armor"), row.get("stats_text"))
+        if stats_s:
+            entry["stats"] = stats_s
+        src_s = str(row.get("how_to_get") or row.get("source") or "").strip()
+        if src_s:
+            entry["src"] = src_s[:68]
+        grp_s = str(row.get("group") or ("Equip Now" if row.get("equippable_now") else ("Near Upgrade" if is_upgrades else ""))).strip()
+        if grp_s:
+            entry["grp"] = grp_s[:32]
+            if grp_s not in groups_seen:
+                groups_seen.append(grp_s)
+        item_wp = _compact_wp(row.get("waypoint"))
+        if item_wp:
+            entry["wp"] = item_wp
+        items_out.append(entry)
+
+    if not items_out:
+        return None
+
+    if is_loot:
+        ckind = str(payload.get("catalog_kind") or "loot").strip().lower()[:20]
+        title = str(payload.get("title") or "Loot Table").strip()[:64]
+        subtitle = str(payload.get("subtitle") or f"{len(items_out)} items").strip()[:96]
+        raw_groups = payload.get("groups") if isinstance(payload.get("groups"), list) else groups_seen
+        groups = [str(g).strip()[:32] for g in raw_groups if isinstance(g, str) and g.strip()][:6]
+        cat_wp = _compact_wp(payload.get("waypoint"))
+    else:
+        ckind = "upgrades"
+        slot_lbl = str(payload.get("slot") or "Gear").strip().title()
+        lvl = payload.get("level")
+        cls_lbl = str(payload.get("class_name") or "").strip().title()
+        arm_list = [str(a).title() for a in (payload.get("armor_types") or []) if isinstance(a, str) and a.strip()]
+        title = f"{slot_lbl} Upgrades"
+        sub_parts = []
+        if lvl:
+            sub_parts.append(f"Lv {lvl}")
+        if cls_lbl:
+            sub_parts.append(cls_lbl)
+        if arm_list:
+            sub_parts.append("/".join(arm_list[:2]))
+        sub_parts.append(f"{len(items_out)} picks")
+        subtitle = " · ".join(sub_parts)[:96]
+        groups = groups_seen[:4]
+        cat_wp = next((it["wp"] for it in items_out if it.get("wp")), None)
+
+    out: dict = {
+        "kind": ckind,
+        "title": title,
+        "subtitle": subtitle,
+        "items": items_out,
+    }
+    if groups:
+        out["groups"] = groups
+    if cat_wp:
+        out["waypoint"] = cat_wp
+    return out
+
+
 def _tool_activity_detail(name: str, public_args: dict, result: object = None) -> dict | None:
     """Build small public request/result metadata for live Action Trace operations."""
     try:
@@ -220,6 +361,9 @@ def _tool_activity_detail(name: str, public_args: dict, result: object = None) -
                     items = _extract_compact_items(inner_payload, recommended_default=(tool == "wowhead_gear_upgrades"))
                     if items:
                         detail["items"] = items
+                    catalog = _extract_compact_catalog(inner_payload, tool)
+                    if catalog:
+                        detail["catalog"] = catalog
         elif name == "wow.state":
             sec = str(args.get("section") or "summary").strip()
             detail["section"] = sec[:40]
