@@ -2230,11 +2230,19 @@ class SquancherRuntime:
             if isinstance(live_ctx, dict) and isinstance(live_ctx.get("target"), dict) and live_ctx["target"].get("name"):
                 context_detail = f"{context_detail} | Target: {live_ctx['target']['name']}".strip(" |")
 
+            is_proactive_turn = (
+                str(source or "").lower().startswith("proactive")
+                or cleaned.lstrip().lower().startswith("[proactive")
+            )
+            activity_source = (
+                source if str(source or "").lower().startswith("proactive")
+                else ("proactive" if is_proactive_turn else source)
+            )
             activity_steps: list[dict[str, Any]] = [
                 {
                     "n": 1,
                     "kind": "turn",
-                    "title": "Proactive Event" if source == "proactive_chat" else "Owner Cue",
+                    "title": "Proactive Event" if is_proactive_turn else "Owner Cue",
                     "detail": _sanitize_panel_text(cleaned, 120),
                     "state": "done",
                     "ms": 0,
@@ -2278,7 +2286,7 @@ class SquancherRuntime:
                     "status": phase,
                     "phase": phase,
                     "turnId": turn_id,
-                    "source": source,
+                    "source": activity_source,
                     "prompt": cleaned[:200],
                     "reply": reply_preview[:280],
                     "latencyMs": int(round((time.monotonic() - turn_started) * 1000)),
@@ -2299,7 +2307,11 @@ class SquancherRuntime:
             matched_run_id: str | None = None
             mid_pushes = 0
             last_mid_push_at = turn_started
-            expected_graph = f"agent:{SQUANCHER_AGENT_REF}"
+            # executor._agent_graph_id returns "Squancher" (second path segment),
+            # not "agent:Agents/Squancher/Squancher"; accept both forms so live
+            # Thinking Packet / memory / tool operations populate the Action Trace.
+            agent_short = SQUANCHER_AGENT_REF.split("/")[1] if SQUANCHER_AGENT_REF.startswith("Agents/") else SQUANCHER_AGENT_REF
+            expected_graphs = {agent_short, f"agent:{SQUANCHER_AGENT_REF}"}
 
             async def _collect_activity() -> None:
                 nonlocal matched_run_id, mid_pushes, last_mid_push_at
@@ -2312,7 +2324,7 @@ class SquancherRuntime:
                         ev_phase = str(ev.get("phase") or "")
                         if ev_phase == "query_started":
                             if ev.get("turn_id") == turn_id or (
-                                matched_run_id is None and ev.get("graph_id") == expected_graph
+                                matched_run_id is None and ev.get("graph_id") in expected_graphs
                             ):
                                 matched_run_id = str(ev.get("run_id") or "") or matched_run_id
                             continue
@@ -2321,7 +2333,7 @@ class SquancherRuntime:
                             ev_run = str(ev.get("run_id") or "")
                             if matched_run_id and ev_run and ev_run != matched_run_id:
                                 continue
-                            if not matched_run_id and ev.get("graph_id") != expected_graph:
+                            if not matched_run_id and ev.get("graph_id") not in expected_graphs:
                                 continue
                             refs = [r for r in (ev.get("refs") or []) if isinstance(r, str)]
                             for r in refs:
@@ -2341,7 +2353,7 @@ class SquancherRuntime:
                             op_run = str(op.get("run_id") or "")
                             if matched_run_id and op_run and op_run != matched_run_id:
                                 continue
-                            if not matched_run_id and op.get("graph_id") != expected_graph:
+                            if not matched_run_id and op.get("graph_id") not in expected_graphs:
                                 continue
                             op_kind = str(op.get("kind") or "tool")
                             op_label = str(op.get("label") or op_kind)
@@ -2459,8 +2471,9 @@ class SquancherRuntime:
                         })
             if len(activity_steps) >= 3 and activity_steps[2].get("kind") == "think":
                 activity_steps[2]["state"] = "done" if ok else "error"
+                fail_detail = error_msg or reply_text or "failed"
                 activity_steps[2]["detail"] = (
-                    f"{len(active_refs)} refs, {len(active_skills)} skills" if ok else (error_msg[:80] or "failed")
+                    f"{len(active_refs)} refs, {len(active_skills)} skills" if ok else _sanitize_panel_text(fail_detail, 100)
                 )
                 activity_steps[2]["ms"] = total_ms
 
@@ -2477,7 +2490,8 @@ class SquancherRuntime:
             will_speak = realtime_runtime is not None and source == "voice" and reply_eligible and bool(spoken_clean)
             want_follow_up = will_speak and (panel_shown or "?" in spoken_clean) and not LIVE_INBOX.in_combat()
             use_in_wow_voice = will_speak and LIVE_INBOX.native_voice_ready()
-            final_activity = _snapshot_activity("speaking" if will_speak else "idle", reply_preview=reply_text)
+            final_phase = "speaking" if will_speak else ("error" if not ok else "completed")
+            final_activity = _snapshot_activity(final_phase, reply_preview=reply_text or error_msg)
             spoke_in_game = False
             speech_delivery: dict[str, Any] | None = None
             if reply_eligible and spoken_clean and (will_speak or panel_shown or live_ctx is not None):
@@ -2510,10 +2524,12 @@ class SquancherRuntime:
                 except Exception as exc:
                     log.debug("Squancher companion speech drawer sync failed: %s", exc)
             elif stream_activity:
-                self._schedule_bg(
-                    asyncio.to_thread(_push_companion_activity, final_activity, trigger_key=trigger_key),
-                    name="obsidience-wow-activity-done",
-                )
+                # Await final activity delivery before returning to realtime runtime so
+                # the voice turn's trace (completed or error) lands ahead of idle/answered.
+                try:
+                    await asyncio.to_thread(_push_companion_activity, final_activity, trigger_key=trigger_key)
+                except Exception as exc:
+                    log.debug("Squancher final activity sync failed: %s", exc)
 
             # Background memory retention, KV-window anchor rebasing, and Reader feed sync.
             if ok and (sent_actions or reply_text):

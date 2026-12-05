@@ -96,7 +96,7 @@ def wow_install_dir() -> Path:
         wow_upd = upd.get("world_of_warcraft")
         if isinstance(wow_upd, dict) and wow_upd.get("install_dir"):
             return Path(str(wow_upd["install_dir"])) / "_forever_"
-    return Path.home() / "Games" / "World of Warcraft" / "_forever_"
+    return Path("/mnt/wow-drive/World of Warcraft/_forever_")
 
 
 def wow_account_name() -> str:
@@ -476,41 +476,44 @@ def trigger_wow_keybind(chord: str, *, active_only: bool = False) -> dict[str, A
         if wow_win is None:
             return {"ok": False, "reason": "wow_not_running"}
 
-    wait_s = 0.12 if active_only else 0.35
-    deadline = time.monotonic() + wait_s
-    while modifiers_held() and time.monotonic() < deadline:
-        time.sleep(0.008)
-    mods_still_held = modifiers_held()
-
     addr = str(wow_win["address"])
     switched_focus = False
     input_backend = "hyprland"
-    try:
-        if prev_addr and prev_addr != addr:
-            focus_window(env, addr)
-            switched_focus = True
-            time.sleep(0.060)
+    # Share _PASTE_LOCK with deliver_payload so CTRL-SHIFT-F8..F11 voice-state
+    # chords never collide mid-keystroke with F12 + Ctrl+V OBSCMD~ACTIVITY pastes.
+    with _PASTE_LOCK:
+        wait_s = 0.12 if active_only else 0.35
+        deadline = time.monotonic() + wait_s
+        while modifiers_held() and time.monotonic() < deadline:
+            time.sleep(0.008)
+        mods_still_held = modifiers_held()
 
-        ysock = ydotool_socket(env)
-        already_active = active_only or (active_window_address(env) == addr)
-        if ysock and not mods_still_held and already_active:
-            input_backend = "ydotool"
-            events = (
-                [f"{c}:1" for c in mod_codes]
-                + [f"{key_code}:1", f"{key_code}:0"]
-                + [f"{c}:0" for c in reversed(mod_codes)]
-            )
-            send_ydotool_keys(env, ysock, *events, delay_ms=2 if active_only else 10)
-        else:
-            hypr_mods = " ".join(mod_names)
-            send_hypr_key(env, addr, base_key, mods=hypr_mods)
-    finally:
-        if switched_focus and prev_addr:
-            try:
-                time.sleep(0.030)
-                focus_window(env, prev_addr)
-            except Exception:
-                pass
+        try:
+            if prev_addr and prev_addr != addr:
+                focus_window(env, addr)
+                switched_focus = True
+                time.sleep(0.060)
+
+            ysock = ydotool_socket(env)
+            already_active = active_only or (active_window_address(env) == addr)
+            if ysock and not mods_still_held and already_active:
+                input_backend = "ydotool"
+                events = (
+                    [f"{c}:1" for c in mod_codes]
+                    + [f"{key_code}:1", f"{key_code}:0"]
+                    + [f"{c}:0" for c in reversed(mod_codes)]
+                )
+                send_ydotool_keys(env, ysock, *events, delay_ms=2 if active_only else 10)
+            else:
+                hypr_mods = " ".join(mod_names)
+                send_hypr_key(env, addr, base_key, mods=hypr_mods)
+        finally:
+            if switched_focus and prev_addr:
+                try:
+                    time.sleep(0.030)
+                    focus_window(env, prev_addr)
+                except Exception:
+                    pass
 
     return {
         "ok": True,
