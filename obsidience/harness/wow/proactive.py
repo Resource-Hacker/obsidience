@@ -549,6 +549,13 @@ def _format_opportunity_blurb(opp: dict[str, Any]) -> str:
         bits.append("Professions: " + ", ".join(opp["professions"][:4]))
     if opp.get("gold"):
         bits.append(f"Coin: {opp['gold']}")
+    try:
+        from .darwin_strategy import load_strategy_brief
+        strat = load_strategy_brief(max_chars=950)
+        if strat.get("found") and strat.get("text"):
+            bits.append("Researched Strategy Plan:\n" + str(strat["text"]))
+    except Exception:
+        pass
     return "\n".join(bits)
 
 
@@ -667,6 +674,15 @@ class SquancherProactiveEngine:
         LIVE_INBOX.set_state_callback(self.on_state)
         LIVE_INBOX.set_game_event_callback(self.on_game_event)
         LIVE_INBOX.add_chat_callback(self.on_chat)
+        # Ensure Darwin has a fresh strategy plan ready when none exists yet (non-blocking).
+        def _kick_missing_strategy() -> None:
+            try:
+                from .darwin_strategy import load_strategy_brief, maybe_schedule_strategy_research
+                if not load_strategy_brief(max_chars=64).get("found"):
+                    maybe_schedule_strategy_research(reason="missing")
+            except Exception:
+                pass
+        target_loop.call_soon(lambda: asyncio.create_task(asyncio.to_thread(_kick_missing_strategy), name="obsidience-wow-darwin-startup"))
 
     async def close_lifecycle(self) -> None:
         LIVE_INBOX.set_state_callback(None)
@@ -697,6 +713,21 @@ class SquancherProactiveEngine:
     # ------------------------------------------------------------------
     # Thread-safe scheduling helpers
     # ------------------------------------------------------------------
+
+    def _schedule_darwin_strategy(self, reason: str) -> None:
+        """Schedule a non-blocking Darwin strategy refresh check off the state-callback thread."""
+        def _dispatch() -> None:
+            loop = self._loop
+            if loop is None or loop.is_closed():
+                return
+            def _run_bg() -> None:
+                try:
+                    from .darwin_strategy import maybe_schedule_strategy_research
+                    maybe_schedule_strategy_research(reason=reason)
+                except Exception:
+                    pass
+            loop.create_task(asyncio.to_thread(_run_bg), name=f"obsidience-wow-darwin-{reason}")
+        self._run_on_loop(_dispatch)
 
     def _run_on_loop(self, fn: Any, *args: Any) -> None:
         loop = self._loop
@@ -1006,6 +1037,7 @@ class SquancherProactiveEngine:
                         milestone_key=f"level:{level}",
                         detail={"level": level, "zone": zone or self._zone},
                     ))
+                    self._schedule_darwin_strategy("level_up")
                 self._level = level
 
             if zone and zone != self._zone:
@@ -1022,6 +1054,7 @@ class SquancherProactiveEngine:
                     milestone_key=f"zone:{zone.lower()}",
                     detail={"zone": zone, "subzone": subzone, "prev_zone": prev_zone},
                 ))
+                self._schedule_darwin_strategy("zone_change")
             elif subzone and subzone != self._subzone:
                 prev_sub = self._subzone
                 dwell = now - self._subzone_since
@@ -1129,6 +1162,8 @@ class SquancherProactiveEngine:
                 detail={"questId": qid, "zone": zone},
             )
 
+        if ev_name in {"level_up", "quest_turned_in"}:
+            self._schedule_darwin_strategy(ev_name)
         if impulse is not None:
             self._submit_impulse(impulse)
 
@@ -1670,14 +1705,12 @@ class SquancherProactiveEngine:
             return (
                 f"[Proactive Initiative — {impulse.event}]\n"
                 f"{impulse.summary}{context_block}\n"
-                "Take the initiative in character as Squancher thinking aloud to yourself (NEVER call anyone 'boss', 'chief', or 'player')! "
-                "Check real state or look up a real "
-                "level-appropriate gear upgrade, dungeon, hunter trainer, or next quest objective via "
-                "wow.state / everloot / wowhead if helpful (never invent coords and never break character "
-                "to mention tools or databases). Let your hidden tactical/gear-math genius steer the picks, "
-                "then play it off behind sassy, gruff, overly confident Florida-Man Orc bravado. Pop up wow.panel with 2-3 crisp choices (preferring "
-                "kind:'waypoint' with verified coords where applicable), set wow.waypoint for your #1 pick "
-                "if appropriate, and weigh the options aloud in 1-2 punchy self-talk Orc sentences."
+                "Take the initiative in character as Squancher thinking aloud to yourself (NEVER call anyone 'boss', 'chief', or 'player', "
+                "and do NOT tack 'Squanchy' onto every line — keep 'right Squanchy?' rare)! "
+                "Ground your pitch in the Researched Strategy Plan above (or check real state / wowhead_gear_upgrades / wowhead_loot_table / wow.state "
+                "when needed; never invent coords and never mention Darwin, tools, or databases). Pick FRESH concrete moves instead of repeating the same old options. "
+                "Call wow.panel (NEVER mcp.call!) with 2-3 crisp choices (preferring kind:'waypoint' with verified coords), set wow.waypoint for your #1 pick "
+                "if appropriate, and weigh the options aloud in 1-2 punchy spoken sentences with ZERO numbered lists in your speech."
                 f"{desk_guild_line} Do NOT call wow.chat."
             )
         thread_text = str(impulse.detail.get("thread_text") or "").strip("\r\n") if impulse.allow_chat_reply else ""
@@ -1687,12 +1720,12 @@ class SquancherProactiveEngine:
             and impulse.event in {"close_call", "loot_upgrade", "player_resurrected", "level_up", "zone_enter"}
         )
         squanchy_rule = (
-            "Talk aloud to yourself or mutter dry commentary to Squanchy (NEVER call anyone 'boss' or 'chief'; "
+            "Talk aloud to yourself naturally (NEVER call anyone 'boss' or 'chief', and only drop an occasional 'right Squanchy?' ~1 in 4-5 turns, never every time; "
             "tactical commands to Squanchy stay non-verbal grunts/whistles/hand-motions) — or, on a truly vivid "
             "in-world moment, optionally drop a quick in-character mutter in /say via wow.chat (action='say' only; never /1 or public zone channels)."
             if lively_say_ok
             else (
-                "Talk aloud to yourself or mutter dry commentary to Squanchy (NEVER call anyone 'boss' or 'chief'; "
+                "Talk aloud to yourself naturally (NEVER call anyone 'boss' or 'chief', and only drop an occasional 'right Squanchy?' ~1 in 4-5 turns, never every time; "
                 "tactical commands to Squanchy stay non-verbal). Do NOT call wow.chat."
             )
         )

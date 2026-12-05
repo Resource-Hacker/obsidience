@@ -9,6 +9,7 @@ from fastapi import APIRouter, Body, Query
 from ....wow.bridge import pull_live_context
 from ....wow.chat_memory import ingest_chat_entries
 from ....wow.chat_tts import WOW_CHAT_TTS
+from ....wow.darwin_strategy import maybe_schedule_strategy_research, strategy_status
 from ....wow.knowledge_sync import sync_status, sync_wow_knowledge
 from ....wow.live_inbox import LIVE_INBOX
 from ....wow.proactive import SQUANCHER_PROACTIVE
@@ -82,6 +83,18 @@ async def get_squancher_status() -> dict:
 @router.get("/proactive/status")
 async def get_wow_proactive_status() -> dict:
     return SQUANCHER_PROACTIVE.status()
+
+
+@router.get("/strategy")
+async def get_wow_strategy_status() -> dict:
+    return await asyncio.to_thread(strategy_status)
+
+
+@router.post("/strategy/refresh")
+async def trigger_wow_strategy_refresh(payload: dict = Body(default={})) -> dict:
+    reason = str((payload or {}).get("reason") or "api_manual").strip() or "api_manual"
+    force = bool((payload or {}).get("force", True))
+    return await asyncio.to_thread(maybe_schedule_strategy_research, reason=reason, force=force)
 
 
 @router.post("/proactive/control")

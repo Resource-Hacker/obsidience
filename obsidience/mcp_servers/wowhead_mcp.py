@@ -885,17 +885,26 @@ async def _search_gear_upgrades(
         ))
         for qp, raw_q in zip(q_list, q_dets):
             qd = _extract_mcp_json(raw_q)
-            qrec = qd.get("data") if isinstance(qd, dict) and isinstance(qd.get("data"), dict) else {}
-            if isinstance(qrec, dict):
-                qfac = str(qrec.get("faction") or "").strip().lower()
-                locs = qrec.get("locations") if isinstance(qrec.get("locations"), list) else []
-                loc0 = locs[0] if locs and isinstance(locs[0], dict) else {}
-                quest_meta[qp] = {
-                    "faction": qfac,
-                    "zoneName": loc0.get("zoneName") or qrec.get("zoneName") or "",
-                    "uiMapId": loc0.get("uiMapId") or qrec.get("uiMapId"),
-                    "coordinates": loc0.get("coordinates") or qrec.get("coordinates"),
-                }
+            qdata = qd.get("data") if isinstance(qd, dict) else None
+            if isinstance(qdata, list) and qdata and isinstance(qdata[0], dict):
+                qrec = qdata[0]
+            elif isinstance(qdata, dict):
+                qrec = qdata
+            else:
+                qrec = {}
+            qfacts = qd.get("facts") if isinstance(qd, dict) and isinstance(qd.get("facts"), list) else []
+            qfac = str(qrec.get("faction") or "").strip().lower()
+            if not qfac and len(qfacts) >= 3 and isinstance(qfacts[2], str):
+                qfac = qfacts[2].strip().lower()
+            locs = qrec.get("locations") if isinstance(qrec.get("locations"), list) else []
+            loc0 = locs[0] if locs and isinstance(locs[0], dict) else {}
+            zname = loc0.get("zoneName") or qrec.get("zoneName") or (qfacts[3] if len(qfacts) >= 4 and isinstance(qfacts[3], str) else "")
+            quest_meta[qp] = {
+                "faction": qfac,
+                "zoneName": zname or "",
+                "uiMapId": loc0.get("uiMapId") or qrec.get("uiMapId"),
+                "coordinates": loc0.get("coordinates") or qrec.get("coordinates"),
+            }
 
     weights = _CLASS_STAT_WEIGHTS.get((class_name or "").strip().lower(), {})
     fac_norm = (faction or "horde").strip().lower()

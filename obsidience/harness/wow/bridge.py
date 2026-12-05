@@ -660,8 +660,12 @@ def pull_live_context(*, trigger_key: str | None = None) -> dict[str, Any]:
         return {"ok": False, "reason": f"json_decode_error: {exc}"}
 
 
-def capture_wow_frame_data_url(*, max_width: int = 1280, jpeg_quality: int = 78) -> str | None:
-    """Capture one passive resized JPEG frame of the monitor holding WoW (zero input/focus)."""
+def capture_wow_frame_data_url(*, max_width: int = 1600, jpeg_quality: int = 84) -> str | None:
+    """Capture one passive resized JPEG frame of the monitor holding WoW (zero input/focus).
+
+    On 32:9 super-ultrawide monitors (e.g. 5120x1440), center-crops to the 16:9 gameplay
+    viewport so player nameplates, target frames, and chat stay razor-sharp for the VLM.
+    """
     import base64
     import io
     from PIL import Image
@@ -686,15 +690,210 @@ def capture_wow_frame_data_url(*, max_width: int = 1280, jpeg_quality: int = 78)
     try:
         png_bytes = subprocess.check_output(["grim", "-o", output_name, "-"], env=env, timeout=3)
         im = Image.open(io.BytesIO(png_bytes)).convert("RGB")
+        # Super-ultrawide (> 2.4 aspect): crop center 16:9 gameplay area (matches /sqedit & NVENC ring)
+        if im.height > 0 and (im.width / im.height) > 2.4:
+            crop_w = int(round(im.height * (16.0 / 9.0)))
+            left = max(0, (im.width - crop_w) // 2)
+            im = im.crop((left, 0, min(im.width, left + crop_w), im.height))
         if im.width > max_width:
             new_h = max(1, int(round(im.height * (max_width / im.width))))
-            im = im.resize((max_width, new_h), Image.Resampling.BILINEAR)
+            im = im.resize((max_width, new_h), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
         im.save(buf, format="JPEG", quality=jpeg_quality)
         b64 = base64.b64encode(buf.getvalue()).decode("ascii")
         return f"data:image/jpeg;base64,{b64}"
     except Exception:
         return None
+
+
+_NVENC_RING_SEG_DURATION_S = 2.0
+
+
+def _wow_nvenc_ring_dir() -> Path:
+    xdg_rt = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return Path(xdg_rt) / "obsidience-screen-replay" / "samsung" / ".ring"
+
+
+def _list_nvenc_ring_segments() -> list[tuple[float, Path]]:
+    """Return completed NVENC MPEG-TS ring segments sorted oldest -> newest as (mtime, path)."""
+    ring_dir = _wow_nvenc_ring_dir()
+    if not ring_dir.is_dir():
+        return []
+    now = time.time()
+    raw: list[tuple[float, int, Path]] = []
+    try:
+        for p in ring_dir.iterdir():
+            if not (p.name.startswith("seg_") and p.name.endswith(".ts")):
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if st.st_size < 16_384:
+                continue
+            raw.append((st.st_mtime, st.st_size, p))
+    except OSError:
+        return []
+    if not raw:
+        return []
+    raw.sort(key=lambda row: row[0])
+    # If the newest segment is still being actively written (very fresh & tiny), skip it
+    # when we have an older completed segment right behind it.
+    if len(raw) >= 2:
+        newest_mt, newest_sz, _ = raw[-1]
+        prev_sz = raw[-2][1]
+        if (now - newest_mt) < 0.25 and newest_sz < int(prev_sz * 0.35):
+            raw.pop()
+    # Reject stale ring (>12s old -> stream capture paused/stopped)
+    if (now - raw[-1][0]) > 12.0:
+        return []
+    return [(mt, p) for mt, _, p in raw]
+
+
+def _decode_ring_frame_data_url(
+    seg_path: Path,
+    offset_s: float,
+    *,
+    max_width: int = 1600,
+    jpeg_qscale: int = 4,
+) -> str | None:
+    """Decode one crisp JPEG frame at ``offset_s`` from a 2s NVENC ring segment (CPU, ~50ms)."""
+    import base64
+
+    try:
+        seg_bytes = seg_path.read_bytes()
+    except OSError:
+        return None
+    if len(seg_bytes) < 16_384:
+        return None
+    off = max(0.0, min(1.85, float(offset_s)))
+    cmd = [
+        "ffmpeg", "-hide_banner", "-v", "error", "-threads", "4",
+        "-i", "pipe:0",
+        "-ss", f"{off:.2f}",
+        "-frames:v", "1",
+        "-vf", f"scale='min({int(max_width)},iw)':-2",
+        "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", str(int(jpeg_qscale)),
+        "pipe:1",
+    ]
+    try:
+        proc = subprocess.run(cmd, input=seg_bytes, capture_output=True, timeout=3.0, check=False)
+        if proc.returncode != 0 or len(proc.stdout) < 1024:
+            # Retry at keyframe 0.0s in case offset exceeded slightly shorter segment
+            cmd_fb = [
+                "ffmpeg", "-hide_banner", "-v", "error", "-threads", "4",
+                "-i", "pipe:0",
+                "-frames:v", "1",
+                "-vf", f"scale='min({int(max_width)},iw)':-2",
+                "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", str(int(jpeg_qscale)),
+                "pipe:1",
+            ]
+            proc = subprocess.run(cmd_fb, input=seg_bytes, capture_output=True, timeout=3.0, check=False)
+        if proc.returncode == 0 and len(proc.stdout) >= 1024:
+            return "data:image/jpeg;base64," + base64.b64encode(proc.stdout).decode("ascii")
+    except Exception:
+        return None
+    return None
+
+
+def _pick_ring_segment(segs: list[tuple[float, Path]], target_wall: float) -> tuple[Path, float]:
+    """Find the (segment, offset_s) best covering ``target_wall``."""
+    # Segments cover roughly [mtime - 2.0, mtime]
+    for mt, p in segs:
+        start_wall = mt - _NVENC_RING_SEG_DURATION_S
+        if start_wall - 0.15 <= target_wall <= mt + 0.15:
+            return p, max(0.0, min(1.85, target_wall - start_wall))
+    if target_wall < segs[0][0] - _NVENC_RING_SEG_DURATION_S:
+        return segs[0][1], 0.0
+    return segs[-1][1], 1.5
+
+
+def capture_wow_replay_frames(
+    *,
+    speech_onset_ns: int | None = None,
+    past_lookback: bool = False,
+    max_width: int = 1600,
+) -> list[tuple[str, str]]:
+    """Capture utterance-aligned crisp 16:9 WoW frame(s) from the live NVENC ring buffer.
+
+    Returns a list of ``(label, data_url)`` pairs ordered chronologically (oldest -> newest).
+    When ``speech_onset_ns`` is supplied (from ``speech_timing["speech_onset"]``), extracts the
+    exact frame from when the owner started speaking (plus an earlier lookback frame when asking
+    about someone who just walked away) alongside the current frame — solving the "who was
+    standing in front of me?" race where a player walks off before STT finishes.
+    Falls back cleanly to ``capture_wow_frame_data_url()`` if the NVENC ring is inactive.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    segs = _list_nvenc_ring_segments()
+    if not segs:
+        fb = capture_wow_frame_data_url(max_width=max_width)
+        return [("WoW viewport (current moment)", fb)] if fb else []
+
+    now_wall = time.time()
+    now_mono_ns = time.monotonic_ns()
+    targets: list[tuple[float, str]] = []
+
+    onset_age: float | None = None
+    if isinstance(speech_onset_ns, int) and speech_onset_ns > 0:
+        onset_age = max(0.0, min(58.0, (now_mono_ns - speech_onset_ns) / 1e9))
+
+    if past_lookback:
+        base_age = (onset_age + 0.35) if onset_age is not None else 2.2
+        earlier_age = min(56.0, base_age + 3.2)
+        targets.append((
+            now_wall - earlier_age,
+            f"WoW viewport ~{earlier_age:.1f}s ago (just before you spoke — check for anyone who walked away)",
+        ))
+        targets.append((
+            now_wall - base_age,
+            f"WoW viewport ~{base_age:.1f}s ago (when you started speaking — read nameplates right in front of you)",
+        ))
+        targets.append((segs[-1][0] - 0.15, "WoW viewport right now (current frame)"))
+    elif onset_age is not None and onset_age >= 1.1:
+        base_age = onset_age + 0.35
+        targets.append((
+            now_wall - base_age,
+            f"WoW viewport ~{base_age:.1f}s ago (exact moment you started speaking — check characters/nameplates here first)",
+        ))
+        targets.append((segs[-1][0] - 0.15, "WoW viewport right now (current frame)"))
+    else:
+        targets.append((segs[-1][0] - 0.15, "WoW viewport right now (current frame)"))
+
+    # Deduplicate target timestamps closer than 0.8s
+    deduped: list[tuple[float, str]] = []
+    for tw, lbl in targets:
+        if deduped and abs(tw - deduped[-1][0]) < 0.8:
+            deduped[-1] = (tw, lbl)
+        else:
+            deduped.append((tw, lbl))
+
+    jobs = [(_pick_ring_segment(segs, tw), lbl) for tw, lbl in deduped]
+    frames: list[tuple[str, str]] = []
+    if len(jobs) == 1:
+        (seg_p, off_s), lbl = jobs[0]
+        url = _decode_ring_frame_data_url(seg_p, off_s, max_width=max_width)
+        if url:
+            frames.append((lbl, url))
+    else:
+        with ThreadPoolExecutor(max_workers=min(3, len(jobs))) as pool:
+            futs = [
+                (lbl, pool.submit(_decode_ring_frame_data_url, seg_p, off_s, max_width=max_width))
+                for (seg_p, off_s), lbl in jobs
+            ]
+            for lbl, fut in futs:
+                try:
+                    url = fut.result(timeout=3.5)
+                    if url:
+                        frames.append((lbl, url))
+                except Exception:
+                    continue
+
+    if not frames:
+        fb = capture_wow_frame_data_url(max_width=max_width)
+        if fb:
+            frames.append(("WoW viewport (current moment)", fb))
+    return frames
 
 
 def send_secure_reload(*, trigger_key: str | None = None) -> dict[str, Any]:

@@ -88,6 +88,9 @@ class WowLiveInbox:
         self._latest_roleplay: dict[str, Any] = {}
         self._latest_reader_open: bool = False
         self._latest_people: list[dict[str, Any]] = []
+        self._recent_kills: deque[dict[str, Any]] = deque(maxlen=6)
+        self._last_living_enemy: dict[str, Any] | None = None
+        self._was_in_combat: bool = False
         self._last_ui_roleplay_active: bool | None = None
         self._recent_chat: deque[dict[str, Any]] = deque(maxlen=_RECENT_CHAT_MAX)
         self._seen_seqs: set[int] = set()
@@ -250,6 +253,22 @@ class WowLiveInbox:
         }
         if self._latest_people:
             ctx["peopleTalkedTo"] = [dict(p) for p in self._latest_people[:12]]
+        now_m = time.monotonic()
+        kills_out: list[dict[str, Any]] = []
+        for k in reversed(self._recent_kills):
+            age = now_m - float(k.get("mono") or 0.0)
+            if age <= 300.0:
+                kills_out.append({
+                    "name": k.get("name"),
+                    "level": k.get("level"),
+                    "creatureType": k.get("creatureType"),
+                    "zone": k.get("zone"),
+                    "ageSeconds": round(age, 1),
+                })
+                if len(kills_out) >= 4:
+                    break
+        if kills_out:
+            ctx["recentKills"] = kills_out
         return ctx
 
     def _ingest_companion_meta_locked(self, ctx: dict[str, Any]) -> bool | None:
@@ -360,10 +379,48 @@ class WowLiveInbox:
                     self._native_voice_ready = bool(data.get("nativeVoiceReady"))
                 elif isinstance(ctx, dict) and "nativeVoiceReady" in ctx:
                     self._native_voice_ready = bool(ctx.get("nativeVoiceReady"))
+                prev_tgt = self._latest_target
                 if isinstance(ctx.get("player"), dict) and ctx["player"]:
                     self._latest_player = dict(ctx["player"])
                 if isinstance(ctx.get("target"), dict):
                     self._latest_target = dict(ctx["target"])
+                # Track recent kills from enemy target death or combat end after targeting a living enemy.
+                cur_tgt = self._latest_target if isinstance(self._latest_target, dict) else {}
+                cur_pl = self._latest_player if isinstance(self._latest_player, dict) else {}
+                cur_combat = bool(cur_pl.get("inCombat"))
+                cur_zone = str(cur_pl.get("zone") or "")
+                def _record_kill(t_rec: dict[str, Any]) -> None:
+                    nm = str(t_rec.get("name") or "").strip()
+                    if not nm:
+                        return
+                    if self._recent_kills:
+                        last_k = self._recent_kills[-1]
+                        if last_k.get("name") == nm and (now_mono - float(last_k.get("mono") or 0.0)) < 5.0:
+                            return
+                    self._recent_kills.append({
+                        "name": nm,
+                        "level": t_rec.get("level"),
+                        "creatureType": t_rec.get("creatureType") or t_rec.get("class") or "",
+                        "zone": cur_zone,
+                        "mono": now_mono,
+                    })
+                if cur_tgt.get("exists") and cur_tgt.get("isEnemy") and cur_tgt.get("name"):
+                    if cur_tgt.get("isDead"):
+                        if not (isinstance(prev_tgt, dict) and prev_tgt.get("name") == cur_tgt.get("name") and prev_tgt.get("isDead")):
+                            _record_kill(cur_tgt)
+                        self._last_living_enemy = None
+                    else:
+                        self._last_living_enemy = {
+                            "name": cur_tgt.get("name"),
+                            "level": cur_tgt.get("level"),
+                            "creatureType": cur_tgt.get("creatureType") or cur_tgt.get("class") or "",
+                            "mono": now_mono,
+                        }
+                if self._was_in_combat and not cur_combat and self._last_living_enemy is not None:
+                    if (now_mono - float(self._last_living_enemy.get("mono") or 0.0)) <= 15.0:
+                        _record_kill(self._last_living_enemy)
+                    self._last_living_enemy = None
+                self._was_in_combat = cur_combat
                 if isinstance(ctx.get("group"), dict):
                     self._latest_group = dict(ctx["group"])
                 if isinstance(ctx.get("recentChat"), list):

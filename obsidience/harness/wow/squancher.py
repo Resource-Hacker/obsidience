@@ -38,12 +38,14 @@ from ..knowledge.vault import load_note
 from .bridge import (
     REFLEX_EMOTE_KEYBINDS,
     capture_wow_frame_data_url,
+    capture_wow_replay_frames,
     deliver_payload,
     pull_live_context,
     trigger_wow_keybind,
     wow_config,
 )
 from .chat_memory import SQUANCHER_AGENT_REF, ingest_chat_entries, retain_rp_turn
+from .darwin_strategy import load_strategy_brief
 from .live_inbox import LIVE_INBOX
 from .savedvars import load_obsidience_db, select_character, summarize_character
 
@@ -612,6 +614,7 @@ def _sanitize_activity_payload(raw: dict[str, Any]) -> dict[str, Any]:
         "prompt": _sanitize_panel_text(raw.get("prompt") or "", 200),
         "reply": _sanitize_panel_text(raw.get("reply") or "", 280),
         "latencyMs": max(0, int(round(float(raw.get("latencyMs") or 0)))),
+        **({"partial": True} if raw.get("partial") is True else {}),
         "activeRefs": [
             ref
             for ref in (
@@ -1285,17 +1288,28 @@ _ADMISSION_PREFIX_RE = re.compile(r"^[CIW]\s*\n+\s*")
 _VISUAL_CUE_RE = re.compile(
     r"\b(?:"
     r"look(?:ing)?|see(?:ing)?|screen|view|front\s+of|nearby|around\s+(?:us|here|me)|standing|"
-    r"over\s+there|right\s+here|right\s+there|behind\s+(?:us|me)|next\s+to|"
-    r"target|who(?:'s|\s+is)|what(?:'s|\s+is)\s+(?:that|this)|wearing|transmog|outfit|"
-    r"guy|dude|crowd|group|gnome|dwarf|elf|human|alliance|player|npc|"
+    r"over\s+there|right\s+here|right\s+there|behind\s+(?:us|me)|next\s+to|walked\s+(?:away|past|by|off)|just\s+left|"
+    r"target|who(?:'s|\s+(?:is|was|just))|what(?:'s|\s+(?:is|was))\s+(?:that|this)|wearing|transmog|outfit|"
+    r"guy|dude|crowd|group|gnome|dwarf|elf|human|orc|troll|tauren|undead|alliance|player|npc|mob|elite|"
     r"greet|talk\s+to|say\s+to|speak\s+to|insult|taunt|roast|mock|laugh\s+at|emote|wave\s+at|flirt"
     r")\b",
     re.IGNORECASE,
 )
+_PAST_VISUAL_RE = re.compile(
+    r"\b(?:"
+    r"was|were|walked\s+(?:away|past|by|off)|just\s+left|ran\s+(?:away|past|off)|gone|earlier|"
+    r"a\s+(?:second|moment|minute)\s+ago|just\s+now|standing\s+in\s+front|"
+    r"who(?:'s|\s+(?:is|was))\s+(?:that|standing|in\s+front|next\s+to)"
+    r")\b",
+    re.IGNORECASE,
+)
+_TRAILING_NUMBERED_MENU_RE = re.compile(
+    r"(?:\r?\n){1,2}\s*1\.\s+[^\n]+(?:\r?\n\s*2\.\s+[^\n]+){1,3}(?:\r?\n\s*[34]\.\s+[^\n]+)*\s*$"
+)
 
 
 def _needs_visual_frame(text: str, source: str, live_ctx: dict[str, Any] | None) -> bool:
-    """Only pay for a grim capture + vision prefill when the turn actually cues scene inspection."""
+    """Only pay for frame decode + vision prefill when the turn actually cues scene inspection."""
     if source == "proactive_chat":
         return False
     if _VISUAL_CUE_RE.search(text or ""):
@@ -1307,6 +1321,16 @@ def _strip_stray_admission_prefix(text: str) -> str:
     cleaned = str(text or "")
     stripped = _ADMISSION_PREFIX_RE.sub("", cleaned, count=1)
     return stripped.strip() if stripped.strip() else cleaned.strip()
+
+
+def _strip_stray_numbered_menu(text: str, panel_shown: bool) -> str:
+    """Remove unsolicited trailing `1. ... 2. ... 3. ...` menus echoed from history in spoken prose."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return cleaned
+    # Even when wow.panel IS shown, choices live in the Choices drawer — never read a raw numbered list aloud.
+    trimmed = _TRAILING_NUMBERED_MENU_RE.sub("", cleaned).strip()
+    return trimmed if len(trimmed) >= 18 else cleaned
 
 
 @dataclass(frozen=True)
@@ -1614,6 +1638,18 @@ def _format_live_grounding(live_ctx: dict[str, Any] | None, sv_summary: dict[str
             blocks.append("Current Target: " + " ".join(t_bits) + f" [{', '.join(flags)}]")
         else:
             blocks.append("Current Target: none selected")
+
+        recent_kills = live_ctx.get("recentKills") if isinstance(live_ctx.get("recentKills"), list) else []
+        if recent_kills:
+            k_str = ", ".join(
+                f"{k.get('name')} (Lv {k.get('level') or '?'}"
+                + (f" {k['creatureType']}" if k.get("creatureType") else "")
+                + f", {int(round(float(k.get('ageSeconds') or 0)))}s ago)"
+                for k in recent_kills[:3]
+                if isinstance(k, dict) and k.get("name")
+            )
+            if k_str:
+                blocks.append(f"Recent Kills (most recent first): {k_str}")
 
         members = grp.get("members") if isinstance(grp.get("members"), list) else []
         if members:
@@ -2163,6 +2199,7 @@ class SquancherRuntime:
         realtime_runtime=None,
         include_frame: bool | None = None,
         pull_context: bool = True,
+        speech_onset_ns: int | None = None,
     ) -> dict[str, Any]:
         cleaned = " ".join((text or "").split()).strip()
         if not cleaned:
@@ -2568,12 +2605,23 @@ class SquancherRuntime:
                 if (pull_context and sapi_ctx is None)
                 else None
             )
-            frame_task = asyncio.to_thread(capture_wow_frame_data_url) if want_frame else None
+            want_past_lookback = bool(_PAST_VISUAL_RE.search(cleaned))
+            frame_task = (
+                asyncio.to_thread(
+                    capture_wow_replay_frames,
+                    speech_onset_ns=speech_onset_ns,
+                    past_lookback=want_past_lookback,
+                )
+                if want_frame
+                else None
+            )
             sv_task = asyncio.to_thread(load_obsidience_db) if sapi_ctx is None else None
+            strat_task = asyncio.to_thread(load_strategy_brief, max_chars=1600)
 
             live_res = await live_pull_task if live_pull_task is not None else {"ok": False, "reason": "skipped"}
-            frame_url = await frame_task if frame_task is not None else None
+            replay_frames = await frame_task if frame_task is not None else []
             sv_db = await sv_task if sv_task is not None else {"available": False}
+            strat_brief = await strat_task
 
             live_ctx = (
                 sapi_ctx
@@ -2606,11 +2654,28 @@ class SquancherRuntime:
                 )
 
             grounding: dict[str, Any] = {}
+            wow_parts: list[str] = []
             wow_block = _format_live_grounding(live_ctx, sv_summary)
             if wow_block:
-                grounding["wow"] = wow_block
-            if frame_url:
-                grounding["frame"] = frame_url
+                wow_parts.append(wow_block)
+            if isinstance(strat_brief, dict) and strat_brief.get("found") and strat_brief.get("text"):
+                age_min = int(round(float(strat_brief.get("age_seconds") or 0.0) / 60.0))
+                wow_parts.append(
+                    f"## Researched Strategy Plan (updated ~{age_min}m ago — use to ground quests, gear, elites, and proactive suggestions without mentioning Darwin/databases)\n"
+                    + str(strat_brief["text"])
+                )
+            if replay_frames:
+                wow_parts.append(
+                    "## Attached NVENC Visual Frames\n"
+                    f"{len(replay_frames)} crisp 16:9 WoW frame(s) are attached in chronological order (speech onset / earlier moment -> right now). "
+                    "Read visible character/NPC nameplates, guilds, races, and classes directly from the attached frame(s) — NEVER guess or pass a fake entity_id to wowhead_tooltip."
+                )
+                if len(replay_frames) == 1:
+                    grounding["frame"] = replay_frames[0][1]
+                else:
+                    grounding["frames"] = replay_frames
+            if wow_parts:
+                grounding["wow"] = "\n\n".join(wow_parts)
 
             turn_id = self.store.begin_user_turn(CONVERSATION_ID, cleaned, source)
             turn = SquancherTurn(
@@ -2938,6 +3003,7 @@ class SquancherRuntime:
                 else:
                     with self._panel_lock:
                         panel_shown = self._active_panel is not None and self._active_panel_at > panel_at_before
+                reply_text = _strip_stray_numbered_menu(reply_text, panel_shown)
                 ok = result.get("status") != "failed"
             except Exception as exc:
                 error_msg = f"{type(exc).__name__}: {exc}"
@@ -3133,8 +3199,8 @@ class SquancherRuntime:
                 panel_meta = speech_delivery.get("panel") if isinstance(speech_delivery, dict) else None
                 est_dur = float(panel_meta.get("speakDuration") or 4.0) if isinstance(panel_meta, dict) else 4.0
                 # Real WoW tts_finished cancels this fallback immediately when audio ends;
-                # if WoW misses the event or hasn't reloaded yet, follow-up still opens reliably.
-                self._schedule_follow_up_fallback(realtime_runtime, est_dur + 0.6)
+                # keep generous padding (+3.5s) so paste/synthesis latency never opens the mic mid-sentence.
+                self._schedule_follow_up_fallback(realtime_runtime, est_dur + 3.5)
             if will_speak and not spoke_in_game:
                 try:
                     from .bridge import notify_companion_voice_state
@@ -3167,7 +3233,8 @@ class SquancherRuntime:
                 "want_follow_up": want_follow_up,
                 "live_context_ok": live_ctx is not None,
                 "live_context_source": live_source,
-                "frame_attached": frame_url is not None,
+                "frame_attached": bool(replay_frames),
+                "frame_count": len(replay_frames),
                 "chat_ingested": chat_ingested,
                 **({"error": error_msg} if error_msg else {}),
             }

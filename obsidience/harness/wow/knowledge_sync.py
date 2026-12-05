@@ -437,12 +437,21 @@ def sync_wow_knowledge(*, sync_index: bool = True, path: Path | None = None) -> 
         except Exception as exc:
             log.warning("WoW Knowledge Reader feed sync failed: %s", exc)
 
+        darwin_strategy: dict[str, Any] | None = None
+        if synced > 0:
+            try:
+                from .darwin_strategy import maybe_schedule_strategy_research
+                darwin_strategy = maybe_schedule_strategy_research(reason="savedvars_sync")
+            except Exception as exc:
+                log.debug("WoW Darwin strategy check skipped: %s", exc)
+
         return {
             "ok": True,
             "synced": synced,
             "skipped": skipped,
             "conflicts": conflicts,
             "updated_refs": updated_refs,
+            **({"darwin_strategy": darwin_strategy} if darwin_strategy is not None else {}),
             "character_count": len(chars),
             "chat_memory": chat_sync,
             "reader_feed": reader_feed,
