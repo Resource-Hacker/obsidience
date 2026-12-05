@@ -1033,6 +1033,7 @@ local URGENT_SAPI_KINDS = {
   panel_select = true,
   tts_finished = true,
   voice_control = true,
+  combat_start = true,
 }
 local sapiVoiceId = nil
 local sapiQueue = {}
@@ -1560,6 +1561,7 @@ local function handleMilestoneEvent(event, arg1, arg2, arg3)
   elseif event == "PLAYER_REGEN_DISABLED" then
     inCombatFlag = true
     lowHpPushedInCombat = false
+    addon:PushTelemetryEvent("combat_start", { inCombat = true })
     addon:ScheduleTelemetryState(0.15)
     return true
   elseif event == "PLAYER_REGEN_ENABLED" then

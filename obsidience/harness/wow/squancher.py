@@ -600,11 +600,11 @@ def _resolve_wow_tts_port() -> int:
 
 
 def _prewarm_loopback_tts(voice: str, segments: list[str]) -> None:
-    """Fire-and-forget POST /prewarm to the loopback Pocket TTS HTTP server."""
+    """Fire-and-forget POST /prewarm to the loopback Spoken ONNX TTS HTTP server."""
     clean_segments = [s for s in segments if isinstance(s, str) and s.strip()]
     if not clean_segments:
         return
-    clean_voice = _sanitize_panel_text(voice or "squancher", 48) or "squancher"
+    clean_voice = _sanitize_panel_text(voice or "wow_orc_male", 48) or "wow_orc_male"
     port = _resolve_wow_tts_port()
     body = json.dumps(
         {"voice": clean_voice, "segments": clean_segments},
@@ -771,7 +771,7 @@ def _build_companion_speech_payload(
     display_text: str = "",
     auto_hide: bool | None = None,
     speak_in_game: bool = False,
-    voice: str = "squancher",
+    voice: str = "wow_orc_male",
     open_follow_up: bool = False,
     activity_payload: dict[str, Any] | None = None,
     user_prompt: str = "",
@@ -813,7 +813,7 @@ def _build_companion_speech_payload(
         }
 
     if speak_in_game:
-        clean_voice = _sanitize_panel_text(voice or "squancher", 48) or "squancher"
+        clean_voice = _sanitize_panel_text(voice or "wow_orc_male", 48) or "wow_orc_male"
         segments = _split_speech_segments(clean_speech)
         payload_dict["speakInGame"] = True
         payload_dict["voice"] = clean_voice
@@ -870,7 +870,7 @@ def _push_companion_speech(
     auto_hide: bool | None = None,
     trigger_key: str | None = None,
     speak_in_game: bool = False,
-    voice: str = "squancher",
+    voice: str = "wow_orc_male",
     open_follow_up: bool = False,
     activity_payload: dict[str, Any] | None = None,
     user_prompt: str = "",
@@ -898,7 +898,7 @@ def _push_companion_speech(
     if speak_in_game:
         prewarm_segs = payload_dict.get("speechSegments")
         if isinstance(prewarm_segs, list) and prewarm_segs:
-            _prewarm_loopback_tts(str(payload_dict.get("voice") or voice or "squancher"), prewarm_segs)
+            _prewarm_loopback_tts(str(payload_dict.get("voice") or voice or "wow_orc_male"), prewarm_segs)
     delivery = deliver_payload(payload, auto_paste=auto_paste, trigger_key=key, press_enter=False)
     return {"ok": True, "payload": payload, "panel": payload_dict, **delivery}
 
@@ -1440,6 +1440,7 @@ class SquancherRuntime:
         LIVE_INBOX.set_panel_callback(self.handle_panel_click)
         LIVE_INBOX.set_tts_finished_callback(self.handle_tts_finished)
         LIVE_INBOX.set_roleplay_active_callback(self._handle_ui_roleplay_active)
+        LIVE_INBOX.set_combat_start_callback(self.handle_combat_start)
 
     def _load_roleplay_paused(self) -> bool:
         try:
@@ -1583,6 +1584,8 @@ class SquancherRuntime:
         async def _fallback() -> None:
             try:
                 await asyncio.sleep(bounded_delay)
+                if LIVE_INBOX.in_combat():
+                    return
                 res = open_fn(target="squancher")
                 if inspect.isawaitable(res):
                     await res
@@ -1700,7 +1703,7 @@ class SquancherRuntime:
             return
         # Cancel any scheduled fallback timer as soon as WoW reports playback finished.
         self._cancel_follow_up_fallback()
-        if not event.get("open_follow_up"):
+        if not event.get("open_follow_up") or LIVE_INBOX.in_combat():
             return
         try:
             from ..realtime import runtime as realtime_mod
@@ -1739,6 +1742,45 @@ class SquancherRuntime:
         coro.close()
         log.debug("No running event loop to schedule tts_finished follow-up for squancher")
 
+    def handle_combat_start(self, event: dict[str, Any]) -> None:
+        """Immediately clear Squancher panel state and close open listening on combat entry."""
+        self.clear_active_panel()
+        self._cancel_follow_up_fallback()
+        try:
+            from ..realtime import runtime as realtime_mod
+            rt = getattr(realtime_mod, "RUNTIME", None)
+        except Exception:
+            rt = None
+        close_fn = getattr(rt, "close_listening", None) if rt is not None else None
+        if not callable(close_fn):
+            return
+
+        async def _close_listening() -> None:
+            res = close_fn(target="squancher", reason="combat")
+            if inspect.isawaitable(res):
+                await res
+
+        coro = _close_listening()
+        running_loop: asyncio.AbstractEventLoop | None = None
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        if running_loop is not None and running_loop.is_running():
+            task = running_loop.create_task(coro, name="obsidience-squancher-combat-close")
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
+            return
+
+        loop = LIVE_INBOX.event_loop()
+        if loop is not None and loop.is_running():
+            fut = asyncio.run_coroutine_threadsafe(coro, loop)
+            fut.add_done_callback(self._log_threadsafe_future)
+            return
+
+        coro.close()
+
     def status(self) -> dict[str, Any]:
         cfg = squancher_config()
         agent = load_note(SQUANCHER_AGENT_REF + ".md")
@@ -1762,7 +1804,7 @@ class SquancherRuntime:
             "agent_ref": SQUANCHER_AGENT_REF,
             "agent_present": agent is not None,
             "wake_word": str(cfg.get("wake_word") or "Squancher"),
-            "voice": str(cfg.get("voice") or "squancher").strip() or "squancher",
+            "voice": str(cfg.get("voice") or "wow_orc_male").strip() or "wow_orc_male",
             "spoken_reply": str(cfg.get("spoken_reply") or "silent"),
             "reflex_emotes": sorted(REFLEX_EMOTE_KEYBINDS),
             "reflex_dictation": True,
@@ -1824,7 +1866,7 @@ class SquancherRuntime:
             action_trace.emit("squancher", "Squancher roleplay resumed by voice")
             resume_line = "Heh. Back on the march."
             cfg = squancher_config()
-            orc_voice = str(cfg.get("voice") or "squancher").strip() or "squancher"
+            orc_voice = str(cfg.get("voice") or "wow_orc_male").strip() or "wow_orc_male"
             trigger_key = str(wow_config().get("waypoint_trigger_key") or "F12").strip() or "F12"
             spoke_in_game = False
             if source == "voice" and realtime_runtime is not None:
@@ -1936,7 +1978,7 @@ class SquancherRuntime:
             selection = recognize_panel_selection(cleaned, panel)
             if selection is not None:
                 cfg = squancher_config()
-                orc_voice = str(cfg.get("voice") or "squancher").strip() or "squancher"
+                orc_voice = str(cfg.get("voice") or "wow_orc_male").strip() or "wow_orc_male"
                 trigger_key = str(wow_config().get("waypoint_trigger_key") or "F12").strip() or "F12"
                 sel_action = selection.get("action")
 
@@ -2474,7 +2516,7 @@ class SquancherRuntime:
 
             # Deliver the in-game speech bubble and voice IMMEDIATELY before any background
             # Hindsight retention, window rebasing, or Reader feed export.
-            orc_voice = str(cfg.get("voice") or "squancher").strip() or "squancher"
+            orc_voice = str(cfg.get("voice") or "wow_orc_male").strip() or "wow_orc_male"
             reply_eligible = (
                 source != "proactive_chat"
                 and ok
@@ -2483,7 +2525,7 @@ class SquancherRuntime:
             )
             spoken_clean = _strip_markdown_for_speech(reply_text) if reply_eligible else ""
             will_speak = realtime_runtime is not None and source == "voice" and reply_eligible and bool(spoken_clean)
-            want_follow_up = will_speak and (panel_shown or "?" in spoken_clean)
+            want_follow_up = will_speak and (panel_shown or "?" in spoken_clean) and not LIVE_INBOX.in_combat()
             use_in_wow_voice = will_speak and LIVE_INBOX.native_voice_ready()
             final_activity = _snapshot_activity("speaking" if will_speak else "idle", reply_preview=reply_text)
             spoke_in_game = False

@@ -32,7 +32,9 @@ from .chat_memory import ingest_chat_entries
 
 log = logging.getLogger(__name__)
 
-DEFAULT_INBOX_DIR = Path.home() / ".local" / "share" / "obsidience" / "wow-inbox"
+DEFAULT_INBOX_DIR = Path(
+    "/mnt/wow-drive/WoWForeverPrefix/drive_c/users/steamuser/AppData/Local/ObsidienceWowInbox"
+)
 _POLL_INTERVAL_S = 0.25
 _RECENT_CHAT_MAX = 30
 _MAX_FILE_BYTES = 131_072
@@ -109,6 +111,7 @@ class WowLiveInbox:
         self._game_event_callback: Callable[[dict[str, Any]], Any] | None = None
         self._state_callback: Callable[[dict[str, Any]], Any] | None = None
         self._roleplay_active_callback: Callable[[bool], Any] | None = None
+        self._combat_start_callback: Callable[[dict[str, Any]], Any] | None = None
 
     def set_panel_callback(self, fn: Callable[[dict[str, Any]], Any] | None) -> None:
         """Register an optional callback invoked when a ``kind == 'panel_select'`` frame arrives."""
@@ -155,6 +158,20 @@ class WowLiveInbox:
         """Register a callback invoked when WoW UI's ``roleplay.roleplayActive`` flips."""
         with self._lock:
             self._roleplay_active_callback = fn
+
+    def set_combat_start_callback(self, fn: Callable[[dict[str, Any]], Any] | None) -> None:
+        """Register a callback invoked immediately when WoW pushes a ``combat_start`` frame."""
+        with self._lock:
+            self._combat_start_callback = fn
+
+    def in_combat(self, *, max_age_s: float = 120.0) -> bool:
+        """Return True when fresh WoW telemetry reports the player is in combat."""
+        with self._lock:
+            if self._last_rx_mono <= 0.0:
+                return False
+            if max_age_s > 0 and (time.monotonic() - self._last_rx_mono) > max_age_s:
+                return False
+            return bool(self._latest_player.get("inCombat"))
 
     def native_voice_ready(self) -> bool:
         """Return True when WoW reported the native in-game SAPI5 voice is available."""
@@ -327,6 +344,8 @@ class WowLiveInbox:
         state_cb: Callable[[dict[str, Any]], Any] | None = None
         roleplay_flipped: bool | None = None
         roleplay_cb: Callable[[bool], Any] | None = None
+        combat_start_event: dict[str, Any] | None = None
+        combat_start_cb: Callable[[dict[str, Any]], Any] | None = None
         friend_added_event: dict[str, Any] | None = None
         kind = str(data.get("kind") or "").strip().lower()
 
@@ -389,6 +408,10 @@ class WowLiveInbox:
                 self._tts_finished_events += 1
                 tts_finished_event = dict(data)
                 tts_finished_cb = self._tts_finished_callback
+            elif kind == "combat_start":
+                self._latest_player["inCombat"] = True
+                combat_start_event = dict(data)
+                combat_start_cb = self._combat_start_callback
             elif kind == "friend_added":
                 friend_added_event = dict(data)
             elif isinstance(data.get("player"), dict):
@@ -447,6 +470,12 @@ class WowLiveInbox:
                 tts_finished_cb(tts_finished_event)
             except Exception as exc:
                 log.warning("Live WoW tts_finished callback failed: %s", exc)
+
+        if combat_start_event is not None and combat_start_cb is not None:
+            try:
+                combat_start_cb(combat_start_event)
+            except Exception as exc:
+                log.warning("Live WoW combat_start callback failed: %s", exc)
 
         if friend_added_event is not None:
             try:
