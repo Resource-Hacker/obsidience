@@ -13,11 +13,16 @@ import json
 import os
 import socket
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
 from ..config import CONFIG
+
+_PASTE_LOCK = threading.Lock()
+_LAST_PASTE_AT = 0.0
+_MIN_PASTE_GAP_S = 0.30
 
 _WOW_CLASSES = frozenset({"steam_app_0", "wow.exe", "world of warcraft"})
 _EVIOCGKEY_BASE = 0x80004518  # _IOC(_IOC_READ, 'E', 0x18, len)
@@ -304,6 +309,34 @@ def deliver_payload(
             "hint": f"Payload copied to clipboard. Press {key} then Ctrl+V" + (" then Enter" if press_enter else "") + " in WoW to apply it.",
         }
 
+    global _LAST_PASTE_AT
+    with _PASTE_LOCK:
+        # Respect Bridge.lua's PASTE_DEBOUNCE_SECONDS (0.25s) so back-to-back
+        # panel + speech pastes never collide or get dropped.
+        gap = _MIN_PASTE_GAP_S - (time.monotonic() - _LAST_PASTE_AT)
+        if gap > 0:
+            time.sleep(gap)
+        result = _deliver_in_game_paste(
+            payload,
+            env=env,
+            wow_win=wow_win,
+            prev_addr=prev_addr,
+            key=key,
+            press_enter=press_enter,
+        )
+        _LAST_PASTE_AT = time.monotonic()
+        return result
+
+
+def _deliver_in_game_paste(
+    payload: str,
+    *,
+    env: dict[str, str],
+    wow_win: dict[str, Any],
+    prev_addr: str | None,
+    key: str,
+    press_enter: bool,
+) -> dict[str, Any]:
     deadline = time.monotonic() + 0.50
     while modifiers_held() and time.monotonic() < deadline:
         time.sleep(0.015)

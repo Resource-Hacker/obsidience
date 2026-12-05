@@ -22,6 +22,14 @@ from ...wow.bridge import deliver_payload, wow_config
 from .waypoint import _resolve_from_mcp, _resolve_zone_name
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_CODE_FRAGMENT_RE = re.compile(
+    r"(?:\}\s*,?\s*\{|\{\s*['\"]?(?:zone|detail|summary|label|query|waypoint|options)['\"]?\s*:|"
+    r"\}\s*\]\s*,?\s*(?:summary|detail|options)\s*:|"
+    r"(?:^|[\s,{}\[\]])(?:detail|summary|waypoint|options)\s*:\s*['\"]?|"
+    r"[{}]{2,}|\]\s*,)",
+    re.I,
+)
+_ZONE_IN_STR_RE = re.compile(r"zone['\"]?\s*[:=]\s*['\"]([A-Za-z0-9 ':\-]{2,64})['\"]", re.I)
 _ALLOWED_CHAT_CHANNELS = frozenset({"SAY", "YELL", "EMOTE", "PARTY", "RAID", "GUILD", "WHISPER"})
 _MAX_PANEL_JSON_CHARS = 7500
 
@@ -31,6 +39,40 @@ def _clean_text(raw: Any, max_len: int) -> str:
     text = text.replace("~", "-").replace("|", "/")
     text = " ".join(text.split()).strip()
     return text[:max_len]
+
+
+def _sanitize_display_text(raw: Any, max_len: int) -> str:
+    """Clean display text and strip accidental JSON/code fragments from model args."""
+    text = _clean_text(raw, max_len * 2)
+    if not text:
+        return ""
+    # Truncate at any accidental JSON/code spill (e.g. "}},{detail:" or "}}],summary:")
+    m = _CODE_FRAGMENT_RE.search(text)
+    if m:
+        text = text[:m.start()].strip()
+    text = text.strip(" \t\r\n{}[]\"',;")
+    # If fewer than 2 alphanumeric chars remain, treat as pure garbage and discard
+    if len(re.findall(r"[A-Za-z0-9]", text)) < 2:
+        return ""
+    return text[:max_len]
+
+
+def _coerce_waypoint_dict(raw_opt: dict[str, Any]) -> dict[str, Any] | None:
+    """Accept nested waypoint dict, malformed stringified dict, or flat zone/x/y/ui_map_id fields."""
+    raw_wp = raw_opt.get("waypoint")
+    wp: dict[str, Any] = {}
+    if isinstance(raw_wp, dict):
+        wp.update(raw_wp)
+    elif isinstance(raw_wp, str) and raw_wp.strip():
+        zm = _ZONE_IN_STR_RE.search(raw_wp)
+        if zm:
+            wp["zone"] = _sanitize_display_text(zm.group(1), 64)
+    for key in ("ui_map_id", "uiMapId", "zone", "x", "y"):
+        if key in raw_opt and raw_opt.get(key) is not None and key not in wp:
+            wp[key] = raw_opt.get(key)
+    if "zone" in wp:
+        wp["zone"] = _sanitize_display_text(wp.get("zone"), 64)
+    return wp or None
 
 
 def _default_tag(kind: str, chat_out: dict[str, Any] | None) -> str:
@@ -171,22 +213,31 @@ async def execute(args: dict, context: dict) -> str:
     if not isinstance(raw_options, list) or not raw_options:
         return json.dumps({"ok": False, "error": "options (1-4 entries) are required for action:'show'"}, ensure_ascii=False)
 
-    title = _clean_text(args.get("title"), 64) or "Squancher"
-    summary = _clean_text(args.get("summary"), 240)
+    title = _sanitize_display_text(args.get("title"), 64) or "Squancher"
+    summary = _sanitize_display_text(args.get("summary"), 240)
 
     normalized_options: list[dict[str, Any]] = []
+    seen_labels: set[str] = set()
     warnings: list[str] = []
 
-    for raw_opt in raw_options[:4]:
+    for raw_opt in raw_options[:6]:
+        if len(normalized_options) >= 4:
+            break
         if not isinstance(raw_opt, dict):
             continue
-        label = _clean_text(raw_opt.get("label"), 52)
+        label = _sanitize_display_text(raw_opt.get("label"), 52)
         if not label:
             continue
-        detail = _clean_text(raw_opt.get("detail"), 100)
-        raw_wp = raw_opt.get("waypoint") if isinstance(raw_opt.get("waypoint"), dict) else None
+        detail = _sanitize_display_text(raw_opt.get("detail"), 120)
+        raw_wp = _coerce_waypoint_dict(raw_opt)
         raw_chat = raw_opt.get("chat") if isinstance(raw_opt.get("chat"), dict) else None
-        opt_query = _clean_text(raw_opt.get("query"), 200)
+        opt_query = _sanitize_display_text(raw_opt.get("query"), 200)
+
+        # Deduplicate repeated options (e.g. garbled duplicate tail option from model JSON slip)
+        dedupe_key = label.lower()
+        if dedupe_key in seen_labels:
+            continue
+        seen_labels.add(dedupe_key)
 
         raw_kind = str(raw_opt.get("kind") or "").strip().lower()
         if raw_kind in {"waypoint", "prompt", "chat"}:

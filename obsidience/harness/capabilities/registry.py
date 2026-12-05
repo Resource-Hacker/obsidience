@@ -396,6 +396,10 @@ def argument_schemas() -> dict[str, dict]:
                 "kind":{"enum":["waypoint","prompt","chat"]},
                 "tag":text(24,empty=True),
                 "query":text(200,empty=True),
+                "zone":text(120,empty=True),
+                "ui_map_id":{"type":"integer","minimum":1},
+                "x":{"type":"number","minimum":0,"maximum":100},
+                "y":{"type":"number","minimum":0,"maximum":100},
                 "waypoint":obj({
                     "ui_map_id":{"type":"integer","minimum":1},
                     "uiMapId":{"type":"integer","minimum":1},

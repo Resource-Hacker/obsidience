@@ -474,6 +474,7 @@ def _strip_markdown_for_speech(text: str) -> str:
     cleaned = _URL_RE.sub("", cleaned)
     cleaned = _MD_LINE_LEAD_RE.sub("", cleaned)
     cleaned = cleaned.replace("**", "").replace("__", "").replace("`", "")
+    cleaned = re.sub(r"\*([^*\n]+)\*", r"\1", cleaned)
     cleaned = cleaned.replace("#", "")
     return " ".join(cleaned.split()).strip()
 
@@ -732,10 +733,32 @@ def _push_companion_activity(
     return {"ok": True, "payload": wire, "activity": clean, **delivery}
 
 
+def _sanitize_display_markdown(text: str, max_len: int) -> str:
+    """Keep clean Markdown/paragraph breaks for visual display while blocking bridge delimiters."""
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    raw = raw.replace("~", "-").replace("|", "/")
+    raw = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+", " ", raw)
+    lines = [" ".join(line.split()) for line in raw.split("\n")]
+    # Collapse >2 consecutive blank lines
+    out_lines: list[str] = []
+    blank_run = 0
+    for line in lines:
+        if not line:
+            blank_run += 1
+            if blank_run <= 1 and out_lines:
+                out_lines.append("")
+        else:
+            blank_run = 0
+            out_lines.append(line)
+    cleaned = "\n".join(out_lines).strip()
+    return cleaned[:max_len]
+
+
 def _build_companion_speech_payload(
     panel_or_none: dict[str, Any] | None,
     spoken_text: str,
     *,
+    display_text: str = "",
     auto_hide: bool | None = None,
     speak_in_game: bool = False,
     voice: str = "squancher",
@@ -746,6 +769,7 @@ def _build_companion_speech_payload(
     clean_speech = _sanitize_panel_text(_strip_markdown_for_speech(spoken_text), _MAX_SPEECH_CHARS)
     if not clean_speech:
         return None
+    clean_display = _sanitize_display_markdown(display_text or spoken_text, _MAX_SPEECH_CHARS + 160)
     speak_dur = round(max(2.0, min(25.0, len(clean_speech) / 14.5)), 1)
 
     if isinstance(panel_or_none, dict):
@@ -757,6 +781,8 @@ def _build_companion_speech_payload(
         effective_auto_hide = False if auto_hide is None else bool(auto_hide)
         payload_dict["speaker"] = "Squancher"
         payload_dict["speech"] = clean_speech
+        if clean_display:
+            payload_dict["display"] = clean_display
         payload_dict["speaking"] = True
         payload_dict["speakDuration"] = speak_dur
         payload_dict["autoHide"] = effective_auto_hide
@@ -767,6 +793,7 @@ def _build_companion_speech_payload(
             "title": "Squancher",
             "speaker": "Squancher",
             "speech": clean_speech,
+            **({"display": clean_display} if clean_display else {}),
             "speaking": True,
             "speakDuration": speak_dur,
             "autoHide": effective_auto_hide,
@@ -820,6 +847,7 @@ def _push_companion_speech(
     panel_or_none: dict[str, Any] | None,
     spoken_text: str,
     *,
+    display_text: str = "",
     auto_hide: bool | None = None,
     trigger_key: str | None = None,
     speak_in_game: bool = False,
@@ -831,6 +859,7 @@ def _push_companion_speech(
     built = _build_companion_speech_payload(
         panel_or_none,
         spoken_text,
+        display_text=display_text,
         auto_hide=auto_hide,
         speak_in_game=speak_in_game,
         voice=voice,
@@ -2437,6 +2466,7 @@ class SquancherRuntime:
                         _push_companion_speech,
                         active_panel_for_speech,
                         spoken_clean,
+                        display_text=reply_text,
                         auto_hide=(active_panel_for_speech is None),
                         trigger_key=trigger_key,
                         speak_in_game=use_in_wow_voice,
