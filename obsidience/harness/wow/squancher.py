@@ -2502,7 +2502,12 @@ class SquancherRuntime:
                         voice=orc_voice,
                         open_follow_up=want_follow_up,
                         activity_payload=final_activity,
-                        user_prompt=(cleaned if source != "proactive_chat" else ""),
+                        user_prompt=(
+                            cleaned
+                            if not str(source or "").lower().startswith("proactive")
+                            and not cleaned.lstrip().lower().startswith("[proactive")
+                            else ""
+                        ),
                         turn_id=turn_id,
                     )
                     spoke_in_game = (
