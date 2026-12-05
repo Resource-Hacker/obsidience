@@ -273,6 +273,25 @@ async def execute(args: dict, context: dict) -> str:
             "kind": kind,
             "tag": tag,
         }
+        raw_item_id = raw_opt.get("item_id") if raw_opt.get("item_id") is not None else raw_opt.get("itemId")
+        if raw_item_id is not None:
+            try:
+                item_id_int = int(raw_item_id)
+                if item_id_int > 0:
+                    opt_entry["itemId"] = item_id_int
+                    item_name = _sanitize_display_text(
+                        raw_opt.get("item_name") or raw_opt.get("itemName") or label, 64
+                    )
+                    if item_name:
+                        opt_entry["itemName"] = item_name
+                    raw_q = raw_opt.get("item_quality") if raw_opt.get("item_quality") is not None else raw_opt.get("itemQuality")
+                    if raw_q is not None:
+                        try:
+                            opt_entry["itemQuality"] = max(0, min(5, int(raw_q)))
+                        except (TypeError, ValueError):
+                            pass
+            except (TypeError, ValueError):
+                pass
         if wp_out is not None:
             opt_entry["waypoint"] = wp_out
         if prompt_text:

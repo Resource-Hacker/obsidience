@@ -55,6 +55,211 @@ def observation_text(observation: str, nudge: str = "") -> str:
     return f"Observation:\n{observation}{nudge}"
 
 
+_QUALITY_STR_TO_INT = {
+    "poor": 0, "common": 1, "uncommon": 2, "rare": 3, "epic": 4, "legendary": 5, "artifact": 6,
+}
+
+
+def _coerce_item_quality(raw: object) -> int:
+    if isinstance(raw, int) and 0 <= raw <= 6:
+        return raw
+    if isinstance(raw, str):
+        key = raw.strip().lower()
+        if key.isdigit():
+            val = int(key)
+            if 0 <= val <= 6:
+                return val
+        return _QUALITY_STR_TO_INT.get(key, 1)
+    return 1
+
+
+def _extract_compact_items(payload: object, *, recommended_default: bool = False) -> list[dict]:
+    """Pull up to 8 compact {id, name, quality, recommended} WoW item records from a tool payload."""
+    if not isinstance(payload, dict):
+        return []
+    out: list[dict] = []
+    seen_ids: set[int] = set()
+
+    def _add(raw_id: object, raw_name: object, raw_quality: object, *, recommended: bool) -> None:
+        if len(out) >= 8:
+            return
+        try:
+            iid = int(raw_id)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return
+        name_s = str(raw_name or "").strip()
+        if iid <= 0 or not name_s or iid in seen_ids:
+            return
+        seen_ids.add(iid)
+        out.append({
+            "id": iid,
+            "name": name_s[:80],
+            "quality": _coerce_item_quality(raw_quality),
+            "recommended": bool(recommended),
+        })
+
+    items_list = payload.get("items")
+    if isinstance(items_list, list):
+        for row in items_list[:8]:
+            if isinstance(row, dict):
+                _add(row.get("id") or row.get("item_id"), row.get("name"), row.get("quality"), recommended=True)
+
+    results_list = payload.get("results")
+    if isinstance(results_list, list):
+        for row in results_list[:8]:
+            if not isinstance(row, dict):
+                continue
+            cat = str(row.get("category") or row.get("entity_type") or row.get("type") or "").strip().lower()
+            if cat in {"item", "items"} or (not cat and row.get("item_level")):
+                _add(row.get("id") or row.get("entity_id"), row.get("name"), row.get("quality"), recommended=recommended_default)
+
+    data_rec = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    if isinstance(data_rec, dict):
+        etype = str(
+            data_rec.get("entity_type") or payload.get("entity_type")
+            or data_rec.get("kind") or payload.get("kind") or ""
+        ).strip().lower()
+        if etype == "item" or (data_rec.get("itemLevel") and data_rec.get("id") and data_rec.get("name")):
+            _add(
+                data_rec.get("id") or data_rec.get("entity_id") or payload.get("entity_id"),
+                data_rec.get("name") or payload.get("name"),
+                data_rec.get("quality") if data_rec.get("quality") is not None else payload.get("quality"),
+                recommended=recommended_default,
+            )
+
+    panel_obj = payload.get("panel") if isinstance(payload.get("panel"), dict) else payload
+    if isinstance(panel_obj, dict) and isinstance(panel_obj.get("options"), list):
+        for opt in panel_obj["options"][:8]:
+            if isinstance(opt, dict) and opt.get("itemId"):
+                _add(
+                    opt.get("itemId"),
+                    opt.get("itemName") or opt.get("label"),
+                    opt.get("itemQuality"),
+                    recommended=True,
+                )
+
+    return out
+
+
+def _tool_activity_detail(name: str, public_args: dict, result: object = None) -> dict | None:
+    """Build small public request/result metadata for live Action Trace operations."""
+    try:
+        args = public_args if isinstance(public_args, dict) else {}
+        detail: dict = {}
+        parsed_result: dict | None = None
+        if isinstance(result, dict):
+            parsed_result = result
+        elif isinstance(result, str):
+            stripped = result.strip()
+            if stripped.startswith("{") and stripped.endswith("}"):
+                try:
+                    loaded = json.loads(stripped)
+                    if isinstance(loaded, dict):
+                        parsed_result = loaded
+                except Exception:
+                    parsed_result = None
+
+        if name == "mcp.call":
+            server = str(args.get("server") or "").strip()
+            tool = str(args.get("tool") or "").strip()
+            inner_args = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
+            for _ in range(3):
+                nested = inner_args.get("arguments")
+                if isinstance(nested, dict) and (
+                    inner_args.get("server") == server
+                    or inner_args.get("tool") == tool
+                    or set(inner_args.keys()) <= {"server", "tool", "arguments"}
+                ):
+                    inner_args = nested
+                else:
+                    break
+            if server:
+                detail["server"] = server[:40]
+            if tool:
+                detail["tool"] = tool[:64]
+            for key in ("query", "slot", "class_name", "armor_type", "zone", "entity_type", "path"):
+                val = inner_args.get(key)
+                if isinstance(val, str) and val.strip():
+                    detail[key] = val.strip()[:80]
+            for key in ("level", "entity_id", "id"):
+                val = inner_args.get(key)
+                if isinstance(val, (int, float)) or (isinstance(val, str) and val.strip().isdigit()):
+                    detail[key] = int(val)
+            if isinstance(parsed_result, dict):
+                if parsed_result.get("ok") is False:
+                    detail["ok"] = False
+                if parsed_result.get("error"):
+                    detail["error"] = str(parsed_result["error"])[:80]
+                inner_payload: dict | None = None
+                if isinstance(parsed_result.get("structured"), dict):
+                    inner_payload = parsed_result["structured"]
+                elif isinstance(parsed_result.get("text"), str):
+                    txt = parsed_result["text"].strip()
+                    if txt.startswith("{") and txt.endswith("}"):
+                        try:
+                            loaded_inner = json.loads(txt)
+                            if isinstance(loaded_inner, dict):
+                                inner_payload = loaded_inner
+                        except Exception:
+                            inner_payload = None
+                if isinstance(inner_payload, dict):
+                    if inner_payload.get("error") and not detail.get("error"):
+                        detail["error"] = str(inner_payload["error"])[:80]
+                    if isinstance(inner_payload.get("count"), int):
+                        detail["count"] = inner_payload["count"]
+                    elif isinstance(inner_payload.get("items"), list):
+                        detail["count"] = len(inner_payload["items"])
+                    elif isinstance(inner_payload.get("results"), list):
+                        detail["count"] = len(inner_payload["results"])
+                    elif isinstance(inner_payload.get("entries"), list):
+                        detail["count"] = len(inner_payload["entries"])
+                    if inner_payload.get("name") and not detail.get("query"):
+                        detail["entity_name"] = str(inner_payload["name"])[:64]
+                    elif isinstance(inner_payload.get("data"), dict) and inner_payload["data"].get("name"):
+                        detail["entity_name"] = str(inner_payload["data"]["name"])[:64]
+                    items = _extract_compact_items(inner_payload, recommended_default=(tool == "wowhead_gear_upgrades"))
+                    if items:
+                        detail["items"] = items
+        elif name == "wow.state":
+            sec = str(args.get("section") or "summary").strip()
+            detail["section"] = sec[:40]
+        elif name == "wow.panel":
+            act = str(args.get("action") or "show").strip().lower()
+            detail["action"] = act[:24]
+            if args.get("title"):
+                detail["title"] = str(args["title"]).strip()[:64]
+            opts = args.get("options")
+            if isinstance(opts, list):
+                detail["count"] = len(opts)
+            if isinstance(parsed_result, dict):
+                items = _extract_compact_items(parsed_result, recommended_default=True)
+                if items:
+                    detail["items"] = items
+        elif name == "wow.waypoint":
+            for key in ("action", "label", "query", "zone"):
+                val = args.get(key)
+                if isinstance(val, str) and val.strip():
+                    detail[key] = val.strip()[:64]
+        elif name == "wow.chat":
+            for key in ("action", "target"):
+                val = args.get(key)
+                if isinstance(val, str) and val.strip():
+                    detail[key] = val.strip()[:48]
+        elif name in {"observations.recall", "observations.retain", "vault.search", "vault.read"}:
+            for key in ("query", "topic", "ref", "path"):
+                val = args.get(key)
+                if isinstance(val, str) and val.strip():
+                    detail[key] = val.strip()[:80]
+            if isinstance(parsed_result, dict):
+                for count_key in ("count", "total"):
+                    if isinstance(parsed_result.get(count_key), int):
+                        detail["count"] = parsed_result[count_key]
+                        break
+        return detail or None
+    except Exception:
+        return None
+
+
 @dataclass
 class CallOutcome:
     """What one call established, for the calling loop to render.
@@ -206,14 +411,14 @@ async def run_capability(ex, name: str, args: dict, *, execute, execute_async, s
     tool_ref = ex.ctx.get("_tool_receipt_articles", {}).get(name, ("", ""))[0]
     operation_id = "tool:" + str(call_fields.get("call_id", ""))
 
-    def tool_activity(status: str) -> None:
+    def tool_activity(status: str, result: object = None) -> None:
         if not tool_ref or not ex.ctx.get("run_id"):
             return
         knowledge_activity.emit_operation(
             {"vault.read": "read", "vault.search": "search", "vault.list": "list"}.get(name, "tool"),
             "failed" if status == "error" else status, [tool_ref, *activity_refs],
             operation_id=operation_id, label=name, graph_id=ex.ctx.get("_graph_id", "main"),
-            run_id=str(ex.ctx["run_id"]),
+            run_id=str(ex.ctx["run_id"]), detail=_tool_activity_detail(name, public_args, result),
         )
     call_sig = f"{name}:sha256:" + hashlib.sha256(json.dumps(args, sort_keys=True).encode()).hexdigest()
 
@@ -267,7 +472,7 @@ async def run_capability(ex, name: str, args: dict, *, execute, execute_async, s
                         operation_status = "rejected"
             elif name == "vault.propose" and isinstance(result, str) and result.startswith("Proposal rejected:"):
                 operation_status = "rejected"
-        tool_activity(operation_status)
+        tool_activity(operation_status, result)
         ex.emit(channel, line, str(result).splitlines()[:12], {
             **call_fields, "payload": {"kind": "tool", "name": name, "phase": "result",
                 "status": call_status,

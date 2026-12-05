@@ -15,6 +15,7 @@ import html
 import json
 import re
 import sys
+import time
 from typing import Any
 
 import httpx
@@ -137,6 +138,22 @@ TOOLS = [
                 "zone": {"type": "string", "description": "Zone name (e.g. 'Durotar', 'Orgrimmar') or numeric Wowhead zoneId."},
             },
             "required": ["zone"],
+        },
+    },
+    {
+        "name": "wowhead_gear_upgrades",
+        "description": "Find real level-appropriate WoW: Forever gear upgrades for an equipment slot (chest, legs, head, shoulders, hands, waist, feet, wrist, back, ranged, weapon, finger, neck, trinket) with real WoW item IDs, quality, stats, and where to get each item (quest, dungeon boss, crafted/AH, or vendor).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "slot": {"type": "string", "description": "Equipment slot (e.g. 'chest', 'ranged', 'legs', 'hands', 'feet', 'weapon', 'back')."},
+                "level": {"type": "integer", "minimum": 1, "maximum": 60, "description": "Character level (e.g. 12)."},
+                "class_name": {"type": "string", "description": "Character class (e.g. 'hunter', 'warrior', 'rogue', 'mage')."},
+                "armor_type": {"type": "string", "description": "Optional armor/weapon type filter (e.g. 'leather', 'mail', 'cloth', 'plate', 'bow', 'gun')."},
+                "faction": {"type": "string", "enum": ["horde", "alliance"], "description": "Character faction."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 8, "description": "Max recommended items (default 5)."},
+            },
+            "required": ["slot", "level"],
         },
     },
 ]
@@ -301,6 +318,9 @@ def _parse_everloot_records(raw: Any) -> list[dict[str, Any]]:
     return out
 
 
+_EVERLOOT_BACKOFF_UNTIL: float = 0.0
+
+
 async def _everloot_search_knowledge(
     client: httpx.AsyncClient,
     query: str,
@@ -308,15 +328,20 @@ async def _everloot_search_knowledge(
     record_type: str | None = None,
     limit: int = 5,
 ) -> list[dict[str, Any]]:
+    global _EVERLOOT_BACKOFF_UNTIL
+    if not (query or "").strip() or time.monotonic() < _EVERLOOT_BACKOFF_UNTIL:
+        return []
     cache_key = (query.strip().lower(), record_type, int(limit))
     if cache_key in _EVERLOOT_CACHE:
         return _EVERLOOT_CACHE[cache_key]
     args: dict[str, Any] = {"query": query, "limit": limit}
     if record_type:
         args["recordType"] = record_type
-    raw = _extract_mcp_json(
-        await _http_mcp_call(client, "https://everloot.app/mcp/public", "search_knowledge", args)
-    )
+    raw_res = await _http_mcp_call(client, "https://everloot.app/mcp/public", "search_knowledge", args)
+    if raw_res is None:
+        _EVERLOOT_BACKOFF_UNTIL = time.monotonic() + 60.0
+        return []
+    raw = _extract_mcp_json(raw_res)
     recs = _parse_everloot_records(raw)
     if recs:
         if len(_EVERLOOT_CACHE) > 256:
@@ -500,8 +525,11 @@ async def _hydrate_azeroth_entry(client: httpx.AsyncClient, item: dict[str, Any]
 
 
 async def _search_entities(client: httpx.AsyncClient, query: str, category: str = "all", edition: str = "forever", limit: int = 6) -> dict[str, Any]:
-    limit = max(1, min(15, int(limit)))
+    query = (query or "").strip()
     edition = edition if edition in VALID_EDITIONS else "forever"
+    if not query:
+        return {"query": "", "edition": edition, "count": 0, "error": "query is required", "results": []}
+    limit = max(1, min(15, int(limit)))
     cat_map = {"npcs": "giver", "quests": "quest", "items": "item", "spells": "spell"}
     search_args: dict[str, Any] = {"query": query, "limit": limit}
     if kind := cat_map.get(category):
@@ -568,6 +596,364 @@ def _resolve_zone(zone: str) -> dict[str, Any]:
     return {"query": raw, "matches": matches[:10]}
 
 
+_SLOT_ALIASES: dict[str, str] = {
+    "chest": "chest", "chestplate": "chest", "breastplate": "chest", "vest": "chest", "tunic": "chest", "armor": "chest", "robe": "chest", "body": "chest",
+    "legs": "legs", "pants": "legs", "leggings": "legs", "legguards": "legs", "britches": "legs",
+    "head": "head", "helm": "head", "helmet": "head", "hat": "head", "cap": "head",
+    "shoulder": "shoulder", "shoulders": "shoulder", "pauldrons": "shoulder", "mantle": "shoulder", "spaulders": "shoulder",
+    "hands": "hands", "gloves": "hands", "gauntlets": "hands", "grips": "hands",
+    "waist": "waist", "belt": "waist", "sash": "waist", "girdle": "waist",
+    "feet": "feet", "boots": "feet", "greaves": "feet", "sandals": "feet", "shoes": "feet",
+    "wrist": "wrist", "wrists": "wrist", "bracers": "wrist", "cuffs": "wrist", "bindings": "wrist",
+    "back": "back", "cloak": "back", "cape": "back", "shroud": "back",
+    "ranged": "ranged", "bow": "ranged", "gun": "ranged", "crossbow": "ranged", "wand": "ranged",
+    "weapon": "weapon", "melee": "weapon", "axe": "weapon", "sword": "weapon", "staff": "weapon", "dagger": "weapon", "mace": "weapon", "polearm": "weapon",
+    "finger": "finger", "ring": "finger", "neck": "neck", "necklace": "neck", "amulet": "neck", "trinket": "trinket",
+}
+
+_SLOT_FACT_NAMES: dict[str, set[str]] = {
+    "chest": {"chest"},
+    "legs": {"legs"},
+    "head": {"head"},
+    "shoulder": {"shoulder", "shoulders"},
+    "hands": {"hands"},
+    "waist": {"waist"},
+    "feet": {"feet"},
+    "wrist": {"wrist"},
+    "back": {"back"},
+    "ranged": {"ranged"},
+    "weapon": {"two-hand", "one-hand", "main hand", "off hand"},
+    "finger": {"finger"},
+    "neck": {"neck"},
+    "trinket": {"trinket"},
+}
+
+_SLOT_KEYWORDS: dict[str, list[str]] = {
+    "chest": ["Vest", "Tunic", "Harness", "Jerkin", "Leather Armor", "Breastplate", "Chestguard", "Robe"],
+    "legs": ["Leggings", "Pants", "Britches", "Legguards", "Trousers", "Kilt"],
+    "head": ["Helm", "Helmet", "Cap", "Cowl", "Headband", "Mask"],
+    "shoulder": ["Shoulderpads", "Mantle", "Pauldrons", "Spaulders", "Amice"],
+    "hands": ["Gloves", "Gauntlets", "Grips", "Handwraps"],
+    "waist": ["Belt", "Sash", "Girdle", "Waistguard", "Cord"],
+    "feet": ["Boots", "Greaves", "Footpads", "Sandals", "Sabatons"],
+    "wrist": ["Bracers", "Wristguards", "Bindings", "Cuffs", "Armguards"],
+    "back": ["Cloak", "Cape", "Drape", "Shroud"],
+    "ranged": ["Bow", "Longbow", "Shortbow", "Crossbow", "Rifle", "Blunderbuss", "Musket"],
+    "weapon": ["Axe", "Sword", "Staff", "Spear", "Polearm", "Dagger", "Mace"],
+    "finger": ["Ring", "Band", "Seal", "Signet"],
+    "neck": ["Necklace", "Amulet", "Pendant", "Choker"],
+    "trinket": ["Trinket", "Charm", "Insignia", "Talisman"],
+}
+
+_DUNGEON_WAYPOINTS: dict[str, tuple[int, str, list[float]]] = {
+    "ragefire chasm": (1454, "Orgrimmar", [52.6, 49.0]),
+    "wailing caverns": (1413, "The Barrens", [46.0, 35.7]),
+    "shadowfang keep": (1421, "Silverpine Forest", [44.8, 67.8]),
+    "the deadmines": (1436, "Westfall", [42.6, 71.7]),
+    "deadmines": (1436, "Westfall", [42.6, 71.7]),
+    "blackfathom deeps": (1440, "Ashenvale", [14.5, 14.3]),
+    "razorfen kraul": (1413, "The Barrens", [42.2, 89.6]),
+    "razorfen downs": (1413, "The Barrens", [49.0, 94.0]),
+    "scarlet monastery": (1420, "Tirisfal Glades", [85.3, 32.2]),
+    "gnomeregan": (1426, "Dun Morogh", [24.0, 39.8]),
+    "uldaman": (1418, "Badlands", [42.8, 13.4]),
+    "zul'farrak": (1446, "Tanaris", [38.7, 20.0]),
+}
+
+_QUALITY_NAMES: dict[int, str] = {
+    0: "Poor", 1: "Common", 2: "Uncommon", 3: "Rare", 4: "Epic", 5: "Legendary",
+}
+
+_CLASS_STAT_WEIGHTS: dict[str, dict[str, float]] = {
+    "hunter": {"Agility": 3.5, "AttackPower": 1.8, "RangedAttackPower": 2.0, "Stamina": 1.4, "Intellect": 1.0, "Spirit": 0.3, "Strength": 0.3, "ExtraArmor": 0.04, "SpellPower": 0.0},
+    "rogue": {"Agility": 3.2, "Strength": 1.6, "AttackPower": 1.8, "Stamina": 1.4, "ExtraArmor": 0.04, "SpellPower": 0.0},
+    "warrior": {"Strength": 3.2, "Stamina": 2.0, "Agility": 1.4, "AttackPower": 1.6, "ExtraArmor": 0.15, "SpellPower": 0.0},
+    "paladin": {"Strength": 2.4, "Stamina": 1.8, "Intellect": 1.5, "Spirit": 0.8, "ExtraArmor": 0.10},
+    "shaman": {"Intellect": 2.2, "Agility": 1.8, "Strength": 1.6, "Stamina": 1.5, "Spirit": 1.0, "SpellPower": 2.2, "ExtraArmor": 0.05},
+    "druid": {"Agility": 2.2, "Intellect": 2.0, "Stamina": 1.6, "Strength": 1.5, "Spirit": 1.1, "ExtraArmor": 0.05},
+    "mage": {"Intellect": 2.8, "SpellPower": 3.2, "Stamina": 1.2, "Spirit": 1.2, "ExtraArmor": 0.0},
+    "warlock": {"SpellPower": 3.2, "Stamina": 2.0, "Intellect": 2.2, "Spirit": 0.8, "ExtraArmor": 0.0},
+    "priest": {"Intellect": 2.4, "Spirit": 2.4, "SpellPower": 2.8, "Stamina": 1.3, "ExtraArmor": 0.0},
+}
+
+
+def _infer_armor_types(slot: str, class_name: str, level: int, explicit: str) -> set[str]:
+    if explicit:
+        return {explicit.lower()}
+    if slot in {"finger", "neck", "trinket"}:
+        return set()
+    if slot == "back":
+        return {"cloth"}
+    cls = (class_name or "").strip().lower()
+    if slot == "ranged":
+        if cls in {"mage", "priest", "warlock"}:
+            return {"wand"}
+        return {"bow", "gun", "crossbow"}
+    if slot == "weapon":
+        return set()
+    if cls in {"warrior", "paladin"}:
+        return {"plate", "mail"} if level >= 40 else {"mail", "leather"}
+    if cls in {"hunter", "shaman"}:
+        return {"mail", "leather"} if level >= 40 else {"leather"}
+    if cls in {"rogue", "druid"}:
+        return {"leather"}
+    if cls in {"mage", "priest", "warlock"}:
+        return {"cloth"}
+    return set()
+
+
+def _format_item_source(
+    data: dict[str, Any],
+    quest_meta: dict[str, dict[str, Any]],
+    faction: str,
+) -> tuple[str, dict[str, Any] | None]:
+    sources = data.get("sources") if isinstance(data.get("sources"), list) else []
+    recipes = data.get("recipes") if isinstance(data.get("recipes"), list) else []
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        stype = str(src.get("type") or "").strip()
+        sname = str(src.get("name") or "").strip()
+        if stype.lower() == "quest" and sname:
+            href = str(src.get("href") or "")
+            qinfo = quest_meta.get(href) or {}
+            qzone = str(qinfo.get("zoneName") or "").strip()
+            qcoords = qinfo.get("coordinates")
+            quimap = qinfo.get("uiMapId")
+            qtext = f"Quest: {sname}" + (f" ({qzone})" if qzone else "")
+            wp = None
+            if isinstance(qcoords, list) and len(qcoords) == 2:
+                wp = {
+                    **({"uiMapId": quimap} if quimap is not None else {}),
+                    **({"zone": qzone} if qzone else {}),
+                    "x": qcoords[0],
+                    "y": qcoords[1],
+                    "label": sname,
+                }
+            return qtext, wp
+        if src.get("boss") or src.get("dungeon"):
+            dung = stype or str(src.get("dungeon") or "").replace("-", " ").title()
+            d_wp = _DUNGEON_WAYPOINTS.get(dung.lower())
+            wp = None
+            if d_wp:
+                wp = {"uiMapId": d_wp[0], "zone": d_wp[1], "x": d_wp[2][0], "y": d_wp[2][1], "label": dung}
+            return f"Dungeon drop: {sname} in {dung}" if sname else f"Dungeon drop in {dung}", wp
+        if "vendor" in stype.lower() and sname:
+            return f"Vendor: {sname}", None
+        if sname:
+            return f"{stype}: {sname}" if stype else sname, None
+
+    if recipes:
+        prof = str(recipes[0].get("profession") or "Crafted").strip().title()
+        ah_wp = {"uiMapId": 1454, "zone": "Orgrimmar", "x": 54.0, "y": 63.0, "label": "Orgrimmar Auction House"} if faction != "alliance" else {"uiMapId": 1453, "zone": "Stormwind City", "x": 53.6, "y": 59.8, "label": "Stormwind Auction House"}
+        return f"Crafted ({prof}) or Auction House", ah_wp
+
+    nd = data.get("nativeDetails") if isinstance(data.get("nativeDetails"), dict) else {}
+    binding_key = str((nd.get("binding") or {}).get("key") or "")
+    if binding_key == "OnEquip":
+        ah_wp = {"uiMapId": 1454, "zone": "Orgrimmar", "x": 54.0, "y": 63.0, "label": "Orgrimmar Auction House"} if faction != "alliance" else {"uiMapId": 1453, "zone": "Stormwind City", "x": 53.6, "y": 59.8, "label": "Stormwind Auction House"}
+        return "World Drop / Auction House (BoE)", ah_wp
+    return "World / Dungeon Drop", None
+
+
+async def _search_gear_upgrades(
+    client: httpx.AsyncClient,
+    *,
+    slot: str,
+    level: int,
+    class_name: str = "",
+    armor_type: str = "",
+    faction: str = "horde",
+    limit: int = 5,
+) -> dict[str, Any]:
+    norm_slot = _SLOT_ALIASES.get((slot or "").strip().lower(), (slot or "chest").strip().lower())
+    lvl = max(1, min(60, int(level or 1)))
+    lim = max(1, min(8, int(limit or 5)))
+    allowed_slots = _SLOT_FACT_NAMES.get(norm_slot, {norm_slot})
+    allowed_types = _infer_armor_types(norm_slot, class_name, lvl, (armor_type or "").strip())
+    keywords = list(_SLOT_KEYWORDS.get(norm_slot, [norm_slot.title()]))
+    if norm_slot == "chest" and allowed_types == {"leather"}:
+        keywords = ["Vest", "Tunic", "Harness", "Jerkin", "Leather Armor", "Armor"]
+    elif norm_slot == "chest" and "cloth" in allowed_types:
+        keywords = ["Robe", "Vest", "Tunic", "Vestments"]
+
+    raw_searches = await asyncio.gather(*(
+        _http_mcp_call(client, "https://azeroth.wiki/api/mcp", "search", {"query": kw, "kind": "item", "limit": 25})
+        for kw in keywords[:6]
+    ))
+
+    def _collect(max_req_delta: int) -> list[dict[str, Any]]:
+        seen: dict[str, dict[str, Any]] = {}
+        min_ilvl = max(1, lvl - 2)
+        max_ilvl = min(90, lvl + 11)
+        for res in raw_searches:
+            d = _extract_mcp_json(res)
+            if not isinstance(d, dict):
+                continue
+            for entry in d.get("entries") or []:
+                if not isinstance(entry, dict):
+                    continue
+                facts = entry.get("facts")
+                if not isinstance(facts, list) or len(facts) < 4:
+                    continue
+                f_slot = str(facts[0] or "").strip().lower()
+                f_type = str(facts[1] or "").strip().lower()
+                f_ilvl = facts[2] if isinstance(facts[2], int) else 0
+                f_rlvl = facts[3] if isinstance(facts[3], int) else None
+                if f_slot not in allowed_slots:
+                    continue
+                if allowed_types and f_type not in allowed_types:
+                    continue
+                if f_type in {"cosmetic", "junk", "other"}:
+                    continue
+                if f_rlvl is not None and f_rlvl > lvl + max_req_delta:
+                    continue
+                if not (min_ilvl <= f_ilvl <= max_ilvl):
+                    continue
+                slug = str(entry.get("slug") or entry.get("name") or "")
+                if slug and slug not in seen:
+                    seen[slug] = entry
+        return sorted(seen.values(), key=lambda x: (x["facts"][2] or 0), reverse=True)
+
+    cands = _collect(max_req_delta=4)
+    if len(cands) < lim:
+        cands = _collect(max_req_delta=7)
+
+    # Balance hydration pool: prioritize up to 6 equippable-now items + up to 4 near-term upgrades.
+    eq_now = [c for c in cands if c["facts"][3] is None or c["facts"][3] <= lvl]
+    stretch = [c for c in cands if c["facts"][3] is not None and c["facts"][3] > lvl]
+    to_hydrate = (eq_now[:6] + stretch[:4])[:10]
+    if len(to_hydrate) < 10:
+        seen_paths = {c["path"] for c in to_hydrate if c.get("path")}
+        for c in cands:
+            if len(to_hydrate) >= 10:
+                break
+            if c.get("path") and c["path"] not in seen_paths:
+                seen_paths.add(c["path"])
+                to_hydrate.append(c)
+
+    # Hydrate selected candidates with full stats, quality, and sources in parallel.
+    detail_res = await asyncio.gather(*(
+        _http_mcp_call(client, "https://azeroth.wiki/api/mcp", "get_entity", {"path": c["path"]})
+        for c in to_hydrate
+        if c.get("path")
+    ))
+
+    hydrated_items: list[dict[str, Any]] = []
+    quest_hrefs: set[str] = set()
+    for raw_det in detail_res:
+        det = _extract_mcp_json(raw_det)
+        if not isinstance(det, dict):
+            continue
+        data = det.get("data")
+        if not isinstance(data, dict):
+            continue
+        item_id = data.get("id")
+        if not isinstance(item_id, int) or item_id <= 0:
+            continue
+        quality = int(data.get("quality") or 0)
+        if quality < 1:  # Skip Poor/grey trash
+            continue
+        # Skip opposite-faction tagged items/quests if obvious
+        sources = data.get("sources") if isinstance(data.get("sources"), list) else []
+        for src in sources:
+            if isinstance(src, dict) and str(src.get("type") or "").lower() == "quest" and src.get("href"):
+                quest_hrefs.add(str(src["href"]))
+        hydrated_items.append(data)
+
+    # Hydrate quest sources (zone + giver coords) in parallel
+    quest_meta: dict[str, dict[str, Any]] = {}
+    if quest_hrefs:
+        q_list = list(quest_hrefs)[:6]
+        q_dets = await asyncio.gather(*(
+            _http_mcp_call(client, "https://azeroth.wiki/api/mcp", "get_entity", {"path": qp})
+            for qp in q_list
+        ))
+        for qp, raw_q in zip(q_list, q_dets):
+            qd = _extract_mcp_json(raw_q)
+            qrec = qd.get("data") if isinstance(qd, dict) and isinstance(qd.get("data"), dict) else {}
+            if isinstance(qrec, dict):
+                qfac = str(qrec.get("faction") or "").strip().lower()
+                locs = qrec.get("locations") if isinstance(qrec.get("locations"), list) else []
+                loc0 = locs[0] if locs and isinstance(locs[0], dict) else {}
+                quest_meta[qp] = {
+                    "faction": qfac,
+                    "zoneName": loc0.get("zoneName") or qrec.get("zoneName") or "",
+                    "uiMapId": loc0.get("uiMapId") or qrec.get("uiMapId"),
+                    "coordinates": loc0.get("coordinates") or qrec.get("coordinates"),
+                }
+
+    weights = _CLASS_STAT_WEIGHTS.get((class_name or "").strip().lower(), {})
+    fac_norm = (faction or "horde").strip().lower()
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for data in hydrated_items:
+        # Filter out opposite-faction-only quest rewards
+        sources = data.get("sources") if isinstance(data.get("sources"), list) else []
+        wrong_fac = False
+        for src in sources:
+            if isinstance(src, dict) and str(src.get("type") or "").lower() == "quest":
+                qfac = str((quest_meta.get(str(src.get("href") or "")) or {}).get("faction") or "")
+                if qfac and fac_norm and qfac not in {fac_norm, "both", "neutral"}:
+                    wrong_fac = True
+                    break
+        if wrong_fac:
+            continue
+
+        nd = data.get("nativeDetails") if isinstance(data.get("nativeDetails"), dict) else {}
+        stats = nd.get("stats") if isinstance(nd.get("stats"), dict) else (data.get("stats") if isinstance(data.get("stats"), dict) else {})
+        armor = int(nd.get("armor") or 0)
+        quality = int(data.get("quality") or 1)
+        ilvl = int(data.get("itemLevel") or 0)
+        rlvl = int(data.get("level") or 0)
+        how_to_get, wp = _format_item_source(data, quest_meta, fac_norm)
+
+        score = ilvl * 1.1 + quality * 6.0 + armor * 0.06
+        default_w = 0.2 if weights else 1.0
+        for stat_k, stat_v in stats.items():
+            if isinstance(stat_v, (int, float)):
+                score += float(stat_v) * weights.get(stat_k, default_w)
+        if rlvl <= lvl:
+            score += 7.0  # Equippable right now bonus
+        elif rlvl <= lvl + 3:
+            score += 2.5  # Near-term upgrade bonus
+        else:
+            score -= (rlvl - lvl) * 1.5
+        if sources or data.get("recipes"):
+            score += 4.0  # Concrete known source bonus
+
+        item_id = int(data["id"])
+        row: dict[str, Any] = {
+            "id": item_id,
+            "name": str(data.get("name") or ""),
+            "quality": quality,
+            "quality_name": _QUALITY_NAMES.get(quality, "Common"),
+            "slot": norm_slot,
+            "armor_type": str(data.get("type") or "").title(),
+            "item_level": ilvl,
+            "req_level": rlvl,
+            "equippable_now": rlvl <= lvl,
+            **({"armor": armor} if armor > 0 else {}),
+            **({"stats": stats} if stats else {}),
+            "how_to_get": how_to_get,
+            **({"waypoint": wp} if wp else {}),
+            "wowhead_url": f"https://www.wowhead.com/forever/item={item_id}",
+        }
+        scored.append((score, row))
+
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    # Keep a great mix: prioritize items with distinct names/sources
+    picked = [row for _, row in scored[:lim]]
+    return {
+        "slot": norm_slot,
+        "level": lvl,
+        "class_name": class_name or None,
+        "armor_types": sorted(allowed_types),
+        "faction": fac_norm,
+        "count": len(picked),
+        "items": picked,
+    }
+
+
 async def handle_call(client: httpx.AsyncClient, name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "wowhead_search":
         return await _search_entities(
@@ -588,6 +974,16 @@ async def handle_call(client: httpx.AsyncClient, name: str, args: dict[str, Any]
         return await _fetch_news(client, str(args.get("edition") or "forever"), int(args.get("limit") or 8))
     if name == "wowhead_zone_map":
         return _resolve_zone(str(args.get("zone") or args.get("query") or ""))
+    if name == "wowhead_gear_upgrades":
+        return await _search_gear_upgrades(
+            client,
+            slot=str(args.get("slot") or "chest"),
+            level=int(args.get("level") or 1),
+            class_name=str(args.get("class_name") or ""),
+            armor_type=str(args.get("armor_type") or ""),
+            faction=str(args.get("faction") or "horde"),
+            limit=int(args.get("limit") or 5),
+        )
     raise ValueError(f"Unknown tool: {name}")
 
 

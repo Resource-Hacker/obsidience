@@ -714,6 +714,264 @@ def _sanitize_display_markdown(text: str, max_len: int) -> str:
     return cleaned[:max_len]
 
 
+def _sanitize_turn_items(raw_items: Any) -> list[dict[str, Any]]:
+    """Sanitize compact WoW item records for safe wire transport (no pipes/tildes)."""
+    if not isinstance(raw_items, list):
+        return []
+    out: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+    for row in raw_items[:12]:
+        if not isinstance(row, dict):
+            continue
+        try:
+            iid = int(row.get("id") or row.get("itemId") or 0)
+        except (TypeError, ValueError):
+            continue
+        name = _sanitize_panel_text(row.get("name") or row.get("itemName") or "", 72)
+        if iid <= 0 or not name or iid in seen_ids:
+            continue
+        seen_ids.add(iid)
+        try:
+            q = max(0, min(6, int(row.get("quality") if row.get("quality") is not None else row.get("itemQuality", 1))))
+        except (TypeError, ValueError):
+            q = 1
+        entry: dict[str, Any] = {"id": iid, "name": name, "quality": q}
+        if row.get("recommended"):
+            entry["recommended"] = True
+        out.append(entry)
+        if len(out) >= 8:
+            break
+    return out
+
+
+def _record_turn_items(bag: dict[int, dict[str, Any]], raw_items: Any, *, recommended_override: bool | None = None) -> None:
+    for item in _sanitize_turn_items(raw_items):
+        iid = int(item["id"])
+        rec = bool(item.get("recommended")) if recommended_override is None else bool(recommended_override)
+        existing = bag.get(iid)
+        if existing is None:
+            entry = {"id": iid, "name": item["name"], "quality": item["quality"]}
+            if rec:
+                entry["recommended"] = True
+            bag[iid] = entry
+        else:
+            if rec:
+                existing["recommended"] = True
+            if item["quality"] > int(existing.get("quality") or 0):
+                existing["quality"] = item["quality"]
+
+
+def _attach_items_to_panel(panel: dict[str, Any] | None, turn_items: dict[int, dict[str, Any]]) -> dict[str, Any] | None:
+    """Copy a panel dict and auto-attach itemId/itemName/itemQuality to options mentioning known items."""
+    if not isinstance(panel, dict):
+        return panel
+    out = copy.deepcopy(panel)
+    options = out.get("options")
+    if not isinstance(options, list) or not options:
+        return out
+    # Register any itemIds already present on the panel options first.
+    for opt in options:
+        if isinstance(opt, dict) and opt.get("itemId"):
+            _record_turn_items(turn_items, [{
+                "id": opt.get("itemId"),
+                "name": opt.get("itemName") or opt.get("label") or "",
+                "quality": opt.get("itemQuality") if opt.get("itemQuality") is not None else 1,
+                "recommended": True,
+            }], recommended_override=True)
+    if not turn_items:
+        return out
+    ordered_items = sorted(turn_items.values(), key=lambda it: len(str(it.get("name") or "")), reverse=True)
+    for opt in options:
+        if not isinstance(opt, dict) or opt.get("itemId"):
+            continue
+        haystack = f"{opt.get('label') or ''} {opt.get('detail') or ''}".lower()
+        for it in ordered_items:
+            nm = str(it.get("name") or "").strip()
+            if len(nm) >= 4 and nm.lower() in haystack:
+                opt["itemId"] = int(it["id"])
+                opt["itemName"] = nm
+                opt["itemQuality"] = int(it.get("quality") or 1)
+                it["recommended"] = True
+                break
+    return out
+
+
+_SKIP_TRACE_TOOLS = frozenset({"task.complete", "task.status"})
+
+
+def _humanize_activity_step(
+    tool_name: str,
+    op_kind: str = "tool",
+    detail_dict: dict[str, Any] | None = None,
+    args_dict: dict[str, Any] | None = None,
+    obs_text: str = "",
+    *,
+    is_error: bool = False,
+    is_running: bool = False,
+    refs_count: int = 0,
+) -> tuple[str, str, str, str, str] | None:
+    """Return ``(kind, title, detail, skill_label, dedup_sig)`` or ``None`` to omit internal steps."""
+    raw_name = str(tool_name or op_kind or "").strip()
+    lower = raw_name.lower()
+    if lower in _SKIP_TRACE_TOOLS:
+        return None
+    det = detail_dict if isinstance(detail_dict, dict) else {}
+    args = args_dict if isinstance(args_dict, dict) else {}
+    err_txt = str(det.get("error") or "").strip()
+    if not err_txt and is_error and obs_text:
+        err_txt = obs_text[:80]
+    count_val = det.get("count") if isinstance(det.get("count"), int) else None
+
+    if lower == "mcp.call":
+        server = str(det.get("server") or args.get("server") or "").strip()
+        mtool = str(det.get("tool") or args.get("tool") or "").strip()
+        inner = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
+        for _ in range(3):
+            nested = inner.get("arguments")
+            if isinstance(nested, dict) and (
+                inner.get("server") == server or inner.get("tool") == mtool or set(inner.keys()) <= {"server", "tool", "arguments"}
+            ):
+                inner = nested
+            else:
+                break
+        query = str(det.get("query") or inner.get("query") or "").strip()
+        slot = str(det.get("slot") or inner.get("slot") or "").strip()
+        lvl = det.get("level") or inner.get("level")
+        cls_name = str(det.get("class_name") or inner.get("class_name") or "").strip()
+        zone = str(det.get("zone") or inner.get("zone") or "").strip()
+        etype = str(det.get("entity_type") or inner.get("entity_type") or "").strip()
+        eid = det.get("entity_id") or inner.get("entity_id") or det.get("id") or inner.get("id")
+        ename = str(det.get("entity_name") or "").strip()
+
+        if mtool == "wowhead_gear_upgrades":
+            title = "Gear Upgrades"
+            parts = []
+            if lvl:
+                parts.append(f"Lv {lvl}")
+            if cls_name:
+                parts.append(cls_name.title())
+            if slot:
+                parts.append(slot.title())
+            head = " ".join(parts) or "Best upgrades"
+            if err_txt:
+                desc = err_txt
+            elif count_val is not None:
+                desc = f"{head} · {count_val} picks"
+            else:
+                desc = f"{head} · searching..." if is_running else head
+            return ("search", title, desc, "Gear Upgrades", f"mcp:gear:{slot.lower()}:{lvl}")
+
+        if mtool == "wowhead_search":
+            title = "Wowhead Search"
+            qdisp = query or ename or "database"
+            if err_txt:
+                desc = f"{qdisp} · {err_txt}"
+            elif count_val is not None:
+                desc = f"{qdisp} · {count_val} hits"
+            else:
+                desc = f"{qdisp} · searching..." if is_running else qdisp
+            return ("search", title, desc, "Wowhead", f"mcp:wh_search:{qdisp.lower()}")
+
+        if mtool == "wowhead_tooltip":
+            title = "Item Lookup" if etype == "item" else "Wowhead Lookup"
+            target_s = ename or (f"{etype} #{eid}" if etype and eid else str(eid or query or "details"))
+            desc = err_txt or target_s
+            return ("search", title, desc, "Wowhead", f"mcp:wh_tip:{etype}:{eid or ename.lower()}")
+
+        if mtool == "wowhead_zone_map":
+            title = "Zone Map"
+            desc = err_txt or zone or "Zone coordinates"
+            return ("search", title, desc, "Wowhead", f"mcp:wh_zone:{zone.lower()}")
+
+        if server == "everloot":
+            title = "Everloot Lookup"
+            qdisp = query or ename or mtool.replace("_", " ").title()
+            desc = f"{qdisp} · {count_val} hits" if count_val is not None and not err_txt else (err_txt or qdisp)
+            return ("search", title, desc, "Everloot", f"mcp:everloot:{mtool}:{qdisp.lower()}")
+
+        if server == "azeroth_wiki":
+            title = "Azeroth Wiki"
+            qdisp = ename or query or str(det.get("path") or inner.get("path") or mtool).strip()
+            desc = f"{qdisp} · {count_val} hits" if count_val is not None and not err_txt else (err_txt or qdisp)
+            return ("search", title, desc, "Azeroth Wiki", f"mcp:awiki:{mtool}:{qdisp.lower()}")
+
+        nice_srv = server.replace("_", " ").title() if server else "MCP"
+        nice_tool = mtool.replace("_", " ").title() if mtool else "Lookup"
+        title = f"{nice_srv}: {nice_tool}"[:44]
+        desc = err_txt or query or (f"{count_val} results" if count_val is not None else ("running..." if is_running else "completed"))
+        return ("search", title, desc, nice_srv, f"mcp:{server}:{mtool}:{query.lower()}")
+
+    if lower == "mcp.inspect":
+        srv = str(args.get("server") or det.get("server") or "servers").strip()
+        return ("search", "Inspect Tools", f"Checked {srv} schema", "MCP", f"mcp:inspect:{srv.lower()}")
+
+    if lower == "wow.state":
+        sec = str(det.get("section") or args.get("section") or "summary").strip()
+        sec_low = sec.lower()
+        title = {
+            "quests": "Quest Log",
+            "gear": "Equipped Gear",
+            "professions": "Professions",
+            "bags": "Inventory",
+            "talents": "Talents",
+            "summary": "Character Sheet",
+        }.get(sec_low, f"WoW {sec.title()}")
+        desc = err_txt or f"Live {sec_low} snapshot"
+        return ("context", title, desc, "Character Sheet", f"wow:state:{sec_low}")
+
+    if lower == "wow.panel":
+        act = str(det.get("action") or args.get("action") or "show").strip().lower()
+        if act == "close":
+            return ("tool", "Close Choices", "Dismissed choice drawer", "Choices", "wow:panel:close")
+        title_arg = str(det.get("title") or args.get("title") or "").strip()
+        opt_n = count_val if count_val is not None else (len(args["options"]) if isinstance(args.get("options"), list) else None)
+        if opt_n is not None:
+            desc = f"{opt_n} choices ready" + (f" · {title_arg}" if title_arg else "")
+        else:
+            desc = title_arg or "Choices staged"
+        return ("tool", "Stage Choices", err_txt or desc, "Choices", "wow:panel:show")
+
+    if lower == "wow.waypoint":
+        act = str(det.get("action") or args.get("action") or "set").strip().lower()
+        if act == "clear":
+            return ("tool", "Clear Waypoint", "Removed map pin", "Waypoint", "wow:wp:clear")
+        lbl = str(det.get("label") or args.get("label") or det.get("query") or args.get("query") or det.get("zone") or args.get("zone") or "Destination").strip()
+        return ("tool", "Pin Waypoint", err_txt or lbl, "Waypoint", f"wow:wp:{lbl.lower()}")
+
+    if lower == "wow.chat":
+        act = str(det.get("action") or args.get("action") or "say").strip().lower()
+        tgt = str(det.get("target") or args.get("target") or "").strip()
+        desc = f"/{act}" + (f" -> {tgt}" if tgt else "")
+        return ("tool", "In-Game Chat", err_txt or desc, "In-Game Chat", f"wow:chat:{act}:{tgt.lower()}")
+
+    if lower in {"observations.recall", "hindsight recall", "memories recalled"}:
+        q = str(det.get("query") or args.get("query") or "").strip()
+        n = count_val if count_val is not None else refs_count
+        desc = (f"{q} · {n} memories" if q and n else (q or (f"{n} memories recalled" if n else "Checked character memory")))
+        return ("memory", "Recall Memory", err_txt or desc, "Memory", f"mem:recall:{q.lower()}")
+
+    if lower == "observations.retain":
+        topic = str(det.get("topic") or args.get("topic") or "").strip()
+        return ("memory", "Save Memory", err_txt or topic or "Stored in Hindsight", "Memory", f"mem:retain:{topic.lower()}")
+
+    if lower in {"vault.read", "vault.search", "vault.list"} or op_kind in {"read", "search", "list"}:
+        q = str(det.get("query") or args.get("query") or det.get("ref") or args.get("ref") or det.get("path") or args.get("path") or "").strip()
+        if lower == "vault.read":
+            title = "Read Dossier"
+        elif lower == "vault.search":
+            title = "Search Lore"
+        elif lower == "vault.list":
+            title = "Browse Lore"
+        else:
+            title = raw_name[:44]
+        desc = err_txt or q or (f"{refs_count} articles" if refs_count else ("searching..." if is_running else "done"))
+        return ("knowledge", title, desc, "Lore Vault", f"vault:{lower}:{q.lower()}")
+
+    nice_title = raw_name.replace("_", " ").replace(".", " ").title()[:44]
+    desc = err_txt or ("running..." if is_running else "completed")
+    return (op_kind or "tool", nice_title, desc, nice_title, f"op:{lower}")
+
+
 def _build_companion_speech_payload(
     panel_or_none: dict[str, Any] | None,
     spoken_text: str,
@@ -726,6 +984,7 @@ def _build_companion_speech_payload(
     activity_payload: dict[str, Any] | None = None,
     user_prompt: str = "",
     turn_id: str = "",
+    items: list[dict[str, Any]] | None = None,
 ) -> tuple[str, dict[str, Any]] | None:
     """Build sanitized ``OBSCMD~PANEL~SHOW~<json>~END`` payload for talking-head drawer sync."""
     clean_speech = _sanitize_panel_text(_strip_markdown_for_speech(spoken_text), _MAX_SPEECH_CHARS)
@@ -778,6 +1037,10 @@ def _build_companion_speech_payload(
     if clean_turn_id:
         payload_dict["turnId"] = clean_turn_id
 
+    clean_items = _sanitize_turn_items(items)
+    if clean_items:
+        payload_dict["items"] = clean_items
+
     if isinstance(activity_payload, dict):
         payload_dict["activity"] = _sanitize_activity_payload(activity_payload)
 
@@ -790,6 +1053,12 @@ def _build_companion_speech_payload(
         if len(compact_json) > _MAX_PANEL_JSON_CHARS:
             payload_dict.pop("activity", None)
             compact_json = json.dumps(payload_dict, ensure_ascii=False, separators=(",", ":"))
+    if len(compact_json) > _MAX_PANEL_JSON_CHARS and isinstance(payload_dict.get("items"), list):
+        while len(compact_json) > _MAX_PANEL_JSON_CHARS and payload_dict["items"]:
+            payload_dict["items"].pop()
+            compact_json = json.dumps(payload_dict, ensure_ascii=False, separators=(",", ":"))
+        if not payload_dict["items"]:
+            payload_dict.pop("items", None)
     if len(compact_json) > _MAX_PANEL_JSON_CHARS:
         has_segs = "speechSegments" in payload_dict
         excess = len(compact_json) - _MAX_PANEL_JSON_CHARS + 16
@@ -825,6 +1094,7 @@ def _push_companion_speech(
     activity_payload: dict[str, Any] | None = None,
     user_prompt: str = "",
     turn_id: str = "",
+    items: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     """Sync Squancher's spoken reply and talking-head state into the in-game drawer."""
     built = _build_companion_speech_payload(
@@ -838,6 +1108,7 @@ def _push_companion_speech(
         activity_payload=activity_payload,
         user_prompt=user_prompt,
         turn_id=turn_id,
+        items=items,
     )
     if built is None:
         return None
@@ -2258,11 +2529,15 @@ class SquancherRuntime:
                             break
 
             pl_zone = ""
+            pl_subzone = ""
             if isinstance(live_ctx, dict) and isinstance(live_ctx.get("player"), dict):
-                pl_zone = str(live_ctx["player"].get("zone") or "")
-            context_detail = pl_zone or live_source
+                pl_zone = str(live_ctx["player"].get("zone") or "").strip()
+                pl_subzone = str(live_ctx["player"].get("subZone") or "").strip()
+            loc_parts = [p for p in (pl_zone, pl_subzone) if p]
+            loc_label = " · ".join(dict.fromkeys(loc_parts)) if loc_parts else live_source
+            context_detail = loc_label
             if isinstance(live_ctx, dict) and isinstance(live_ctx.get("target"), dict) and live_ctx["target"].get("name"):
-                context_detail = f"{context_detail} | Target: {live_ctx['target']['name']}".strip(" |")
+                context_detail = f"{context_detail} · Target: {live_ctx['target']['name']}".strip(" ·")
 
             is_proactive_turn = (
                 str(source or "").lower().startswith("proactive")
@@ -2275,30 +2550,28 @@ class SquancherRuntime:
             activity_steps: list[dict[str, Any]] = [
                 {
                     "n": 1,
-                    "kind": "turn",
-                    "title": "Proactive Event" if is_proactive_turn else "Owner Cue",
-                    "detail": _sanitize_panel_text(cleaned, 120),
-                    "state": "done",
-                    "ms": 0,
-                },
-                {
-                    "n": 2,
                     "kind": "context",
-                    "title": "Live WoW Moment",
+                    "title": "Proactive Cue" if is_proactive_turn else "Live Context",
                     "detail": _sanitize_panel_text(context_detail, 120),
                     "state": "done",
                     "ms": int(round((time.monotonic() - turn_started) * 1000)),
+                    "_sig": "ctx:live",
+                    "_repeat": 1,
                 },
                 {
-                    "n": 3,
+                    "n": 2,
                     "kind": "think",
                     "title": "Squancher Reasoning",
-                    "detail": "Checking memory & knowledge",
+                    "detail": "Reading moment & memory...",
                     "state": "running",
                     "ms": int(round((time.monotonic() - turn_started) * 1000)),
+                    "_sig": "think:live",
+                    "_repeat": 1,
                 },
             ]
             op_step_index: dict[str, int] = {}
+            sig_step_index: dict[str, int] = {"ctx:live": 0, "think:live": 1}
+            turn_items: dict[int, dict[str, Any]] = {}
 
             def _record_ref(raw_ref: Any) -> None:
                 if not isinstance(raw_ref, str):
@@ -2315,7 +2588,73 @@ class SquancherRuntime:
                 if sk and sk not in active_skills:
                     active_skills.append(sk)
 
+            def _upsert_step(
+                *,
+                op_id: str | None,
+                kind: str,
+                title: str,
+                detail: str,
+                state: str,
+                ms: int,
+                dedup_sig: str,
+                from_trace: bool = False,
+            ) -> None:
+                if op_id and op_id in op_step_index:
+                    idx = op_step_index[op_id]
+                    st = activity_steps[idx]
+                    st["kind"] = kind
+                    st["title"] = title[:64]
+                    if detail:
+                        st["detail"] = _sanitize_panel_text(detail, 120)
+                    st["state"] = state
+                    st["ms"] = ms
+                    return
+                if dedup_sig in sig_step_index:
+                    idx = sig_step_index[dedup_sig]
+                    st = activity_steps[idx]
+                    if op_id:
+                        op_step_index[op_id] = idx
+                    if not from_trace:
+                        st["_repeat"] = int(st.get("_repeat") or 1) + 1
+                    st["kind"] = kind
+                    st["title"] = title[:64]
+                    if detail and (not from_trace or not st.get("detail") or st.get("detail") in {"running...", "completed"}):
+                        st["detail"] = _sanitize_panel_text(detail, 120)
+                    if not from_trace or st.get("state") == "running":
+                        st["state"] = state
+                        st["ms"] = ms
+                    return
+                if len(activity_steps) >= 12:
+                    return
+                idx = len(activity_steps)
+                if op_id:
+                    op_step_index[op_id] = idx
+                sig_step_index[dedup_sig] = idx
+                activity_steps.append({
+                    "n": idx + 1,
+                    "kind": kind,
+                    "title": title[:64],
+                    "detail": _sanitize_panel_text(detail, 120),
+                    "state": state,
+                    "ms": ms,
+                    "_sig": dedup_sig,
+                    "_repeat": 1,
+                })
+
             def _snapshot_activity(phase: str, *, reply_preview: str = "") -> dict[str, Any]:
+                out_steps: list[dict[str, Any]] = []
+                for idx, st in enumerate(activity_steps[:12], start=1):
+                    rep = int(st.get("_repeat") or 1)
+                    base_title = str(st.get("title") or "")
+                    shown_title = f"{base_title} (x{rep})" if rep >= 2 else base_title
+                    out_steps.append({
+                        "n": idx,
+                        "kind": str(st.get("kind") or "step"),
+                        "title": shown_title[:64],
+                        "detail": str(st.get("detail") or ""),
+                        "state": str(st.get("state") or "done"),
+                        "ms": int(st.get("ms") or 0),
+                    })
                 return {
                     "status": phase,
                     "phase": phase,
@@ -2327,7 +2666,7 @@ class SquancherRuntime:
                     "activeRefs": list(active_refs[:24]),
                     "activeSkills": list(active_skills[:16]),
                     "activePeople": list(active_people[:8]),
-                    "steps": [dict(s) for s in activity_steps[:12]],
+                    "steps": out_steps,
                 }
 
             stream_activity = LIVE_INBOX.reader_open() or (live_ctx is not None)
@@ -2372,16 +2711,16 @@ class SquancherRuntime:
                             refs = [r for r in (ev.get("refs") or []) if isinstance(r, str)]
                             for r in refs:
                                 _record_ref(r)
-                            if refs and "packet" not in op_step_index:
-                                op_step_index["packet"] = len(activity_steps)
-                                activity_steps.append({
-                                    "n": len(activity_steps) + 1,
-                                    "kind": "knowledge",
-                                    "title": "Knowledge Packet",
-                                    "detail": f"{len(refs)} articles",
-                                    "state": "done",
-                                    "ms": elapsed,
-                                })
+                            if refs:
+                                _upsert_step(
+                                    op_id="packet",
+                                    kind="knowledge",
+                                    title="Knowledge Packet",
+                                    detail=f"{len(refs)} lore & guide notes",
+                                    state="done",
+                                    ms=elapsed,
+                                    dedup_sig="knowledge:packet",
+                                )
                         elif ev.get("type") == "operation" and isinstance(ev.get("operation"), dict):
                             op = ev["operation"]
                             op_run = str(op.get("run_id") or "")
@@ -2393,33 +2732,41 @@ class SquancherRuntime:
                             op_label = str(op.get("label") or op_kind)
                             op_status = str(op.get("status") or "running")
                             op_id = str(op.get("id") or f"{op_kind}:{op_label}")
-                            for r in op.get("refs") or []:
+                            op_detail = op.get("detail") if isinstance(op.get("detail"), dict) else {}
+                            op_refs = [r for r in (op.get("refs") or []) if isinstance(r, str)]
+                            for r in op_refs:
                                 _record_ref(r)
-                            if op_kind == "tool" or op_label.startswith(("wow.", "mcp.", "observations.", "vault.")):
-                                _record_skill(op_label)
+                            if isinstance(op_detail.get("items"), list):
+                                _record_turn_items(turn_items, op_detail["items"])
                             if op_kind == "context":
                                 continue
                             step_state = (
                                 "running"
                                 if op_status == "running"
-                                else ("error" if op_status in {"failed", "interrupted"} else "done")
+                                else ("error" if op_status in {"failed", "interrupted", "rejected"} else "done")
                             )
-                            detail_txt = f"{len(op.get('refs') or [])} refs" if op_kind in {"read", "search"} else op_status
-                            if op_id in op_step_index:
-                                idx = op_step_index[op_id]
-                                activity_steps[idx]["state"] = step_state
-                                activity_steps[idx]["ms"] = elapsed
-                                activity_steps[idx]["detail"] = detail_txt
-                            elif len(activity_steps) < 12:
-                                op_step_index[op_id] = len(activity_steps)
-                                activity_steps.append({
-                                    "n": len(activity_steps) + 1,
-                                    "kind": op_kind,
-                                    "title": op_label[:64],
-                                    "detail": detail_txt,
-                                    "state": step_state,
-                                    "ms": elapsed,
-                                })
+                            human = _humanize_activity_step(
+                                op_label,
+                                op_kind=op_kind,
+                                detail_dict=op_detail,
+                                is_error=(step_state == "error"),
+                                is_running=(step_state == "running"),
+                                refs_count=len(op_refs),
+                            )
+                            if human is None:
+                                continue
+                            h_kind, h_title, h_detail, h_skill, h_sig = human
+                            if h_skill:
+                                _record_skill(h_skill)
+                            _upsert_step(
+                                op_id=op_id,
+                                kind=h_kind,
+                                title=h_title,
+                                detail=h_detail,
+                                state=step_state,
+                                ms=elapsed,
+                                dedup_sig=h_sig,
+                            )
                         else:
                             continue
 
@@ -2481,8 +2828,9 @@ class SquancherRuntime:
                 activity.unsubscribe(act_queue)
                 self.store.finish_turn(turn_id, CONVERSATION_ID, reply_text, sent_actions, ok=ok)
 
-            # Merge trace packet refs and tool calls into the final activity summary.
+            # Merge trace packet refs, tool calls, and any discovered items into the final summary.
             total_ms = int(round((time.monotonic() - turn_started) * 1000))
+            waypoint_pinned = False
             for item in result.get("trace") or []:
                 if not isinstance(item, dict):
                     continue
@@ -2491,25 +2839,83 @@ class SquancherRuntime:
                         _record_ref(r)
                 tool_name = item.get("tool")
                 if isinstance(tool_name, str) and tool_name and not item.get("not_dispatched"):
-                    _record_skill(tool_name)
-                    trace_key = f"trace:{tool_name}:{len(op_step_index)}"
-                    if not any(s.get("title") == tool_name for s in activity_steps) and len(activity_steps) < 12:
-                        op_step_index[trace_key] = len(activity_steps)
-                        activity_steps.append({
-                            "n": len(activity_steps) + 1,
-                            "kind": "tool",
-                            "title": tool_name[:64],
-                            "detail": "ok" if not item.get("error") else "error",
-                            "state": "error" if item.get("error") else "done",
-                            "ms": total_ms,
-                        })
-            if len(activity_steps) >= 3 and activity_steps[2].get("kind") == "think":
-                activity_steps[2]["state"] = "done" if ok else "error"
-                fail_detail = error_msg or reply_text or "failed"
-                activity_steps[2]["detail"] = (
-                    f"{len(active_refs)} refs, {len(active_skills)} skills" if ok else _sanitize_panel_text(fail_detail, 100)
-                )
-                activity_steps[2]["ms"] = total_ms
+                    if tool_name == "wow.waypoint" and not item.get("error"):
+                        waypoint_pinned = True
+                    t_args = item.get("args") if isinstance(item.get("args"), dict) else {}
+                    t_obs = str(item.get("obs") or "")
+                    t_parsed = _parse_obs_json(t_obs)
+                    if isinstance(t_parsed, dict):
+                        if isinstance(t_parsed.get("items"), list):
+                            _record_turn_items(turn_items, t_parsed["items"])
+                        elif isinstance(t_parsed.get("text"), str) and t_parsed["text"].strip().startswith("{"):
+                            inner_obs = _parse_obs_json(t_parsed["text"])
+                            if isinstance(inner_obs.get("items"), list):
+                                _record_turn_items(turn_items, inner_obs["items"])
+                    human = _humanize_activity_step(
+                        tool_name,
+                        op_kind="tool",
+                        args_dict=t_args,
+                        obs_text=t_obs,
+                        is_error=bool(item.get("error")),
+                        is_running=False,
+                    )
+                    if human is None:
+                        continue
+                    h_kind, h_title, h_detail, h_skill, h_sig = human
+                    if h_skill:
+                        _record_skill(h_skill)
+                    _upsert_step(
+                        op_id=None,
+                        kind=h_kind,
+                        title=h_title,
+                        detail=h_detail,
+                        state="error" if item.get("error") else "done",
+                        ms=total_ms,
+                        dedup_sig=h_sig,
+                        from_trace=True,
+                    )
+
+            active_panel_for_speech = _attach_items_to_panel(self.active_panel(), turn_items) if panel_shown else None
+            turn_items_list = sorted(
+                turn_items.values(),
+                key=lambda it: (0 if it.get("recommended") else 1, -int(it.get("quality") or 0)),
+            )[:8]
+
+            # Replace transient "Squancher Reasoning" placeholder with a clean final outcome step at the bottom.
+            activity_steps = [st for st in activity_steps if st.get("_sig") != "think:live"]
+            if not ok:
+                outcome_title = "Turn Failed"
+                outcome_detail = _sanitize_panel_text(error_msg or reply_text or "failed", 100)
+                outcome_state = "error"
+            elif active_panel_for_speech and active_panel_for_speech.get("options"):
+                n_opts = len(active_panel_for_speech["options"])
+                outcome_title = "Choices Ready"
+                extra_links = f" · {len(turn_items_list)} item links" if turn_items_list else ""
+                outcome_detail = f"{n_opts} picks staged{extra_links}"
+                outcome_state = "done"
+            elif waypoint_pinned:
+                outcome_title = "Waypoint Pinned"
+                outcome_detail = "Map pin & voice reply sent"
+                outcome_state = "done"
+            elif sent_actions:
+                outcome_title = "Spoke In-Game"
+                outcome_detail = f"{len(sent_actions)} chat action(s) sent"
+                outcome_state = "done"
+            else:
+                outcome_title = "Reply Ready"
+                extra_links = f" · {len(turn_items_list)} item links" if turn_items_list else ""
+                outcome_detail = f"{len(active_refs)} notes{extra_links}" if active_refs else "Spoken reply sent"
+                outcome_state = "done"
+            activity_steps.append({
+                "n": len(activity_steps) + 1,
+                "kind": "reply",
+                "title": outcome_title,
+                "detail": outcome_detail,
+                "state": outcome_state,
+                "ms": total_ms,
+                "_sig": "reply:final",
+                "_repeat": 1,
+            })
 
             # Deliver the in-game speech bubble and voice IMMEDIATELY before any background
             # Hindsight retention, window rebasing, or Reader feed export.
@@ -2529,7 +2935,6 @@ class SquancherRuntime:
             spoke_in_game = False
             speech_delivery: dict[str, Any] | None = None
             if reply_eligible and spoken_clean and (will_speak or panel_shown or live_ctx is not None):
-                active_panel_for_speech = self.active_panel() if panel_shown else None
                 try:
                     speech_delivery = await asyncio.to_thread(
                         _push_companion_speech,
@@ -2549,6 +2954,7 @@ class SquancherRuntime:
                             else ""
                         ),
                         turn_id=turn_id,
+                        items=turn_items_list or None,
                     )
                     spoke_in_game = (
                         use_in_wow_voice
