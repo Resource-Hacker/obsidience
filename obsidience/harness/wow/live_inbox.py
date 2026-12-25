@@ -35,10 +35,54 @@ log = logging.getLogger(__name__)
 DEFAULT_INBOX_DIR = Path(
     "/mnt/wow-drive/WoWForeverPrefix/drive_c/users/steamuser/AppData/Local/ObsidienceWowInbox"
 )
-_POLL_INTERVAL_S = 0.25
+_POLL_INTERVAL_S = 0.10
 _RECENT_CHAT_MAX = 30
+_RECENT_LOCAL_CHAT_MAX = 30
+_RECENT_PUBLIC_CHAT_MAX = 16
+_PER_CHANNEL_BUFFER_MAX = 15
+_PER_CHANNEL_CONTEXT_LIMITS: dict[str, int] = {
+    "SAY": 8,
+    "WHISPER": 6,
+    "PARTY": 8,
+    "RAID": 8,
+    "GUILD": 5,
+    "YELL": 4,
+    "EMOTE": 4,
+    "MONSTER": 4,
+    "CHANNEL:1": 4,
+    "CHANNEL:2": 4,
+}
+_DEFAULT_CHANNEL_CONTEXT_LIMIT = 3
 _MAX_FILE_BYTES = 131_072
 _CHUNK_TTL_S = 30.0
+_PERSIST_PATH = Path.home() / ".local" / "state" / "obsidience-wow-inbox" / "snapshot.json"
+_PERSIST_MAX_AGE_S = 1800.0
+_PERSIST_MIN_INTERVAL_S = 1.0
+_PUBLIC_CHAT_CHANNELS = frozenset({"CHANNEL"})
+
+
+def _chat_channel_bucket(entry: dict[str, Any]) -> str:
+    """Normalize a WoW chat entry into a dedicated per-channel ring-buffer key."""
+    ch = str(entry.get("channel") or "OTHER").strip().upper() or "OTHER"
+    if ch == "TEXT_EMOTE":
+        return "EMOTE"
+    if ch in {"MONSTER_SAY", "MONSTER_YELL", "MONSTER_EMOTE"}:
+        return "MONSTER"
+    if ch == "CHANNEL":
+        idx = entry.get("channelIndex")
+        if isinstance(idx, (int, float)) and int(idx) > 0:
+            return f"CHANNEL:{int(idx)}"
+        cname = str(entry.get("channelName") or "").strip()
+        if cname:
+            base = cname.split("-", 1)[0].strip().lower()
+            if base == "general":
+                return "CHANNEL:1"
+            if base == "trade":
+                return "CHANNEL:2"
+            if base:
+                return f"CHANNEL:{base}"
+        return "CHANNEL:other"
+    return ch
 _DEFAULT_ROLEPLAY_SETTINGS: dict[str, Any] = {
     "roleplayActive": True,
     "lookingForGuild": False,
@@ -84,19 +128,29 @@ class WowLiveInbox:
         self._running = False
         self._latest_player: dict[str, Any] = {}
         self._latest_target: dict[str, Any] = {"exists": False}
+        self._latest_pet: dict[str, Any] | None = None
         self._latest_group: dict[str, Any] = {"inRaid": False, "size": 0, "members": []}
+        self._latest_quests: list[dict[str, Any]] | None = None
+        self._latest_professions: dict[str, Any] = {}
         self._latest_roleplay: dict[str, Any] = {}
         self._latest_reader_open: bool = False
+        self._spoken_speaking: bool = False
+        self._spoken_speaking_since: float = 0.0
         self._latest_people: list[dict[str, Any]] = []
         self._recent_kills: deque[dict[str, Any]] = deque(maxlen=6)
         self._last_living_enemy: dict[str, Any] | None = None
         self._was_in_combat: bool = False
         self._last_ui_roleplay_active: bool | None = None
         self._recent_chat: deque[dict[str, Any]] = deque(maxlen=_RECENT_CHAT_MAX)
+        self._recent_local_chat: deque[dict[str, Any]] = deque(maxlen=_RECENT_LOCAL_CHAT_MAX)
+        self._recent_public_chat: deque[dict[str, Any]] = deque(maxlen=_RECENT_PUBLIC_CHAT_MAX)
+        self._chat_by_channel: dict[str, deque[dict[str, Any]]] = {}
         self._seen_seqs: set[int] = set()
         self._chunks: dict[str, dict[str, Any]] = {}
         self._last_rx_mono: float = 0.0
         self._last_rx_iso: str | None = None
+        self._last_persist_mono: float = 0.0
+        self._persist_dirty: bool = False
         self._messages_received: int = 0
         self._chat_pushed: int = 0
         self._state_pushed: int = 0
@@ -115,6 +169,7 @@ class WowLiveInbox:
         self._state_callback: Callable[[dict[str, Any]], Any] | None = None
         self._roleplay_active_callback: Callable[[bool], Any] | None = None
         self._combat_start_callback: Callable[[dict[str, Any]], Any] | None = None
+        self._spoken_state_callback: Callable[[bool], Any] | None = None
 
     def set_panel_callback(self, fn: Callable[[dict[str, Any]], Any] | None) -> None:
         """Register an optional callback invoked when a ``kind == 'panel_select'`` frame arrives."""
@@ -166,6 +221,22 @@ class WowLiveInbox:
         """Register a callback invoked immediately when WoW pushes a ``combat_start`` frame."""
         with self._lock:
             self._combat_start_callback = fn
+
+    def set_spoken_state_callback(self, fn: Callable[[bool], Any] | None) -> None:
+        """Register a callback invoked when WoW's Spoken/SpokenPlayers speaking state flips."""
+        with self._lock:
+            self._spoken_state_callback = fn
+
+    def spoken_speaking(self, *, max_age_s: float = 180.0) -> bool:
+        """Return True when WoW's Spoken addon is actively voicing a line."""
+        with self._lock:
+            if not self._spoken_speaking:
+                return False
+            if max_age_s > 0 and self._spoken_speaking_since > 0.0:
+                if (time.monotonic() - self._spoken_speaking_since) > max_age_s:
+                    self._spoken_speaking = False
+                    return False
+            return True
 
     def in_combat(self, *, max_age_s: float = 120.0) -> bool:
         """Return True when fresh WoW telemetry reports the player is in combat."""
@@ -232,10 +303,43 @@ class WowLiveInbox:
                 "recent_chat_buffered": len(self._recent_chat),
                 "has_live_player": bool(self._latest_player),
                 "reader_open": bool(self._latest_reader_open),
+                "spoken_speaking": bool(self._spoken_speaking),
                 "roleplay": _normalize_roleplay_settings(self._latest_roleplay),
             }
 
+    def _per_channel_chat_locked(self) -> dict[str, list[dict[str, Any]]]:
+        """Return the last X rows of each active chat channel independently."""
+        out: dict[str, list[dict[str, Any]]] = {}
+        for bucket, buf in self._chat_by_channel.items():
+            if not buf:
+                continue
+            lim = _PER_CHANNEL_CONTEXT_LIMITS.get(bucket, _DEFAULT_CHANNEL_CONTEXT_LIMIT)
+            out[bucket] = [dict(e) for e in list(buf)[-lim:]]
+        return out
+
+    def _merged_recent_chat_locked(self) -> list[dict[str, Any]]:
+        """Merge all per-channel context slices chronologically (deduped by seq)."""
+        merged: list[dict[str, Any]] = []
+        seen_keys: set[tuple[Any, ...]] = set()
+        for entries in self._per_channel_chat_locked().values():
+            for item in entries:
+                seq = item.get("seq")
+                key = ("seq", seq) if isinstance(seq, int) and seq > 0 else (
+                    "txt",
+                    item.get("ts"),
+                    item.get("channel"),
+                    item.get("sender"),
+                    item.get("text"),
+                )
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                merged.append(dict(item))
+        merged.sort(key=lambda e: (int(e.get("seq") or 0), float(e.get("ts") or 0)))
+        return merged
+
     def _build_context_locked(self, iso: str | None) -> dict[str, Any]:
+        by_channel = self._per_channel_chat_locked()
         ctx: dict[str, Any] = {
             "schema": "obsidience.live-context.v1",
             "source": "sapi_push",
@@ -247,10 +351,22 @@ class WowLiveInbox:
                 "size": int(self._latest_group.get("size") or 0),
                 "members": list(self._latest_group.get("members") or []),
             },
-            "recentChat": list(self._recent_chat)[-15:],
+            "recentChatByChannel": by_channel,
+            "recentLocalChat": [dict(e) for e in list(self._recent_local_chat)[-16:]],
+            "recentChat": self._merged_recent_chat_locked(),
             "roleplay": _normalize_roleplay_settings(self._latest_roleplay),
             "readerOpen": bool(self._latest_reader_open),
+            "spokenSpeaking": bool(self._spoken_speaking),
         }
+        if isinstance(self._latest_pet, dict):
+            ctx["pet"] = dict(self._latest_pet)
+        if self._latest_quests is not None:
+            ctx["quests"] = [dict(q) for q in self._latest_quests]
+        if self._latest_professions:
+            ctx["professions"] = {
+                "primary": [dict(p) for p in (self._latest_professions.get("primary") or []) if isinstance(p, dict)],
+                "secondary": [dict(p) for p in (self._latest_professions.get("secondary") or []) if isinstance(p, dict)],
+            }
         if self._latest_people:
             ctx["peopleTalkedTo"] = [dict(p) for p in self._latest_people[:12]]
         now_m = time.monotonic()
@@ -365,6 +481,8 @@ class WowLiveInbox:
         roleplay_cb: Callable[[bool], Any] | None = None
         combat_start_event: dict[str, Any] | None = None
         combat_start_cb: Callable[[dict[str, Any]], Any] | None = None
+        spoken_flipped: bool | None = None
+        spoken_cb: Callable[[bool], Any] | None = None
         friend_added_event: dict[str, Any] | None = None
         kind = str(data.get("kind") or "").strip().lower()
 
@@ -384,6 +502,14 @@ class WowLiveInbox:
                     self._latest_player = dict(ctx["player"])
                 if isinstance(ctx.get("target"), dict):
                     self._latest_target = dict(ctx["target"])
+                if "pet" in ctx:
+                    self._latest_pet = dict(ctx["pet"]) if isinstance(ctx.get("pet"), dict) else None
+                if isinstance(ctx.get("quests"), list):
+                    self._latest_quests = [dict(q) for q in ctx["quests"] if isinstance(q, dict)][:30]
+                if isinstance(ctx.get("professions"), dict) and (
+                    ctx["professions"].get("primary") or ctx["professions"].get("secondary")
+                ):
+                    self._latest_professions = dict(ctx["professions"])
                 # Track recent kills from enemy target death or combat end after targeting a living enemy.
                 cur_tgt = self._latest_target if isinstance(self._latest_target, dict) else {}
                 cur_pl = self._latest_player if isinstance(self._latest_player, dict) else {}
@@ -428,6 +554,15 @@ class WowLiveInbox:
                         if self._record_chat_locked(entry):
                             new_chat.append(entry)
                 if isinstance(ctx, dict):
+                    if "spokenSpeaking" in ctx:
+                        new_sp = bool(ctx.get("spokenSpeaking"))
+                        if new_sp != self._spoken_speaking:
+                            self._spoken_speaking = new_sp
+                            self._spoken_speaking_since = now_mono if new_sp else 0.0
+                            spoken_flipped = new_sp
+                            spoken_cb = self._spoken_state_callback
+                        elif new_sp:
+                            self._spoken_speaking_since = now_mono
                     roleplay_flipped = self._ingest_companion_meta_locked(ctx)
                     if roleplay_flipped is not None:
                         roleplay_cb = self._roleplay_active_callback
@@ -469,6 +604,15 @@ class WowLiveInbox:
                 self._latest_player["inCombat"] = True
                 combat_start_event = dict(data)
                 combat_start_cb = self._combat_start_callback
+            elif kind == "spoken_state":
+                new_sp = bool(data.get("speaking"))
+                if new_sp != self._spoken_speaking:
+                    self._spoken_speaking = new_sp
+                    self._spoken_speaking_since = now_mono if new_sp else 0.0
+                    spoken_flipped = new_sp
+                    spoken_cb = self._spoken_state_callback
+                elif new_sp:
+                    self._spoken_speaking_since = now_mono
             elif kind == "friend_added":
                 friend_added_event = dict(data)
             elif isinstance(data.get("player"), dict):
@@ -478,6 +622,14 @@ class WowLiveInbox:
                 self._latest_player = dict(data["player"])
                 if isinstance(data.get("target"), dict):
                     self._latest_target = dict(data["target"])
+                if "pet" in data:
+                    self._latest_pet = dict(data["pet"]) if isinstance(data.get("pet"), dict) else None
+                if isinstance(data.get("quests"), list):
+                    self._latest_quests = [dict(q) for q in data["quests"] if isinstance(q, dict)][:30]
+                if isinstance(data.get("professions"), dict) and (
+                    data["professions"].get("primary") or data["professions"].get("secondary")
+                ):
+                    self._latest_professions = dict(data["professions"])
                 if isinstance(data.get("group"), dict):
                     self._latest_group = dict(data["group"])
                 if isinstance(data.get("recentChat"), list):
@@ -534,6 +686,12 @@ class WowLiveInbox:
             except Exception as exc:
                 log.warning("Live WoW combat_start callback failed: %s", exc)
 
+        if spoken_flipped is not None and spoken_cb is not None:
+            try:
+                spoken_cb(spoken_flipped)
+            except Exception as exc:
+                log.warning("Live WoW spoken_state callback failed: %s", exc)
+
         if friend_added_event is not None:
             try:
                 from .chat_memory import retain_friend_added
@@ -562,7 +720,114 @@ class WowLiveInbox:
             if len(self._seen_seqs) > 512:
                 oldest = sorted(self._seen_seqs)[:-256]
                 self._seen_seqs.difference_update(oldest)
-        self._recent_chat.append(dict(entry))
+        item = dict(entry)
+        self._recent_chat.append(item)
+        chan = str(item.get("channel") or "").strip().upper()
+        if chan in _PUBLIC_CHAT_CHANNELS:
+            self._recent_public_chat.append(item)
+        else:
+            self._recent_local_chat.append(item)
+        bucket = _chat_channel_bucket(item)
+        ch_buf = self._chat_by_channel.get(bucket)
+        if ch_buf is None:
+            ch_buf = deque(maxlen=_PER_CHANNEL_BUFFER_MAX)
+            self._chat_by_channel[bucket] = ch_buf
+        ch_buf.append(item)
+        self._persist_dirty = True
+        return True
+
+    def _save_persisted_state(self, *, force: bool = False) -> None:
+        now_m = time.monotonic()
+        with self._lock:
+            if not self._latest_player and not self._chat_by_channel:
+                return
+            if not force and not self._persist_dirty and (now_m - self._last_persist_mono) < _PERSIST_MIN_INTERVAL_S:
+                return
+            if not force and (now_m - self._last_persist_mono) < _PERSIST_MIN_INTERVAL_S:
+                return
+            payload: dict[str, Any] = {
+                "saved_at_epoch": time.time(),
+                "last_rx_iso": self._last_rx_iso,
+                "native_voice_ready": self._native_voice_ready,
+                "player": dict(self._latest_player),
+                "target": dict(self._latest_target),
+                "pet": dict(self._latest_pet) if isinstance(self._latest_pet, dict) else None,
+                "group": dict(self._latest_group),
+                "quests": [dict(q) for q in self._latest_quests] if self._latest_quests is not None else None,
+                "professions": dict(self._latest_professions),
+                "roleplay": dict(self._latest_roleplay),
+                "reader_open": self._latest_reader_open,
+                "people": [dict(p) for p in self._latest_people[:24]],
+                "chat_by_channel": {
+                    b: [dict(e) for e in buf]
+                    for b, buf in self._chat_by_channel.items()
+                    if buf
+                },
+            }
+            self._last_persist_mono = now_m
+            self._persist_dirty = False
+        try:
+            _PERSIST_PATH.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            tmp = _PERSIST_PATH.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, _PERSIST_PATH)
+        except OSError:
+            pass
+
+    def _load_persisted_state(self) -> bool:
+        """Restore recent live chat and player state across harness restarts."""
+        if not _PERSIST_PATH.is_file():
+            return False
+        try:
+            data = json.loads(_PERSIST_PATH.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        if not isinstance(data, dict):
+            return False
+        saved_at = float(data.get("saved_at_epoch") or 0.0)
+        age_s = max(0.0, time.time() - saved_at)
+        if saved_at <= 0.0 or age_s > _PERSIST_MAX_AGE_S:
+            return False
+        with self._lock:
+            if self._last_rx_mono > 0.0:
+                return False
+            if isinstance(data.get("player"), dict) and data["player"]:
+                self._latest_player = dict(data["player"])
+                self._last_rx_mono = max(0.1, time.monotonic() - min(age_s, 30.0))
+                self._last_rx_iso = str(data.get("last_rx_iso") or "") or None
+            if isinstance(data.get("target"), dict):
+                self._latest_target = dict(data["target"])
+            if isinstance(data.get("pet"), dict):
+                self._latest_pet = dict(data["pet"])
+            if isinstance(data.get("group"), dict):
+                self._latest_group = dict(data["group"])
+            if isinstance(data.get("quests"), list):
+                self._latest_quests = [dict(q) for q in data["quests"] if isinstance(q, dict)][:30]
+            if isinstance(data.get("professions"), dict):
+                self._latest_professions = dict(data["professions"])
+            if isinstance(data.get("roleplay"), dict):
+                self._latest_roleplay = dict(data["roleplay"])
+            if "reader_open" in data:
+                self._latest_reader_open = bool(data.get("reader_open"))
+            if "native_voice_ready" in data:
+                self._native_voice_ready = bool(data.get("native_voice_ready"))
+            if isinstance(data.get("people"), list):
+                self._latest_people = [dict(p) for p in data["people"] if isinstance(p, dict) and p.get("name")][:24]
+            restored_entries: list[dict[str, Any]] = []
+            by_chan = data.get("chat_by_channel")
+            if isinstance(by_chan, dict):
+                for entries in by_chan.values():
+                    if isinstance(entries, list):
+                        restored_entries.extend(e for e in entries if isinstance(e, dict))
+            else:
+                for bucket_key in ("recent_local_chat", "recent_public_chat"):
+                    entries = data.get(bucket_key)
+                    if isinstance(entries, list):
+                        restored_entries.extend(e for e in entries if isinstance(e, dict))
+            restored_entries.sort(key=lambda e: (int(e.get("seq") or 0), float(e.get("ts") or 0)))
+            for e in restored_entries:
+                self._record_chat_locked(e)
+            self._persist_dirty = False
         return True
 
     def drain_now(self) -> dict[str, Any]:
@@ -613,6 +878,11 @@ class WowLiveInbox:
             except Exception as exc:
                 log.warning("Live WoW chat Hindsight ingest failed: %s", exc)
 
+        if drained > 0:
+            with self._lock:
+                self._persist_dirty = True
+            self._save_persisted_state(force=False)
+
         return {"drained": drained, "chat_ingested": ingested_count}
 
     async def _watch_loop(self) -> None:
@@ -626,11 +896,13 @@ class WowLiveInbox:
     async def open_lifecycle(self) -> None:
         if self._running:
             return
+        self._load_persisted_state()
         self._loop = asyncio.get_running_loop()
         self._running = True
         self._task = asyncio.create_task(self._watch_loop(), name="obsidience-wow-sapi-inbox")
 
     async def close_lifecycle(self) -> None:
+        self._save_persisted_state(force=True)
         self._running = False
         self._loop = None
         task, self._task = self._task, None

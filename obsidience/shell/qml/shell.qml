@@ -1,5 +1,6 @@
 //@ pragma AppId io.obsidience.shell
 //@ pragma NativeTextRendering
+//@ pragma IconTheme Papirus-Dark
 pragma ComponentBehavior: Bound
 
 import Quickshell

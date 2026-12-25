@@ -15,6 +15,112 @@ local PASTE_DEBOUNCE_SECONDS = 0.25
 local PASTE_AUTOCLOSE_SECONDS = 0.50
 local PASTE_MAX_LETTERS = 8192
 
+local ALLOWED_DISPLAY_CVARS = {
+  HDROutput = true,
+  HDRBrightness = true,
+  useHDRBrightness = true,
+  HDRPeakBrightness = true,
+  useHDRPeakBrightness = true,
+  HDRFactor = true,
+  Gamma = true,
+  Contrast = true,
+  Brightness = true,
+  RenderScale = true,
+  ResampleQuality = true,
+  ResampleSharpness = true,
+  ResampleAlwaysSharpen = true,
+  maxFPS = true,
+  useMaxFPS = true,
+  graphicsQuality = true,
+  graphicsShadowQuality = true,
+  shadowMode = true,
+  shadowSoft = true,
+  shadowNumCascades = true,
+  shadowTextureSize = true,
+  giQuality = true,
+  graphicsComputeEffects = true,
+  volumeFogLevel = true,
+  graphicsSSAO = true,
+  SSAO = true,
+  graphicsLiquidDetail = true,
+  waterDetail = true,
+  graphicsPBRLiquidDetail = true,
+  pbrLiquidDetail = true,
+  graphicsDepthEffects = true,
+  graphicsParticleDensity = true,
+  graphicsViewDistance = true,
+  graphicsEnvironmentDetail = true,
+  graphicsGroundClutter = true,
+  groundEffectDensity = true,
+  groundEffectDist = true,
+  terrainLodDist = true,
+  farclip = true,
+  horizonClip = true,
+  horizonStart = true,
+  ffxAntiAliasingMode = true,
+  textureFilteringMode = true,
+  Sound_OutputSampleRate = true,
+  Sound_NumChannels = true,
+  Sound_MaxCacheSizeInBytes = true,
+  Sound_MaxCacheableSizeInBytes = true,
+  Sound_DSPBufferSize = true,
+  Sound_EnableDSPEffects = true,
+  Sound_EnableReverb = true,
+  Sound_EnablePositionalLowPassFilter = true,
+  Sound_EnableArmorFoleySoundForSelf = true,
+  Sound_EnableArmorFoleySoundForOthers = true,
+  Sound_EnableAmbience = true,
+  Sound_EnablePetSounds = true,
+  Sound_EnableEmoteSounds = true,
+  Sound_EnableSoundWhenGameIsInBG = true,
+  Sound_ListenerAtCharacter = true,
+  Sound_AmbienceHighpassDSPCutoff = true,
+  Sound_NPCHighpassDSPCutoff = true,
+  Sound_AllyPlayerHighpassDSPCutoff = true,
+  Sound_EnemyPlayerHighpassDSPCutoff = true,
+}
+
+local KITHARA_AUDIO_PROFILE_VERSION = "kithara_48k_v1"
+local KITHARA_AUDIO_CVARS = {
+  Sound_OutputSampleRate = "48000",
+  Sound_NumChannels = "128",
+  Sound_MaxCacheSizeInBytes = "268435456",
+  Sound_MaxCacheableSizeInBytes = "10485760",
+  Sound_DSPBufferSize = "0",
+  Sound_EnableDSPEffects = "1",
+  Sound_EnableReverb = "1",
+  Sound_EnablePositionalLowPassFilter = "1",
+  Sound_EnableArmorFoleySoundForSelf = "1",
+  Sound_EnableArmorFoleySoundForOthers = "1",
+  Sound_EnableAmbience = "1",
+  Sound_EnablePetSounds = "1",
+  Sound_EnableEmoteSounds = "1",
+  Sound_EnableSoundWhenGameIsInBG = "1",
+  Sound_AmbienceHighpassDSPCutoff = "25",
+  Sound_NPCHighpassDSPCutoff = "25",
+  Sound_AllyPlayerHighpassDSPCutoff = "25",
+  Sound_EnemyPlayerHighpassDSPCutoff = "25",
+}
+
+local function applyKitharaAudioProfileOnce()
+  local db = addon:EnsureDB()
+  if type(db) ~= "table" or db.appliedAudioProfile == KITHARA_AUDIO_PROFILE_VERSION then
+    return false
+  end
+  local setter = (_G.C_CVar and _G.C_CVar.SetCVar) or _G.SetCVar
+  if type(setter) ~= "function" then
+    return false
+  end
+  for k, v in pairs(KITHARA_AUDIO_CVARS) do
+    pcall(setter, k, v)
+  end
+  db.appliedAudioProfile = KITHARA_AUDIO_PROFILE_VERSION
+  if type(_G.Sound_GameSystem_RestartSoundSystem) == "function" then
+    pcall(_G.Sound_GameSystem_RestartSoundSystem)
+  end
+  return true
+end
+
 local ALLOWED_SLASH_HANDLERS = {
   ["/obsbridge"] = "OBSIDIENCEBRIDGE",
   ["/sqms"] = "SQMS",
@@ -701,6 +807,35 @@ function addon:ConsumePayload(raw, isHardwareEvent)
     return true
   end
 
+  if hasPrefixed(body, "CMD|SOUNDRESTART") then
+    diag.pastes = diag.pastes + 1
+    closePasteBox()
+    local ok = type(_G.Sound_GameSystem_RestartSoundSystem) == "function"
+      and pcall(_G.Sound_GameSystem_RestartSoundSystem)
+    diag.lastResult = ok and "cmd:soundrestart:ok" or "cmd:soundrestart:unavailable"
+    persistDiag()
+    return true
+  end
+
+  local cvarName, cvarVal = matchPrefixed(body, "CMD|CVAR|([%w_]+)|([^|\r\n]+)")
+  if cvarName and cvarVal ~= nil then
+    diag.pastes = diag.pastes + 1
+    closePasteBox()
+    if ALLOWED_DISPLAY_CVARS[cvarName] then
+      local setter = (_G.C_CVar and _G.C_CVar.SetCVar) or _G.SetCVar
+      local ok = type(setter) == "function" and pcall(setter, cvarName, cvarVal)
+      diag.lastResult = ok and ("cmd:cvar:" .. cvarName .. "=" .. cvarVal) or ("cmd:cvar_failed:" .. cvarName)
+      persistDiag()
+      if ok then
+        self:ChatNotice("Set " .. cvarName .. " = " .. cvarVal)
+      end
+    else
+      diag.lastResult = "cmd:cvar_denied:" .. cvarName
+      persistDiag()
+    end
+    return true
+  end
+
   local slashCmd, slashArgs = matchPrefixed(body, "CMD|SLASH|(/[^|\r\n]+)|([^|\r\n]*)")
   if not slashCmd then
     slashCmd = matchPrefixed(body, "CMD|SLASH|(/[^|\r\n]+)")
@@ -1084,6 +1219,7 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1)
     end
   elseif event == "PLAYER_LOGIN" or event == "PLAYER_ENTERING_WORLD" then
     addon:ApplyBindings()
+    pcall(applyKitharaAudioProfileOnce)
     if event == "PLAYER_LOGIN" or not squanchOnRegistered then
       registerWithSquanchOn()
     end

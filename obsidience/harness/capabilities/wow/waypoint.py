@@ -11,11 +11,19 @@ Delivery path:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 from typing import Any
 
 from ...mcp import MCP_RUNTIME, MCPError
 from ...wow.bridge import deliver_payload, wow_config
+
+# Set during Squancher proactive turns so autonomous suggestions can NEVER
+# overwrite the player's active waypoint without explicit user selection.
+PROACTIVE_BLOCK_WAYPOINT: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "wow_proactive_block_waypoint",
+    default=False,
+)
 
 # Fast built-in Classic / Forever zone lookup (mirrors wowhead_mcp.py).
 _ZONE_TO_UIMAP: dict[str, tuple[int, str]] = {
@@ -138,6 +146,16 @@ async def _resolve_from_mcp(query: str, zone_hint: str = "") -> dict[str, Any] |
 
 async def execute(args: dict, context: dict) -> str:
     del context
+    if PROACTIVE_BLOCK_WAYPOINT.get():
+        return json.dumps({
+            "ok": False,
+            "blocked": True,
+            "reason": "proactive_turn_no_auto_waypoint",
+            "hint": (
+                "Proactive turns must never overwrite the player's active waypoint automatically. "
+                "Put waypoint destinations inside wow.panel choices (kind:'waypoint') so the player can pick one."
+            ),
+        }, ensure_ascii=False)
     args = args or {}
     cfg = wow_config()
     default_auto = cfg.get("waypoint_auto_paste", True) is not False

@@ -69,6 +69,16 @@ IDLE_TICK_S = 30.0
 FRESH_STATE_MAX_AGE_S = 150.0
 SUBZONE_MIN_DWELL_S = 45.0
 POST_COMBAT_DELAY_S = 3.0
+POST_SPOKEN_DELAY_S = 1.2
+PENDING_SPOKEN_MAX_AGE_S = 120.0
+QUEST_TURNIN_SETTLE_S = 1.8
+_SPOKEN_SETTLE_EVENTS: frozenset[str] = frozenset({
+    "quest_turned_in",
+    "quest_ready",
+    "zone_enter",
+    "subzone_enter",
+    "level_up",
+})
 CLOSE_CALL_HP_PCT = 35.0
 MAX_SEEN_MILESTONES = 256
 ANTI_REPEAT_HISTORY = 6
@@ -401,6 +411,8 @@ def _wow_chat_instruction(base_channel: str, chan_num: int | None, reply_target:
 
 def _task_slot_fields(spec: model_runtime.ModelSpec) -> dict[str, int]:
     """Pin proactive gate calls strictly to TASK_LANE (never Squancher's warm slot)."""
+    if model_runtime.is_remote_inference():
+        return {}
     fields = model_runtime.slot_fields(spec, model_runtime.TASK_LANE)
     if fields:
         return fields
@@ -546,8 +558,37 @@ def _inspect_character_opportunities(live_player: dict[str, Any] | None = None) 
                     ready.append(title)
                 else:
                     active.append(title)
-            info["ready_quests"] = ready[:4]
-            info["active_quests"] = active[:6]
+            info["ready_quests"] = ready[:6]
+            info["active_quests"] = active[:8]
+
+    # Prefer LIVE SAPI5 quest log from LIVE_INBOX over SavedVariables (SavedVariables
+    # only updates on /reload or logout, so live quests reflect newly accepted/completed ones).
+    try:
+        live_snap = LIVE_INBOX.snapshot()
+        live_quests = live_snap.get("quests") if isinstance(live_snap, dict) else None
+        if isinstance(live_quests, list) and live_quests:
+            info["available"] = True
+            live_ready: list[str] = []
+            live_active: list[str] = []
+            for q in live_quests:
+                if not isinstance(q, dict) or not q.get("title"):
+                    continue
+                title = str(q["title"]).strip()
+                objs = q.get("objectives")
+                obj_note = ""
+                if isinstance(objs, list):
+                    clean_objs = [str(o).strip() for o in objs if str(o).strip()]
+                    if clean_objs:
+                        obj_note = f" ({'; '.join(clean_objs[:2])})"
+                label = f"{title}{obj_note}"
+                if q.get("isComplete"):
+                    live_ready.append(label)
+                else:
+                    live_active.append(label)
+            info["ready_quests"] = live_ready[:6]
+            info["active_quests"] = live_active[:8]
+    except Exception:
+        pass
 
     info["eligible_dungeons"] = _eligible_dungeons(info["level"])
     return info
@@ -555,16 +596,16 @@ def _inspect_character_opportunities(live_player: dict[str, Any] | None = None) 
 
 def _format_opportunity_blurb(opp: dict[str, Any]) -> str:
     bits: list[str] = []
+    if opp.get("ready_quests"):
+        bits.append("Ready-to-turn-in quests (LIVE): " + "; ".join(opp["ready_quests"]))
+    if opp.get("active_quests"):
+        bits.append("Current active quests in progress (LIVE): " + "; ".join(opp["active_quests"][:6]))
     if opp.get("weak_gear"):
         bits.append("Weakest gear slots: " + "; ".join(opp["weak_gear"]))
     if int(opp.get("unspent_talents") or 0) > 0:
         bits.append(f"Unspent talent points: {opp['unspent_talents']}")
     if opp.get("eligible_dungeons"):
         bits.append("Eligible dungeons at this level: " + ", ".join(opp["eligible_dungeons"][:3]))
-    if opp.get("ready_quests"):
-        bits.append("Ready-to-turn-in quests: " + ", ".join(opp["ready_quests"]))
-    elif opp.get("active_quests"):
-        bits.append("Active quests: " + ", ".join(opp["active_quests"][:4]))
     if opp.get("professions"):
         bits.append("Professions: " + ", ".join(opp["professions"][:4]))
     if opp.get("gold"):
@@ -603,6 +644,9 @@ class SquancherProactiveEngine:
         self._eval_task: asyncio.Task[None] | None = None
         self._eval_lock: asyncio.Lock | None = None
         self._post_combat_timer: asyncio.TimerHandle | None = None
+        self._post_spoken_timer: asyncio.TimerHandle | None = None
+        self._spoken_speaking: bool = False
+        self._pending_post_spoken: _Impulse | None = None
         self._chat_timers: dict[str, asyncio.TimerHandle] = {}
         self._pending_chat_triggers: dict[str, dict[str, Any]] = {}
         self._chat_debounce_first_mono: dict[str, float] = {}
@@ -693,6 +737,7 @@ class SquancherProactiveEngine:
             )
         LIVE_INBOX.set_state_callback(self.on_state)
         LIVE_INBOX.set_game_event_callback(self.on_game_event)
+        LIVE_INBOX.set_spoken_state_callback(self.on_spoken_state)
         LIVE_INBOX.add_chat_callback(self.on_chat)
         # Ensure Darwin has a fresh strategy plan ready when none exists yet (non-blocking).
         def _kick_missing_strategy() -> None:
@@ -707,10 +752,13 @@ class SquancherProactiveEngine:
     async def close_lifecycle(self) -> None:
         LIVE_INBOX.set_state_callback(None)
         LIVE_INBOX.set_game_event_callback(None)
+        LIVE_INBOX.set_spoken_state_callback(None)
         LIVE_INBOX.remove_chat_callback(self.on_chat)
         with self._lock:
             self._running = False
             post_timer, self._post_combat_timer = self._post_combat_timer, None
+            spoken_timer, self._post_spoken_timer = self._post_spoken_timer, None
+            self._pending_post_spoken = None
             chat_timers = list(self._chat_timers.values())
             self._chat_timers.clear()
             self._pending_chat_triggers.clear()
@@ -719,6 +767,8 @@ class SquancherProactiveEngine:
             eval_task, self._eval_task = self._eval_task, None
         if post_timer is not None:
             post_timer.cancel()
+        if spoken_timer is not None:
+            spoken_timer.cancel()
         for timer in chat_timers:
             timer.cancel()
         for task in (idle_task, eval_task):
@@ -786,7 +836,61 @@ class SquancherProactiveEngine:
                 return
             impulse, self._pending_post_combat = self._pending_post_combat, None
         if impulse is not None:
+            if self._spoken_active():
+                with self._lock:
+                    self._stash_post_spoken_locked(impulse)
+                return
             self._spawn_evaluation_on_loop(impulse)
+
+    def _spoken_active(self) -> bool:
+        with self._lock:
+            local_flag = self._spoken_speaking
+        return bool(local_flag or LIVE_INBOX.spoken_speaking())
+
+    def _stash_post_spoken_locked(self, impulse: _Impulse) -> None:
+        cur = self._pending_post_spoken
+        if cur is None or impulse.weight >= cur.weight:
+            self._pending_post_spoken = impulse
+
+    def _schedule_post_spoken_flush_on_loop(self) -> None:
+        with self._lock:
+            if not self._running or self._loop is None:
+                return
+            if self._post_spoken_timer is not None:
+                self._post_spoken_timer.cancel()
+            self._post_spoken_timer = self._loop.call_later(
+                POST_SPOKEN_DELAY_S, self._fire_post_spoken_flush
+            )
+
+    def _cancel_post_spoken_timer_on_loop(self) -> None:
+        with self._lock:
+            timer, self._post_spoken_timer = self._post_spoken_timer, None
+        if timer is not None:
+            timer.cancel()
+
+    def _fire_post_spoken_flush(self) -> None:
+        with self._lock:
+            self._post_spoken_timer = None
+            if not self._running or self._spoken_speaking or LIVE_INBOX.spoken_speaking():
+                return
+            impulse, self._pending_post_spoken = self._pending_post_spoken, None
+        if impulse is not None:
+            if (time.monotonic() - impulse.created_mono) > PENDING_SPOKEN_MAX_AGE_S:
+                return
+            self._spawn_evaluation_on_loop(impulse)
+
+    def on_spoken_state(self, speaking: bool) -> None:
+        """Pause proactive speech while WoW's Spoken addon is voicing; flush once quiet."""
+        is_speaking = bool(speaking)
+        flush_needed = False
+        with self._lock:
+            self._spoken_speaking = is_speaking
+            if not is_speaking and self._pending_post_spoken is not None:
+                flush_needed = True
+        if is_speaking:
+            self._run_on_loop(self._cancel_post_spoken_timer_on_loop)
+        elif flush_needed:
+            self._run_on_loop(self._schedule_post_spoken_flush_on_loop)
 
     def _schedule_chat_debounce_on_loop(self, bucket: str, trigger: dict[str, Any]) -> None:
         with self._lock:
@@ -967,7 +1071,7 @@ class SquancherProactiveEngine:
             self._seen_milestones.popitem(last=False)
 
     def _submit_impulse(self, impulse: _Impulse) -> None:
-        """Accept an event impulse (thread-safe); defer if in combat, else schedule."""
+        """Accept an event impulse (thread-safe); defer if in combat or Spoken is voicing."""
         with self._lock:
             if impulse.milestone_key and impulse.milestone_key in self._seen_milestones:
                 return
@@ -975,6 +1079,24 @@ class SquancherProactiveEngine:
                 if impulse.event in _POST_COMBAT_HOLD_EVENTS:
                     self._stash_post_combat_locked(impulse)
                 return
+            if self._spoken_speaking or LIVE_INBOX.spoken_speaking():
+                self._stash_post_spoken_locked(impulse)
+                return
+        if impulse.event in _SPOKEN_SETTLE_EVENTS:
+            # Give Spoken (quest accept/turn-in/detail & Spoken_Places zone narration)
+            # and urgent SAPI5 delivery a brief beat before evaluating or popping thinking UI.
+            def _delayed_spoken_settle() -> None:
+                if not self._running or self._loop is None:
+                    return
+                def _run() -> None:
+                    if self._spoken_active():
+                        with self._lock:
+                            self._stash_post_spoken_locked(impulse)
+                        return
+                    self._spawn_evaluation_on_loop(impulse)
+                self._loop.call_later(QUEST_TURNIN_SETTLE_S, _run)
+            self._run_on_loop(_delayed_spoken_settle)
+            return
         self._run_on_loop(self._spawn_evaluation_on_loop, impulse)
 
     # ------------------------------------------------------------------
@@ -1083,13 +1205,14 @@ class SquancherProactiveEngine:
                 dwell = now - self._subzone_since
                 self._subzone = subzone
                 self._subzone_since = now
-                if dwell >= SUBZONE_MIN_DWELL_S:
+                cur_zone = (zone or self._zone or "").strip()
+                if dwell >= SUBZONE_MIN_DWELL_S and subzone.lower() != cur_zone.lower():
                     impulses.append(_Impulse(
                         event="subzone_enter",
                         weight=EVENT_WEIGHTS["subzone_enter"],
-                        summary=f"Entered {subzone} in {zone or self._zone or 'the region'}.",
-                        milestone_key=f"subzone:{(zone or self._zone).lower()}:{subzone.lower()}",
-                        detail={"zone": zone or self._zone, "subzone": subzone, "prev_subzone": prev_sub},
+                        summary=f"Entered {subzone} in {cur_zone or 'the region'}.",
+                        milestone_key=f"subzone:{cur_zone.lower()}:{subzone.lower()}",
+                        detail={"zone": cur_zone, "subzone": subzone, "prev_subzone": prev_sub},
                     ))
 
         if cancel_post_combat:
@@ -1405,6 +1528,12 @@ class SquancherProactiveEngine:
         if SQUANCHER_RUNTIME.active_panel() is not None:
             return False, "active_panel"
 
+        if self._spoken_active():
+            if hold_if_combat:
+                with self._lock:
+                    self._stash_post_spoken_locked(impulse)
+            return False, "deferred_spoken_speaking"
+
         if _desk_voice_busy():
             return False, "voice_busy"
 
@@ -1437,7 +1566,7 @@ class SquancherProactiveEngine:
                     continue
                 if SQUANCHER_RUNTIME._lock.locked() or SQUANCHER_RUNTIME.active_panel() is not None:
                     continue
-                if _desk_voice_busy():
+                if self._spoken_active() or _desk_voice_busy():
                     continue
 
                 opp = await asyncio.to_thread(_inspect_character_opportunities, live_player)
@@ -1799,10 +1928,13 @@ class SquancherProactiveEngine:
                 f"{impulse.summary}{context_block}\n"
                 "Take the initiative in character as Squancher thinking aloud to yourself (NEVER call anyone 'boss', 'chief', or 'player', "
                 "and do NOT tack 'Squanchy' onto every line — keep 'right Squanchy?' rare)! "
-                "Ground your pitch in the Researched Strategy Plan above (or check real state / wowhead_gear_upgrades / wowhead_loot_table / wow.state "
-                "when needed; never invent coords and never mention Darwin, tools, or databases). Pick FRESH concrete moves instead of repeating the same old options. "
-                "Call wow.panel (NEVER mcp.call!) with 2-3 crisp choices (preferring kind:'waypoint' with verified coords), set wow.waypoint for your #1 pick "
-                "if appropriate, and weigh the options aloud in 1-2 punchy spoken sentences with ZERO numbered lists in your speech."
+                "PRIORITY RULE: When Squancher has active or ready-to-turn-in quests in the LIVE quest list above, ALWAYS include 1-2 crisp choices "
+                "in wow.panel to finish or turn in those CURRENT active quests (never ignore the quests already in the log to push unrelated side trips; "
+                "an optional 3rd choice may pitch a nearby dungeon/upgrade/trainer or 'Stick to current route'). "
+                "Ground coords/details in live state or verified tools when needed (never invent coords and never mention Darwin, tools, or databases). "
+                "Call wow.panel (NEVER mcp.call!) with 2-3 crisp choices (using kind:'waypoint' with verified coords INSIDE the choice options). "
+                "NEVER call wow.waypoint directly on a proactive turn — do NOT overwrite the player's current active waypoint until they click or pick a choice! "
+                "Weigh the options aloud in 1-2 punchy spoken sentences with ZERO numbered lists in your speech."
                 f"{desk_guild_line} Do NOT call wow.chat."
             )
         thread_text = str(impulse.detail.get("thread_text") or "").strip("\r\n") if impulse.allow_chat_reply else ""
@@ -1856,7 +1988,16 @@ class SquancherProactiveEngine:
                 return {"ok": True, "accepted": False, "reason": pre_reason, "event": impulse.event}
 
             extra_blurb = str(impulse.detail.get("blurb") or "").strip()
-            if not extra_blurb and impulse.event in {"level_up", "quest_ready", "talent_point", "loot_upgrade", "idle_scheme"}:
+            if not extra_blurb and impulse.event in {
+                "level_up",
+                "quest_ready",
+                "quest_turned_in",
+                "talent_point",
+                "loot_upgrade",
+                "zone_enter",
+                "subzone_enter",
+                "idle_scheme",
+            }:
                 with self._lock:
                     live_pl = dict(self._last_player)
                 opp = await asyncio.to_thread(_inspect_character_opportunities, live_pl)
@@ -1957,6 +2098,7 @@ class SquancherProactiveEngine:
 
             # Commit cooldown, milestone dedup, and anti-repeat BEFORE dispatching (no retry loops).
             now_commit = time.monotonic()
+            prev_last_spoke = 0.0
             with self._lock:
                 if winner == CHAT_RP:
                     self._last_chat_jump_mono = now_commit
@@ -1967,6 +2109,7 @@ class SquancherProactiveEngine:
                         if sig:
                             self._last_reacted_thread_sig[bucket] = sig
                 else:
+                    prev_last_spoke = self._last_spoke_mono
                     self._last_spoke_mono = now_commit
                 self._record_milestone_locked(impulse.milestone_key)
                 self._recent_summaries.append(impulse.summary)
@@ -2004,6 +2147,16 @@ class SquancherProactiveEngine:
                     realtime_runtime=rt,
                     include_frame=include_frame,
                 )
+                if isinstance(turn_res, dict) and turn_res.get("deferred_spoken"):
+                    # Spoken started voicing right before thinking; roll back commit
+                    # and hold the impulse until Spoken finishes.
+                    with self._lock:
+                        if winner != CHAT_RP:
+                            self._last_spoke_mono = prev_last_spoke
+                        if impulse.milestone_key:
+                            self._seen_milestones.pop(impulse.milestone_key, None)
+                        self._stash_post_spoken_locked(impulse)
+                    return {"ok": True, **rec, "dispatched": False, "deferred_spoken": True}
                 if isinstance(turn_res, dict):
                     if winner == CHAT_RP:
                         sent = turn_res.get("sent_actions")
@@ -2043,11 +2196,21 @@ class SquancherProactiveEngine:
                 if self._pending_post_combat is not None
                 else None
             )
+            pending_spoken = (
+                {
+                    "event": self._pending_post_spoken.event,
+                    "weight": self._pending_post_spoken.weight,
+                    "summary": self._pending_post_spoken.summary,
+                }
+                if self._pending_post_spoken is not None
+                else None
+            )
             return {
                 "enabled": enabled,
                 "running": self._running,
                 "roleplay_paused": SQUANCHER_RUNTIME.is_roleplay_paused(),
                 "in_combat": self._in_combat,
+                "spoken_speaking": bool(self._spoken_speaking or LIVE_INBOX.spoken_speaking()),
                 "cooldown_s": self._cooldown_s,
                 "high_salience_cooldown_s": self._high_salience_cooldown_s,
                 "idle_nudge_s": self._idle_nudge_s,
@@ -2063,6 +2226,7 @@ class SquancherProactiveEngine:
                 "tracked_chat_buckets": tracked_buckets,
                 "seen_milestones_count": len(self._seen_milestones),
                 "pending_post_combat": pending,
+                "pending_post_spoken": pending_spoken,
                 "decisions_count": self._decisions_count,
                 "last_decision": dict(self._last_decision) if self._last_decision is not None else None,
             }

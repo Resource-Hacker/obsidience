@@ -349,18 +349,16 @@ Item {
                         acceptedButtons: Qt.NoButton
                     }
 
-                    IconImage {
+                    AppIcon {
                         anchors.left: parent.left
                         anchors.leftMargin: 10
                         anchors.verticalCenter: parent.verticalCenter
-                        width: 34
-                        height: 34
-                        source: Quickshell.iconPath(
-                            String(applicationRow.modelData.icon || ""),
-                            "application-x-executable"
-                        )
-                        asynchronous: true
-                        mipmap: true
+                        size: 34
+                        iconName: String(applicationRow.modelData.icon || "")
+                        fallbackNames: [
+                            String(applicationRow.modelData.package || ""),
+                            String(applicationRow.modelData.desktop_id || "").replace(/\.desktop$/i, "")
+                        ]
                     }
 
                     Column {

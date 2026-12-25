@@ -225,6 +225,9 @@ local function ensureChatDB()
 end
 
 -- Tiny self-contained Lua-to-JSON encoder.
+-- Escapes '<', '>', and '&' as standard JSON \u00XX sequences so Wine's SAPI5
+-- XML/SSML parser inside C_VoiceChat.SpeakText never truncates telemetry frames
+-- containing chat hearts (<3), guild tags (<Guild>), or ampersands.
 local JSON_ESCAPES = {
   ["\\"] = "\\\\",
   ['"'] = '\\"',
@@ -233,10 +236,13 @@ local JSON_ESCAPES = {
   ["\n"] = "\\n",
   ["\r"] = "\\r",
   ["\t"] = "\\t",
+  ["<"] = "\\u003c",
+  [">"] = "\\u003e",
+  ["&"] = "\\u0026",
 }
 
 local function encodeJsonString(s)
-  local escaped = s:gsub('[%z\1-\31\\"]', function(ch)
+  local escaped = s:gsub('[%z\1-\31\\"<>&]', function(ch)
     return JSON_ESCAPES[ch] or string.format("\\u%04x", string.byte(ch))
   end)
   return '"' .. escaped .. '"'
@@ -333,6 +339,11 @@ local function collectPlayerLive()
   local hp = publicNum(query(_G.UnitHealth, "player"))
   local hpMax = publicNum(query(_G.UnitHealthMax, "player"))
   local healthPct = (hp and hpMax and hpMax > 0) and round((hp / hpMax) * 100, 1) or nil
+  local copper = publicNum(query(_G.GetMoney))
+  local unspentTalents = publicNum(query(_G.UnitCharacterPoints, "player"))
+  if unspentTalents == nil then
+    unspentTalents = publicNum(query(_G.GetUnspentTalentPoints))
+  end
 
   local factionEn, factionLoc = query(_G.UnitFactionGroup, "player")
   local race = nonEmptyStr(query(_G.UnitRace, "player"))
@@ -355,6 +366,8 @@ local function collectPlayerLive()
     isResting = toBool(query(_G.IsResting)),
     isMounted = toBool(query(_G.IsMounted)),
     healthPct = healthPct,
+    copper = copper,
+    unspentTalents = unspentTalents,
   }
 end
 
@@ -438,29 +451,84 @@ local function collectGroupLive()
   }
 end
 
+local CHANNEL_CONTEXT_LIMITS = {
+  SAY = 8,
+  WHISPER = 6,
+  PARTY = 8,
+  RAID = 8,
+  GUILD = 5,
+  YELL = 4,
+  EMOTE = 4,
+  MONSTER = 4,
+  ["CHANNEL:1"] = 4,
+  ["CHANNEL:2"] = 4,
+}
+
+local function chatBucketKey(e)
+  local ch = nonEmptyStr(e.channel) or "OTHER"
+  if ch == "TEXT_EMOTE" then
+    return "EMOTE"
+  elseif ch == "MONSTER_SAY" or ch == "MONSTER_YELL" or ch == "MONSTER_EMOTE" then
+    return "MONSTER"
+  elseif ch == "CHANNEL" then
+    local idx = publicNum(e.channelIndex)
+    if idx then
+      return "CHANNEL:" .. tostring(math.floor(idx))
+    end
+    local cname = nonEmptyStr(e.channelName)
+    if cname then
+      local base = string.lower(trim(string.match(cname, "^([^%-]+)") or cname))
+      if base == "general" then return "CHANNEL:1" end
+      if base == "trade" then return "CHANNEL:2" end
+      return "CHANNEL:" .. base
+    end
+    return "CHANNEL:other"
+  end
+  return ch
+end
+
 local function collectRecentChat(db)
-  local out = {}
   local log = db.chatLog
   if type(log) ~= "table" or #log == 0 then
-    return out
+    return {}
   end
-  local startIdx = math.max(1, #log - MAX_RECENT_CHAT + 1)
-  for i = startIdx, #log do
+  -- Keep the last X rows of EACH active channel independently so noisy Trade,
+  -- General, Guild, or NPC chatter can never evict /say, /whisper, or /party.
+  local selected = {}
+  local counts = {}
+  local totalTaken = 0
+  local MAX_TOTAL = 40
+  for i = #log, 1, -1 do
     local e = log[i]
     if type(e) == "table" then
-      out[#out + 1] = {
-        seq = publicNum(e.seq),
-        ts = publicNum(e.ts),
-        channel = nonEmptyStr(e.channel),
-        channelIndex = publicNum(e.channelIndex),
-        channelName = nonEmptyStr(e.channelName),
-        sender = nonEmptyStr(e.sender),
-        text = nonEmptyStr(e.text) or "",
-        isSelf = e.isSelf == true,
-        target = nonEmptyStr(e.target),
-        zone = nonEmptyStr(e.zone),
-      }
+      local bucket = chatBucketKey(e)
+      local limit = CHANNEL_CONTEXT_LIMITS[bucket] or 3
+      local cur = counts[bucket] or 0
+      if cur < limit then
+        counts[bucket] = cur + 1
+        totalTaken = totalTaken + 1
+        selected[#selected + 1] = {
+          seq = publicNum(e.seq),
+          ts = publicNum(e.ts),
+          channel = nonEmptyStr(e.channel),
+          channelIndex = publicNum(e.channelIndex),
+          channelName = nonEmptyStr(e.channelName),
+          sender = nonEmptyStr(e.sender),
+          text = nonEmptyStr(e.text) or "",
+          isSelf = e.isSelf == true,
+          target = nonEmptyStr(e.target),
+          zone = nonEmptyStr(e.zone),
+        }
+        if totalTaken >= MAX_TOTAL then
+          break
+        end
+      end
     end
+  end
+  -- Restore chronological order (oldest -> newest).
+  local out = {}
+  for i = #selected, 1, -1 do
+    out[#out + 1] = selected[i]
   end
   return out
 end
@@ -536,6 +604,216 @@ local function collectPeopleTalkedToLive(limit)
   return out
 end
 
+local function collectQuestsLive()
+  local hpMax = publicNum(query(_G.UnitHealthMax, "player")) or 0
+  if hpMax <= 0 then
+    return nil
+  end
+  local quests = {}
+  local qLog = _G.C_QuestLog
+  if qLog and type(qLog.GetNumQuestLogEntries) == "function" and type(qLog.GetInfo) == "function" then
+    local numEntries = publicNum(query(qLog.GetNumQuestLogEntries)) or 0
+    local currentHeader = nil
+    for i = 1, numEntries do
+      local info = query(qLog.GetInfo, i)
+      if type(info) == "table" then
+        if info.isHeader then
+          currentHeader = nonEmptyStr(info.title)
+        elseif not info.isHidden and #quests < 25 then
+          local qid = publicNum(info.questID)
+          local title = nonEmptyStr(info.title)
+          if title then
+            local isComplete = nil
+            if qid and type(qLog.IsComplete) == "function" then
+              isComplete = publicBool(query(qLog.IsComplete, qid))
+            end
+            if isComplete == nil then
+              isComplete = publicBool(info.isComplete) or false
+            end
+            local objs = nil
+            if qid and type(qLog.GetQuestObjectives) == "function" then
+              local rawObjs = query(qLog.GetQuestObjectives, qid)
+              if type(rawObjs) == "table" then
+                objs = {}
+                local limit = isComplete and 2 or 3
+                for _, obj in ipairs(rawObjs) do
+                  if #objs >= limit then break end
+                  if type(obj) == "table" and nonEmptyStr(obj.text) and (isComplete or not (obj.finished == true)) then
+                    objs[#objs + 1] = truncateUtf8(stripEscapes(obj.text), 110)
+                  end
+                end
+                if #objs == 0 then objs = nil end
+              end
+            end
+            quests[#quests + 1] = {
+              questId = qid,
+              title = truncateUtf8(stripEscapes(title), 80),
+              level = publicNum(info.level),
+              header = currentHeader and truncateUtf8(stripEscapes(currentHeader), 40) or nil,
+              isComplete = isComplete == true,
+              objectives = objs,
+            }
+          end
+        end
+      end
+    end
+    return quests
+  end
+
+  if type(_G.GetNumQuestLogEntries) == "function" and type(_G.GetQuestLogTitle) == "function" then
+    local numEntries = publicNum(query(_G.GetNumQuestLogEntries)) or 0
+    local currentHeader = nil
+    for i = 1, numEntries do
+      local title, level, _, isHeader, _, isComplete, _, questId = query(_G.GetQuestLogTitle, i)
+      if isHeader == true or isHeader == 1 then
+        currentHeader = nonEmptyStr(title)
+      elseif nonEmptyStr(title) and #quests < 25 then
+        local done = (isComplete == 1 or isComplete == true) and true or false
+        local objs = nil
+        if not done then
+          local numObj = publicNum(query(_G.GetNumQuestLeaderBoards, i)) or 0
+          if numObj > 0 then
+            objs = {}
+            for j = 1, numObj do
+              if #objs >= 3 then break end
+              local desc, _, finished = query(_G.GetQuestLogLeaderBoard, j, i)
+              if nonEmptyStr(desc) and not (finished == true or finished == 1) then
+                objs[#objs + 1] = truncateUtf8(stripEscapes(desc), 72)
+              end
+            end
+            if #objs == 0 then objs = nil end
+          end
+        end
+        quests[#quests + 1] = {
+          questId = publicNum(questId),
+          title = truncateUtf8(stripEscapes(title), 80),
+          level = publicNum(level),
+          header = currentHeader and truncateUtf8(stripEscapes(currentHeader), 40) or nil,
+          isComplete = done,
+          objectives = objs,
+        }
+      end
+    end
+    return quests
+  end
+
+  return nil
+end
+
+local function collectProfessionsLive()
+  local hpMax = publicNum(query(_G.UnitHealthMax, "player")) or 0
+  if hpMax <= 0 then
+    return nil
+  end
+  local primary = {}
+  local secondary = {}
+
+  local numSkills = publicNum(query(_G.GetNumSkillLines))
+  if numSkills and numSkills > 0 and type(_G.GetSkillLineInfo) == "function" then
+    local currentHeader = ""
+    for i = 1, numSkills do
+      local skillName, isHeader, _, rank, _, _, maxRank, isAbandonable = query(_G.GetSkillLineInfo, i)
+      local cleanName = nonEmptyStr(skillName)
+      if cleanName then
+        if isHeader == true or isHeader == 1 then
+          currentHeader = cleanName
+        else
+          local h = string.lower(currentHeader)
+          local bucket = nil
+          if string.find(h, "secondary", 1, true) then
+            bucket = secondary
+          elseif string.find(h, "profession", 1, true) or string.find(h, "trade", 1, true) or isAbandonable == true or isAbandonable == 1 then
+            bucket = primary
+          end
+          if bucket and #bucket < 8 then
+            bucket[#bucket + 1] = {
+              name = truncateUtf8(cleanName, 40),
+              rank = publicNum(rank) or 0,
+              maxRank = publicNum(maxRank) or 0,
+            }
+          end
+        end
+      end
+    end
+  elseif type(_G.GetProfessions) == "function" and type(_G.GetProfessionInfo) == "function" then
+    local p1, p2, arch, fish, cook, aid = query(_G.GetProfessions)
+    local function addProf(idx, bucket)
+      if not publicNum(idx) then return end
+      local pName, _, rank, maxRank = query(_G.GetProfessionInfo, idx)
+      if nonEmptyStr(pName) then
+        bucket[#bucket + 1] = {
+          name = truncateUtf8(pName, 40),
+          rank = publicNum(rank) or 0,
+          maxRank = publicNum(maxRank) or 0,
+        }
+      end
+    end
+    addProf(p1, primary)
+    addProf(p2, primary)
+    addProf(arch, secondary)
+    addProf(fish, secondary)
+    addProf(cook, secondary)
+    addProf(aid, secondary)
+  end
+
+  if #primary == 0 and #secondary == 0 then
+    return nil
+  end
+  return {
+    primary = primary,
+    secondary = secondary,
+  }
+end
+
+local function collectSpokenSpeakingLive()
+  local spoken = _G.Spoken
+  if type(spoken) == "table" then
+    local isPaused = false
+    if type(spoken.IsPaused) == "function" then
+      local okP, paused = pcall(spoken.IsPaused, spoken)
+      if okP and paused == true then
+        isPaused = true
+      end
+    end
+    if not isPaused then
+      if type(spoken.IsPlaying) == "function" then
+        local okPl, playing = pcall(spoken.IsPlaying, spoken)
+        if okPl and playing == true then
+          return true
+        end
+      end
+      if type(spoken.GetNowPlaying) == "function" then
+        local okNp, clip = pcall(spoken.GetNowPlaying, spoken)
+        if okNp and clip ~= nil then
+          return true
+        end
+      end
+      if type(spoken.GetQueueSize) == "function" then
+        local okQs, qSize = pcall(spoken.GetQueueSize, spoken)
+        if okQs and type(qSize) == "number" and qSize > 0 then
+          return true
+        end
+      end
+    end
+  end
+  local sp = _G.SpokenPlayers
+  local spSpeech = type(sp) == "table" and type(sp.Speech) == "table" and sp.Speech or nil
+  if spSpeech then
+    if type(spSpeech.active) == "table" and #spSpeech.active > 0 then
+      for i = 1, #spSpeech.active do
+        local line = spSpeech.active[i]
+        if type(line) == "table" and not line.done then
+          return true
+        end
+      end
+    end
+    if type(spSpeech.pending) == "table" and #spSpeech.pending > 0 then
+      return true
+    end
+  end
+  return false
+end
+
 function addon:BuildLiveContextJson()
   local db = ensureChatDB()
   local ts = nowEpoch()
@@ -551,6 +829,14 @@ function addon:BuildLiveContextJson()
     recentChat = collectRecentChat(db),
   }
 
+  local quests = collectQuestsLive()
+  if quests ~= nil then
+    ctx.quests = quests
+  end
+  local profs = collectProfessionsLive()
+  if profs ~= nil then
+    ctx.professions = profs
+  end
   local rp = collectRoleplayLive()
   if rp ~= nil then
     ctx.roleplay = rp
@@ -559,6 +845,7 @@ function addon:BuildLiveContextJson()
   if readerOpen ~= nil then
     ctx.readerOpen = readerOpen
   end
+  ctx.spokenSpeaking = collectSpokenSpeakingLive()
   local people = collectPeopleTalkedToLive(12)
   if people ~= nil and #people > 0 then
     ctx.peopleTalkedTo = people
@@ -566,7 +853,7 @@ function addon:BuildLiveContextJson()
 
   local encoded = encodeJson(ctx)
   -- Strictly bound payload below MAX_CONTEXT_BYTES: trim peopleTalkedTo first,
-  -- then oldest recentChat entries, then group members.
+  -- then oldest recentChat entries, then group members, then quest objectives.
   while #encoded > MAX_CONTEXT_BYTES and type(ctx.peopleTalkedTo) == "table" and #ctx.peopleTalkedTo > 0 do
     table.remove(ctx.peopleTalkedTo)
     if #ctx.peopleTalkedTo == 0 then
@@ -580,6 +867,12 @@ function addon:BuildLiveContextJson()
   end
   while #encoded > MAX_CONTEXT_BYTES and #ctx.group.members > 0 do
     table.remove(ctx.group.members)
+    encoded = encodeJson(ctx)
+  end
+  if #encoded > MAX_CONTEXT_BYTES and type(ctx.quests) == "table" then
+    for i = 1, #ctx.quests do
+      ctx.quests[i].objectives = nil
+    end
     encoded = encodeJson(ctx)
   end
   return encoded
@@ -1054,6 +1347,7 @@ local URGENT_SAPI_KINDS = {
   tts_finished = true,
   voice_control = true,
   combat_start = true,
+  spoken_state = true,
 }
 local sapiVoiceId = nil
 local sapiQueue = {}
@@ -1183,10 +1477,10 @@ local function enqueueSapiPayload(kind, jsonBody)
   end
   if sapiVoiceId == nil then return false end
 
-  if kind == "state" then
-    -- Coalesce queued state snapshots so rapid target changes send only the freshest.
+  if kind == "state" or kind == "spoken_state" then
+    -- Coalesce queued state / spoken_state snapshots so only the freshest sends.
     for i = #sapiQueue, 1, -1 do
-      if sapiQueue[i].kind == "state" then
+      if sapiQueue[i].kind == kind then
         table.remove(sapiQueue, i)
       end
     end
@@ -1512,9 +1806,11 @@ local function scheduleQuestCompletionScan()
     _G.C_Timer.After(QUEST_SCAN_DEBOUNCE_SECONDS, function()
       questScanScheduled = false
       pcall(checkQuestCompletions, false)
+      addon:ScheduleTelemetryState(0.4)
     end)
   else
     pcall(checkQuestCompletions, false)
+    addon:ScheduleTelemetryState(0.4)
   end
 end
 
@@ -1571,6 +1867,7 @@ local function handleMilestoneEvent(event, arg1, arg2, arg3)
       zone = currentZoneText(),
     })
     scheduleExportSafe("quest_turned_in")
+    addon:ScheduleTelemetryState(0.6)
     return true
   elseif event == "CHARACTER_POINTS_CHANGED" then
     local pts = readUnspentTalentPoints()
@@ -1669,12 +1966,42 @@ pcall(chatFrame.RegisterEvent, chatFrame, "PLAYER_ALIVE")
 pcall(chatFrame.RegisterEvent, chatFrame, "CHAT_MSG_LOOT")
 pcall(chatFrame.RegisterEvent, chatFrame, "UNIT_QUEST_LOG_CHANGED")
 pcall(chatFrame.RegisterEvent, chatFrame, "QUEST_WATCH_UPDATE")
+pcall(chatFrame.RegisterEvent, chatFrame, "SKILL_LINES_CHANGED")
 pcall(chatFrame.RegisterEvent, chatFrame, "PLAYER_REGEN_DISABLED")
 pcall(chatFrame.RegisterEvent, chatFrame, "PLAYER_REGEN_ENABLED")
 pcall(chatFrame.RegisterEvent, chatFrame, "UNIT_PET")
 pcall(chatFrame.RegisterEvent, chatFrame, "UNIT_HEALTH")
 for evt in pairs(CHAT_EVENTS) do
   pcall(chatFrame.RegisterEvent, chatFrame, evt)
+end
+
+local spokenHooked = false
+local lastSpokenSpeaking = false
+
+local function ensureSpokenCallbackHook()
+  if spokenHooked then return end
+  local spoken = _G.Spoken
+  if type(spoken) == "table" and type(spoken.RegisterCallback) == "function" then
+    local function syncSpokenState()
+      local active = collectSpokenSpeakingLive()
+      if active ~= lastSpokenSpeaking then
+        lastSpokenSpeaking = active
+        addon:PushTelemetryEvent("spoken_state", { speaking = active })
+      end
+    end
+    local hookedAny = false
+    for _, evtName in ipairs({ "CLIP_QUEUED", "CLIP_STARTED", "AUDIO_CHANGED", "QUEUE_EMPTY" }) do
+      local ok = pcall(spoken.RegisterCallback, spoken, evtName, syncSpokenState)
+      if ok then
+        hookedAny = true
+      end
+    end
+    if hookedAny then
+      spokenHooked = true
+      lastSpokenSpeaking = collectSpokenSpeakingLive()
+      addon:PushTelemetryEvent("spoken_state", { speaking = lastSpokenSpeaking })
+    end
+  end
 end
 
 chatFrame:SetScript("OnEvent", function(_, event, ...)
@@ -1688,6 +2015,7 @@ chatFrame:SetScript("OnEvent", function(_, event, ...)
     lowHpPushedInCombat = false
     wasDead = toBool(query(_G.UnitIsDeadOrGhost, "player"))
     checkPetDeathState(true)
+    ensureSpokenCallbackHook()
     if lastTalentPoints == nil then
       lastTalentPoints = readUnspentTalentPoints() or 0
     end
@@ -1696,6 +2024,15 @@ chatFrame:SetScript("OnEvent", function(_, event, ...)
       pcall(checkQuestCompletions, true)
     end
     addon:ScheduleTelemetryState(1.0)
+    if _G.C_Timer and type(_G.C_Timer.After) == "function" then
+      _G.C_Timer.After(4.0, function()
+        ensureSpokenCallbackHook()
+        addon:ScheduleTelemetryState(0.1)
+      end)
+    end
+    return
+  elseif event == "SKILL_LINES_CHANGED" then
+    addon:ScheduleTelemetryState(1.5)
     return
   elseif event == "VOICE_CHAT_TTS_VOICES_UPDATE" then
     sapiVoiceId = findSapiTelemetryVoice()

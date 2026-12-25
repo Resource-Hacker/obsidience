@@ -440,10 +440,15 @@ PanelWindow {
                             id: applicationButton
 
                             required property var modelData
-                            readonly property var desktopEntry:
-                                DesktopEntries.heuristicLookup(
-                                    String(modelData.app_id || "")
+                            readonly property int _desktopTick:
+                                DesktopEntries.applications.values.length
+                            readonly property var iconSpec: {
+                                void _desktopTick
+                                return AppIconResolver.specForWindow(
+                                    String(modelData.app_id || ""),
+                                    String(modelData.title || "")
                                 )
+                            }
 
                             width: 32
                             height: 28
@@ -458,16 +463,22 @@ PanelWindow {
                             selectedFillOpacity: 0.18
                             onClicked: root.activateWindow(modelData)
 
-                            contentItem: IconImage {
-                                source: Quickshell.iconPath(
-                                    applicationButton.desktopEntry
-                                            ? applicationButton.desktopEntry.icon : "",
-                                    "application-x-executable"
-                                )
-                                asynchronous: true
-                                mipmap: true
-                                opacity: applicationButton.selected
-                                        || applicationButton.hovered ? 1.0 : 0.72
+                            contentItem: Item {
+                                implicitWidth: 20
+                                implicitHeight: 20
+
+                                AppIcon {
+                                    anchors.centerIn: parent
+                                    size: 20
+                                    iconName: applicationButton.iconSpec.primary
+                                    fallbackNames: applicationButton.iconSpec.fallbacks
+                                    fallbackColor: applicationButton.selected
+                                            || applicationButton.hovered
+                                        ? applicationButton.foreground
+                                        : applicationButton.accent
+                                    opacity: applicationButton.selected
+                                            || applicationButton.hovered ? 1.0 : 0.78
+                                }
                             }
 
                             ToolTip.visible: false

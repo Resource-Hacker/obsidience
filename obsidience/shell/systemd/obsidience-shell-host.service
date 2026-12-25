@@ -10,6 +10,7 @@ Type=simple
 WorkingDirectory=/home/wissenschafter/Projects/obsidience
 Environment=QT_QPA_PLATFORM=wayland
 Environment=QS_NO_RELOAD_POPUP=1
+Environment=QS_ICON_THEME=Papirus-Dark
 Environment=OBSIDIENCE_THEME_PATH=/home/wissenschafter/Projects/obsidience/obsidience/shell/theme/palette.json
 ExecStartPre=/usr/bin/install -d -m 0700 %t/obsidience-shell
 # Fresh Shell command socket credential per start (UMask 0077); see api/ShellCommandToken.qml.

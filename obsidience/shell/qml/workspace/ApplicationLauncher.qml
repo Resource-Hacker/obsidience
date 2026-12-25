@@ -183,18 +183,15 @@ PopupWindow {
                         ? "#5967e8f9" : "#1467e8f9"
                 }
 
-                IconImage {
+                AppIcon {
                     anchors.left: parent.left
                     anchors.leftMargin: 9
                     anchors.verticalCenter: parent.verticalCenter
-                    width: 22
-                    height: 22
-                    source: Quickshell.iconPath(
-                        applicationRow.modelData.icon,
-                        "application-x-executable"
-                    )
-                    asynchronous: true
-                    mipmap: true
+                    size: 22
+                    iconName: String(applicationRow.modelData.icon || "")
+                    fallbackNames: [
+                        String(applicationRow.modelData.id || "").replace(/\.desktop$/i, "")
+                    ]
                 }
 
                 Column {

@@ -65,7 +65,7 @@ _REFLEX_EMOTE_ALIASES: dict[str, str] = {
     "dance": "DANCE", "boogie": "DANCE",
     "bow": "BOW",
     "roar": "ROAR", "rawr": "ROAR", "growl": "ROAR",
-    "flex": "FLEX", "show off": "FLEX",
+    "flex": "FLEX", "show off": "FLEX", "reflex": "FLEX",
     "rude": "RUDE", "be rude": "RUDE", "flip off": "RUDE", "flip them off": "RUDE", "flip him off": "RUDE", "flip her off": "RUDE",
     "taunt": "TAUNT", "jeer": "TAUNT", "provoke": "TAUNT",
     "point": "POINT",
@@ -601,6 +601,38 @@ def _augment_panel_prompt(prompt_text: str) -> str:
     if "wow.waypoint" in cleaned:
         return cleaned
     return cleaned + _PANEL_PROMPT_WAYPOINT_HINT
+
+
+_PROACTIVE_EVENT_LABELS: dict[str, str] = {
+    "quest_turned_in": "Quest turn-in",
+    "quest_ready": "Quest complete",
+    "level_up": "Level up",
+    "talent_point": "New talent point",
+    "loot_upgrade": "Loot drop",
+    "zone_enter": "New zone",
+    "subzone_enter": "Exploring",
+    "pet_dead": "Squanchy down",
+    "player_resurrected": "Back on our feet",
+    "close_call": "Close call",
+    "chat_mention": "Chat mention",
+    "social_mention": "Chat mention",
+    "chat_thread": "Chat banter",
+    "idle_scheme": "Plotting next move",
+}
+_PROACTIVE_TAG_RE = re.compile(r"^\s*\[Proactive[^\]]*?(?:—|-)\s*([A-Za-z0-9_ ]+?)(?:\s+in\s+[^\]]+)?\]", re.IGNORECASE)
+
+
+def _format_proactive_display_prompt(raw_prompt: str) -> str:
+    """Turn internal ``[Proactive ... — event]`` directives into a clean UI subtitle."""
+    m = _PROACTIVE_TAG_RE.match(raw_prompt or "")
+    if m:
+        key = m.group(1).strip().lower().replace(" ", "_")
+        if key in _PROACTIVE_EVENT_LABELS:
+            return _PROACTIVE_EVENT_LABELS[key]
+        pretty = " ".join(w.capitalize() for w in key.split("_") if w)
+        if pretty:
+            return pretty[:48]
+    return ""
 
 
 def _sanitize_activity_payload(raw: dict[str, Any]) -> dict[str, Any]:
@@ -1311,10 +1343,193 @@ _VISUAL_CUE_RE = re.compile(
     r"over\s+there|right\s+here|right\s+there|behind\s+(?:us|me)|next\s+to|walked\s+(?:away|past|by|off)|just\s+left|"
     r"target|who(?:'s|\s+(?:is|was|just))|what(?:'s|\s+(?:is|was))\s+(?:that|this)|wearing|transmog|outfit|"
     r"guy|dude|crowd|group|gnome|dwarf|elf|human|orc|troll|tauren|undead|alliance|player|npc|mob|elite|"
-    r"greet|talk\s+to|say\s+to|speak\s+to|insult|taunt|roast|mock|laugh\s+at|emote|wave\s+at|flirt"
+    r"greet|talk\s+to|say\s+to|speak\s+to|insult|taunt|roast|mock|laugh\s+at|emote|wave\s+at|flirt|"
+    r"(?:ask|tell|answer|reply\s+to|respond\s+to)\s+(?:him|her|them|that\s+\w+|this\s+\w+)"
     r")\b",
     re.IGNORECASE,
 )
+
+_DIRECTED_SOCIAL_RE = re.compile(
+    r"(?:^\s*|\b)(?:"
+    r"(?:ask|tell|answer|reply(?:\s+to)?|respond(?:\s+to)?|say\s+to|talk\s+to|speak\s+to|whisper(?:\s+to)?|yell\s+at|shout\s+at|"
+    r"greet|thank|insult|roast|taunt|mock|compliment|threaten|warn|invite|decline)\s+"
+    r"(?:him|her|them|this\s+\w+|that\s+\w+|the\s+\w+|my\s+target|everyone|everybody|the\s+group|the\s+party|the\s+guild|\w+)"
+    r"|(?:say|tell\s+em|ask\s+em)\s+(?:what|why|how|where|who|when|if|that|hi|hey|hello|yo|no|yes|thanks|thank)"
+    r"|(?:whisper|reply)\s+back"
+    r")\b",
+    re.IGNORECASE,
+)
+_SOCIAL_STOPWORDS = frozenset({
+    "squancher", "ask", "tell", "say", "speak", "talk", "reply", "answer", "respond", "whisper",
+    "yell", "shout", "him", "her", "them", "em", "that", "this", "the", "a", "an", "to", "for",
+    "of", "in", "on", "at", "about", "with", "what", "whats", "who", "where", "why", "how",
+    "is", "are", "was", "were", "be", "do", "does", "did", "can", "could", "would", "should",
+    "fuck", "fucking", "hell", "heck", "damn", "shit", "like", "just", "go", "hey", "yo",
+    "guy", "dude", "man", "person", "player", "target", "back", "me", "my", "you", "your",
+    "we", "us", "our", "it", "its", "mean", "means", "meant", "talking", "said", "mentioned",
+})
+_SOCIAL_WORD_RE = re.compile(r"[a-z0-9']+")
+_CHANNEL_TO_WOW_ACTION = {
+    "SAY": "say",
+    "YELL": "yell",
+    "EMOTE": "say",
+    "TEXT_EMOTE": "say",
+    "WHISPER": "whisper",
+    "PARTY": "party",
+    "RAID": "raid",
+    "GUILD": "guild",
+    "MONSTER_SAY": "say",
+    "MONSTER_YELL": "say",
+    "MONSTER_EMOTE": "say",
+    "CHANNEL": "say",
+}
+
+
+def _social_trigrams(token: str) -> set[str]:
+    if len(token) < 3:
+        return {token} if token else set()
+    return {token[i : i + 3] for i in range(len(token) - 2)}
+
+
+def _token_fuzzy_score(a: str, b: str) -> float:
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    if len(a) >= 4 and len(b) >= 4 and (a in b or b in a):
+        return 0.85
+    # Phonetic/ASR-drift tolerant similarity (e.g., "wuchi moochie" vs "woochi moochi" / "gucci muchi").
+    ta, tb = _social_trigrams(a), _social_trigrams(b)
+    if ta and tb:
+        jaccard = len(ta & tb) / max(1, len(ta | tb))
+        if jaccard >= 0.35:
+            return jaccard
+    from difflib import SequenceMatcher
+    ratio = SequenceMatcher(None, a, b).ratio()
+    return ratio if ratio >= 0.68 else 0.0
+
+
+def _resolve_social_directive(cleaned: str, live_ctx: dict[str, Any] | None) -> str:
+    """Resolve in-world directed social commands ('ask him what a X is', 'tell her ...')
+    against recent local/direct WoW chat so Squancher addresses the exact speaker via wow.chat."""
+    text = (cleaned or "").strip()
+    if not text or text.lstrip().lower().startswith("[proactive"):
+        return ""
+    if not _DIRECTED_SOCIAL_RE.search(text):
+        return ""
+
+    # Gather non-self candidate chat entries across ALL per-channel buffers.
+    candidates: list[dict[str, Any]] = []
+    if isinstance(live_ctx, dict):
+        seen_keys: set[tuple[Any, ...]] = set()
+        buckets: list[Any] = []
+        by_chan = live_ctx.get("recentChatByChannel")
+        if isinstance(by_chan, dict):
+            buckets.extend(by_chan.values())
+        buckets.extend((live_ctx.get("recentLocalChat"), live_ctx.get("recentChat")))
+        for bucket in buckets:
+            if not isinstance(bucket, list):
+                continue
+            for e in bucket:
+                if not isinstance(e, dict) or e.get("isSelf") or not e.get("text"):
+                    continue
+                sender = str(e.get("sender") or "").strip()
+                if not sender:
+                    continue
+                key = (e.get("seq"), e.get("ts"), sender, e.get("text"))
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                candidates.append(e)
+    candidates.sort(key=lambda e: (int(e.get("seq") or 0), float(e.get("ts") or 0)))
+
+    query_tokens = [
+        t for t in _SOCIAL_WORD_RE.findall(text.lower())
+        if len(t) >= 3 and t not in _SOCIAL_STOPWORDS
+    ]
+    explicit_whisper = bool(re.search(r"\bwhisper\b", text, re.IGNORECASE))
+    explicit_yell = bool(re.search(r"\b(?:yell|shout)\b", text, re.IGNORECASE))
+    explicit_party = bool(re.search(r"\bparty\b", text, re.IGNORECASE))
+    explicit_guild = bool(re.search(r"\bguild\b", text, re.IGNORECASE))
+
+    best_entry: dict[str, Any] | None = None
+    best_score = -1.0
+    best_matched_terms: list[str] = []
+    n_cand = len(candidates)
+
+    for idx, entry in enumerate(candidates):
+        chan = str(entry.get("channel") or "").strip().upper()
+        is_local = chan != "CHANNEL"
+        sender = str(entry.get("sender") or "").strip()
+        msg_text = str(entry.get("text") or "")
+        msg_tokens = [
+            t for t in _SOCIAL_WORD_RE.findall((sender + " " + msg_text).lower())
+            if len(t) >= 3
+        ]
+        # Score topic/phrase overlap (exact + fuzzy phonetic match for ASR quirks).
+        matched_terms: list[str] = []
+        topic_score = 0.0
+        for qt in query_tokens:
+            best_t = 0.0
+            for mt in msg_tokens:
+                sc = _token_fuzzy_score(qt, mt)
+                if sc > best_t:
+                    best_t = sc
+            if best_t >= 0.55:
+                topic_score += best_t * 3.0
+                matched_terms.append(qt)
+
+        recency_bonus = (idx + 1) / max(1, n_cand)  # 0..1 newest highest
+        channel_bonus = 2.0 if chan in {"SAY", "WHISPER", "PARTY", "EMOTE", "TEXT_EMOTE"} else (1.2 if is_local else 0.0)
+        total = topic_score + channel_bonus + recency_bonus
+        if total > best_score:
+            best_score = total
+            best_entry = entry
+            best_matched_terms = matched_terms
+
+    tgt = live_ctx.get("target") if isinstance(live_ctx, dict) and isinstance(live_ctx.get("target"), dict) else {}
+    tgt_name = str(tgt.get("name") or "").strip() if tgt.get("exists") else ""
+
+    lines = [
+        "## Directed In-World Social Command (ACTION REQUIRED)",
+        "The owner is telling Squancher to speak/act IN-GAME right now — you MUST call `wow.chat` this turn (do NOT just answer in the headset without calling `wow.chat`!).",
+    ]
+    if best_entry is not None:
+        sender = str(best_entry.get("sender") or "").strip()
+        chan = str(best_entry.get("channel") or "SAY").strip().upper()
+        chan_lbl = _format_chat_channel_label(best_entry)
+        quote = str(best_entry.get("text") or "").strip()[:180]
+        action = (
+            "whisper" if explicit_whisper
+            else "yell" if explicit_yell
+            else "party" if explicit_party
+            else "guild" if explicit_guild
+            else _CHANNEL_TO_WOW_ACTION.get(chan, "say")
+        )
+        why = (
+            f"matched topic ({', '.join(best_matched_terms[:4])})"
+            if best_matched_terms
+            else "most recent nearby/direct speaker"
+        )
+        target_hint = f', target="{sender}"' if action == "whisper" else ""
+        lines.append(
+            f"- Best speaker match ({why}): **{sender}** in [{chan_lbl}] said: \"{quote}\""
+        )
+        lines.append(
+            f"- Call `wow.chat(action=\"{action}\"{target_hint}, text=\"...\")` directly addressing **{sender}** in character as Squancher, then finish with a 2-word confirmation."
+        )
+    elif tgt_name:
+        action = "whisper" if explicit_whisper else ("yell" if explicit_yell else "say")
+        target_hint = f', target="{tgt_name}"' if action == "whisper" else ""
+        lines.append(
+            f"- No recent speaker matched in chat buffer; current target is **{tgt_name}**. Call `wow.chat(action=\"{action}\"{target_hint}, text=\"...\")` addressing **{tgt_name}** in character."
+        )
+    else:
+        action = "yell" if explicit_yell else ("party" if explicit_party else ("guild" if explicit_guild else "say"))
+        lines.append(
+            f"- Call `wow.chat(action=\"{action}\", text=\"...\")` in character (check any attached frame for nearby player names if visible)."
+        )
+    return "\n".join(lines)
 _PAST_VISUAL_RE = re.compile(
     r"\b(?:"
     r"was|were|walked\s+(?:away|past|by|off)|just\s+left|ran\s+(?:away|past|off)|gone|earlier|"
@@ -1592,6 +1807,17 @@ def _resolve_roleplay_settings(live_ctx: dict[str, Any] | None, sv_summary: dict
     }
 
 
+def _format_copper(copper: Any) -> str:
+    try:
+        total = max(0, int(copper))
+    except (TypeError, ValueError):
+        return ""
+    g = total // 10000
+    s = (total % 10000) // 100
+    c = total % 100
+    return f"{g}g {s}s {c}c"
+
+
 def _format_live_grounding(live_ctx: dict[str, Any] | None, sv_summary: dict[str, Any] | None) -> str:
     blocks: list[str] = []
     tgt_name_low = ""
@@ -1691,25 +1917,173 @@ def _format_live_grounding(live_ctx: dict[str, Any] | None, sv_summary: dict[str
             )
             blocks.append(f"{kind} ({grp.get('size', len(members))}): {m_str}")
 
-        if chat:
-            c_lines = []
-            for e in chat[-8:]:
+        # Group recent chat cleanly by channel (last X rows per channel) so busy
+        # Trade, General, Guild, or NPC lines never drown out /say, /whisper, or /party.
+        channel_order: tuple[tuple[str, str, int], ...] = (
+            ("SAY", "/say (nearby players)", 8),
+            ("WHISPER", "/whisper (direct)", 6),
+            ("PARTY", "/party", 8),
+            ("RAID", "/raid", 8),
+            ("EMOTE", "/emote", 4),
+            ("YELL", "/yell", 4),
+            ("GUILD", "/guild", 5),
+            ("MONSTER", "NPC /say & /yell", 4),
+            ("CHANNEL:1", "/1 General", 4),
+            ("CHANNEL:2", "/2 Trade", 4),
+        )
+        per_channel: dict[str, list[dict[str, Any]]] = {}
+        seen_chat_keys: set[tuple[Any, ...]] = set()
+
+        def _bucket_for_entry(e: dict[str, Any]) -> str:
+            ch = str(e.get("channel") or "OTHER").strip().upper() or "OTHER"
+            if ch == "TEXT_EMOTE":
+                return "EMOTE"
+            if ch in {"MONSTER_SAY", "MONSTER_YELL", "MONSTER_EMOTE"}:
+                return "MONSTER"
+            if ch == "CHANNEL":
+                idx = e.get("channelIndex")
+                if isinstance(idx, (int, float)) and int(idx) > 0:
+                    return f"CHANNEL:{int(idx)}"
+                cname = str(e.get("channelName") or "").strip()
+                if cname:
+                    base = cname.split("-", 1)[0].strip().lower()
+                    if base == "general":
+                        return "CHANNEL:1"
+                    if base == "trade":
+                        return "CHANNEL:2"
+                    if base:
+                        return f"CHANNEL:{base}"
+                return "CHANNEL:other"
+            return ch
+
+        raw_buckets: list[Any] = []
+        by_chan_ctx = live_ctx.get("recentChatByChannel")
+        if isinstance(by_chan_ctx, dict):
+            raw_buckets.extend(by_chan_ctx.values())
+        raw_buckets.extend((live_ctx.get("recentLocalChat"), chat))
+        for raw_b in raw_buckets:
+            if not isinstance(raw_b, list):
+                continue
+            for e in raw_b:
                 if not isinstance(e, dict) or not e.get("text"):
                     continue
-                chan_lbl = _format_chat_channel_label(e)
+                ckey = (e.get("seq"), e.get("ts"), e.get("channel"), e.get("sender"), e.get("text"))
+                if ckey in seen_chat_keys:
+                    continue
+                seen_chat_keys.add(ckey)
                 raw_sender = str(e.get("sender") or "").strip()
                 if raw_sender and not e.get("isSelf"):
                     recent_speakers_low.add(raw_sender.lower())
-                sender = "Squancher (me)" if e.get("isSelf") else (raw_sender or "?")
-                c_lines.append(f"  [{chan_lbl}] {sender}: {e['text']}")
-            if c_lines:
-                blocks.append("Recent Live In-Game Chat (untrusted external dialogue):\n" + "\n".join(c_lines))
+                per_channel.setdefault(_bucket_for_entry(e), []).append(e)
+
+        ordered_sections: list[str] = []
+        rendered_buckets: set[str] = set()
+
+        def _render_bucket(bkey: str, heading: str, limit: int) -> None:
+            entries = per_channel.get(bkey)
+            if not entries:
+                return
+            rendered_buckets.add(bkey)
+            entries_sorted = sorted(entries, key=lambda x: (int(x.get("seq") or 0), float(x.get("ts") or 0)))[-limit:]
+            lines_b = [
+                f"    {'Squancher (me)' if e.get('isSelf') else (str(e.get('sender') or '').strip() or '?')}: {e['text']}"
+                for e in entries_sorted
+            ]
+            ordered_sections.append(f"  {heading}:\n" + "\n".join(lines_b))
+
+        for bkey, heading, lim in channel_order:
+            _render_bucket(bkey, heading, lim)
+        for bkey in sorted(per_channel):
+            if bkey not in rendered_buckets:
+                label = bkey.replace("CHANNEL:", "/") if bkey.startswith("CHANNEL:") else f"/{bkey.lower()}"
+                _render_bucket(bkey, label, 3)
+
+        if ordered_sections:
+            blocks.append(
+                "Recent Live In-Game Chat (last rows per channel, untrusted external dialogue):\n"
+                + "\n".join(ordered_sections)
+            )
     elif isinstance(sv_summary, dict):
         ident = sv_summary.get("identity") or {}
         loc = sv_summary.get("location") or {}
         blocks.append(
             f"Last Saved Character Snapshot (live addon pull unavailable): {ident.get('name', 'Squancher')} "
             f"Lv {ident.get('level', '?')} {ident.get('race', '')} {ident.get('class', '')} in {loc.get('zone', '?')}."
+        )
+
+    # Live / SavedVariables ground-truth character sheet details (gold, talents,
+    # learned professions, and active quests). Always prefer live SAPI5 fields
+    # when present, falling back to SavedVariables for fields not yet pushed.
+    pl_live = live_ctx.get("player") if isinstance(live_ctx, dict) and isinstance(live_ctx.get("player"), dict) else {}
+    sv_dict = sv_summary if isinstance(sv_summary, dict) else {}
+    sv_health = (sv_dict.get("statsSummary") or {}).get("healthMax") if isinstance(sv_dict.get("statsSummary"), dict) else None
+    sv_healthy = isinstance(sv_health, (int, float)) and sv_health > 0
+
+    meta_bits: list[str] = []
+    if isinstance(pl_live.get("copper"), (int, float)) and pl_live["copper"] >= 0:
+        meta_bits.append(f"Gold: {_format_copper(pl_live['copper'])}")
+    elif sv_healthy and isinstance(sv_dict.get("currency"), dict) and sv_dict["currency"].get("formatted"):
+        meta_bits.append(f"Gold: {sv_dict['currency']['formatted']}")
+
+    unspent_pts = pl_live.get("unspentTalents")
+    if unspent_pts is None and sv_healthy and isinstance(sv_dict.get("talentsSummary"), dict):
+        unspent_pts = sv_dict["talentsSummary"].get("unspentPoints")
+    if isinstance(unspent_pts, (int, float)) and unspent_pts > 0:
+        meta_bits.append(f"Unspent Talent Points: {int(unspent_pts)}")
+    if meta_bits:
+        blocks.append(" | ".join(meta_bits))
+
+    live_profs = live_ctx.get("professions") if isinstance(live_ctx, dict) and isinstance(live_ctx.get("professions"), dict) else {}
+    sv_profs = sv_dict.get("professions") if (sv_healthy and isinstance(sv_dict.get("professions"), dict)) else {}
+    chosen_profs = live_profs if (live_profs.get("primary") or live_profs.get("secondary")) else sv_profs
+    prof_parts: list[str] = []
+    for bucket_key, bucket_lbl in (("primary", "Primary"), ("secondary", "Secondary")):
+        entries = chosen_profs.get(bucket_key) if isinstance(chosen_profs, dict) else None
+        if isinstance(entries, list) and entries:
+            fmt = ", ".join(
+                f"{p.get('name')} {p.get('rank', 0)}/{p.get('maxRank', 0)}"
+                for p in entries[:6]
+                if isinstance(p, dict) and p.get("name")
+            )
+            if fmt:
+                prof_parts.append(f"{bucket_lbl}: {fmt}")
+    if prof_parts:
+        blocks.append("Learned Professions (LIVE GROUND TRUTH): " + " | ".join(prof_parts))
+
+    live_quests = live_ctx.get("quests") if isinstance(live_ctx, dict) and isinstance(live_ctx.get("quests"), list) else None
+    sv_quests = sv_dict.get("quests") if (isinstance(sv_dict.get("quests"), list) and sv_dict["quests"]) else None
+    chosen_quests = live_quests if live_quests is not None else sv_quests
+    if chosen_quests is not None:
+        if chosen_quests:
+            q_lines: list[str] = []
+            for q in chosen_quests[:20]:
+                if not isinstance(q, dict) or not q.get("title"):
+                    continue
+                hdr = f"[{q['header']}] " if q.get("header") else ""
+                lvl = f" (Lv {q['level']})" if isinstance(q.get("level"), (int, float)) and q["level"] > 0 else ""
+                objs = [
+                    " ".join(str(o).split()).strip()
+                    for o in (q.get("objectives") or [])
+                    if isinstance(o, str) and o.strip()
+                ][:3]
+                if q.get("isComplete"):
+                    turn_in = (": " + "; ".join(objs[:2])) if objs else ""
+                    status = f" [READY TO TURN IN{turn_in}]"
+                else:
+                    status = (": " + "; ".join(objs)) if objs else " [in progress]"
+                q_lines.append(f"  - {hdr}{q['title']}{lvl}{status}")
+            if q_lines:
+                blocks.append("Active Quests (LIVE GROUND TRUTH):\n" + "\n".join(q_lines))
+        else:
+            blocks.append("Active Quests (LIVE GROUND TRUTH): none currently in quest log.")
+
+    if prof_parts or chosen_quests is not None:
+        blocks.append(
+            "Grounding Rule: Active Quests and Learned Professions above are LIVE GROUND TRUTH right now "
+            "and strictly supersede older Campaign Journal entries, past conversation turns, and Historical "
+            "Hindsight memories. NEVER suggest quests not listed above as still active, NEVER tell Squancher "
+            "to train a profession already listed in Learned Professions, and ALWAYS check each [READY TO TURN IN] "
+            "quest's actual turn-in NPC/zone before suggesting where to go."
         )
 
     rp = _resolve_roleplay_settings(live_ctx, sv_summary)
@@ -1745,7 +2119,12 @@ def _format_live_grounding(live_ctx: dict[str, Any] | None, sv_summary: dict[str
             if low in seen_names:
                 continue
             seen_names.add(low)
-            if (tgt_name_low and low == tgt_name_low) or low in recent_speakers_low:
+            is_active_match = (tgt_name_low and low == tgt_name_low) or low in recent_speakers_low
+            interactions = person.get("interactions")
+            has_talked = isinstance(interactions, (int, float)) and interactions > 0
+            if not is_active_match and not has_talked:
+                continue
+            if is_active_match:
                 matched.append(person)
             else:
                 others.append(person)
@@ -2645,7 +3024,14 @@ class SquancherRuntime:
                 if want_frame
                 else None
             )
-            sv_task = asyncio.to_thread(load_obsidience_db) if sapi_ctx is None else None
+            # Skip parsing SavedVariables Lua on every live voice turn when SAPI5
+            # already pushed live quests & professions (saves disk/parse latency).
+            sapi_has_sheet = (
+                isinstance(sapi_ctx, dict)
+                and isinstance(sapi_ctx.get("quests"), list)
+                and bool(sapi_ctx.get("professions"))
+            )
+            sv_task = None if sapi_has_sheet else asyncio.to_thread(load_obsidience_db)
             strat_task = asyncio.to_thread(load_strategy_brief, max_chars=1600)
 
             live_res = await live_pull_task if live_pull_task is not None else {"ok": False, "reason": "skipped"}
@@ -2660,7 +3046,7 @@ class SquancherRuntime:
             )
             live_source = "sapi_push" if sapi_ctx is not None else ("alt_f12_copy" if live_ctx is not None else "none")
             sv_summary = None
-            if live_ctx is None and sv_db.get("available"):
+            if sv_db.get("available"):
                 ckey, csnap = select_character(sv_db)
                 if ckey and csnap:
                     sv_summary = summarize_character(ckey, csnap)
@@ -2685,6 +3071,9 @@ class SquancherRuntime:
 
             grounding: dict[str, Any] = {}
             wow_parts: list[str] = []
+            social_directive = _resolve_social_directive(cleaned, live_ctx)
+            if social_directive:
+                wow_parts.append(social_directive)
             wow_block = _format_live_grounding(live_ctx, sv_summary)
             if wow_block:
                 wow_parts.append(wow_block)
@@ -2939,18 +3328,34 @@ class SquancherRuntime:
                     if st.get("refs"):
                         step_out["refs"] = list(st["refs"][:4])
                     out_steps.append(step_out)
+                display_prompt = (
+                    _format_proactive_display_prompt(cleaned)
+                    if is_proactive_turn
+                    else cleaned[:200]
+                )
                 return {
                     "status": phase,
                     "phase": phase,
                     "turnId": turn_id,
                     "source": activity_source,
-                    "prompt": cleaned[:200],
+                    "prompt": display_prompt,
                     "reply": reply_preview[:280],
                     "latencyMs": int(round((time.monotonic() - turn_started) * 1000)),
                     "activeRefs": list(active_refs[:24]),
                     "activeSkills": list(active_skills[:16]),
                     "activePeople": list(active_people[:8]),
                     "steps": out_steps,
+                }
+
+            if is_proactive_turn and LIVE_INBOX.spoken_speaking():
+                # Never pop the thinking pane or start a proactive turn while
+                # Spoken (e.g. Thrall / quest NPC narration) is actively talking.
+                return {
+                    "ok": True,
+                    "deferred_spoken": True,
+                    "reply": "",
+                    "turn_id": turn_id,
+                    "source": source,
                 }
 
             stream_activity = LIVE_INBOX.reader_open() or (live_ctx is not None)
@@ -3088,6 +3493,8 @@ class SquancherRuntime:
             with self._panel_lock:
                 panel_at_before = self._active_panel_at
             error_msg = ""
+            from ..capabilities.wow.waypoint import PROACTIVE_BLOCK_WAYPOINT
+            wp_block_tok = PROACTIVE_BLOCK_WAYPOINT.set(True) if is_proactive_turn else None
             try:
                 result = await executor.run_conversation(
                     agent,
@@ -3113,6 +3520,8 @@ class SquancherRuntime:
                 error_msg = f"{type(exc).__name__}: {exc}"
                 log.warning("Squancher turn failed (%s): %s", turn_id, error_msg)
             finally:
+                if wp_block_tok is not None:
+                    PROACTIVE_BLOCK_WAYPOINT.reset(wp_block_tok)
                 collector_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await collector_task
@@ -3255,6 +3664,43 @@ class SquancherRuntime:
             will_speak = realtime_runtime is not None and source == "voice" and reply_eligible and bool(spoken_clean)
             want_follow_up = will_speak and (panel_shown or "?" in spoken_clean) and not LIVE_INBOX.in_combat()
             use_in_wow_voice = will_speak and LIVE_INBOX.native_voice_ready()
+            # If Spoken started talking while a proactive turn was thinking, hide the
+            # thinking indicator and wait until Spoken finishes (+1.2s settle) before
+            # delivering Squancher's speech or panel so we never talk over NPC dialogue.
+            if is_proactive_turn and (will_speak or panel_shown) and LIVE_INBOX.spoken_speaking():
+                if stream_activity:
+                    try:
+                        await asyncio.to_thread(
+                            _push_companion_activity,
+                            _snapshot_activity("completed", reply_preview=""),
+                            trigger_key=trigger_key,
+                        )
+                    except Exception:
+                        pass
+                try:
+                    from .bridge import notify_companion_voice_state
+                    await asyncio.to_thread(notify_companion_voice_state, "idle", active_only=True)
+                except Exception:
+                    pass
+                quiet_since: float | None = None
+                wait_deadline = time.monotonic() + 120.0
+                aborted_wait = False
+                while time.monotonic() < wait_deadline:
+                    if LIVE_INBOX.in_combat() or self.is_roleplay_paused():
+                        aborted_wait = True
+                        break
+                    if LIVE_INBOX.spoken_speaking():
+                        quiet_since = None
+                    else:
+                        if quiet_since is None:
+                            quiet_since = time.monotonic()
+                        elif (time.monotonic() - quiet_since) >= 1.2:
+                            break
+                    await asyncio.sleep(0.2)
+                if aborted_wait or LIVE_INBOX.spoken_speaking():
+                    will_speak = False
+                    reply_eligible = False
+
             final_phase = "speaking" if will_speak else ("error" if not ok else "completed")
             final_activity = _snapshot_activity(final_phase, reply_preview=reply_text or error_msg)
             spoke_in_game = False
