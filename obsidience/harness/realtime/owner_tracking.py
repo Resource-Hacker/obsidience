@@ -22,11 +22,70 @@ import re
 import select
 from pathlib import Path
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+
+
+def _background_vision_cpus(allowed=None, speech_spec=None):
+    """Return allowed CPUs excluding OBSIDIENCE_SPEECH_CPUS (e.g. 12-15,28-31 on CCD1)."""
+    spec = (
+        os.environ.get("OBSIDIENCE_SPEECH_CPUS", "")
+        if speech_spec is None
+        else speech_spec
+    ).strip()
+    if not spec:
+        return None
+    speech = set()
+    try:
+        for part in spec.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            low, _, high = part.partition("-")
+            lo, hi = int(low), int(high or low)
+            if hi < lo:
+                return None
+            speech.update(range(lo, hi + 1))
+    except ValueError:
+        return None
+    if not speech:
+        return None
+    if allowed is None:
+        try:
+            allowed = set(os.sched_getaffinity(0))
+        except (AttributeError, OSError):
+            return None
+    bg = set(allowed) - speech
+    return bg if len(bg) >= 2 else None
+
+
+def _make_bg_vision_preexec(*, nice_target=5):
+    """Build a minimal preexec_fn pinning a vision subprocess off speech cores and lowering nice."""
+    bg_cpus = _background_vision_cpus()
+
+    def _preexec():
+        if bg_cpus:
+            try:
+                os.sched_setaffinity(0, bg_cpus)
+            except OSError:
+                pass
+        if nice_target > 0:
+            try:
+                cur = os.nice(0)
+                if cur < nice_target:
+                    os.nice(nice_target - cur)
+            except OSError:
+                pass
+
+    return _preexec
+
+
+if __name__ == "__main__":
+    _make_bg_vision_preexec(nice_target=5)()
 
 import numpy as np
 
@@ -50,7 +109,40 @@ IDLE_INFER_INTERVAL_S = 0.95
 SFACE_REVERIFY_INTERVAL_S = 0.95
 PERSON_ACTIVE_INTERVAL_S = 0.65
 PERSON_IDLE_INTERVAL_S = 1.0
+PERSON_WITH_FACE_INTERVAL_S = 1.0
 MOTOR_PARKED_HEARTBEAT_S = 1.5
+YUNET_SCORE_THRESHOLD = 0.72
+SFACE_ACQUIRE_THRESHOLD = 0.50
+SFACE_MAINTAIN_THRESHOLD = 0.40
+FRAME_TARGET_X, FRAME_TARGET_Y = 640.0, 300.0
+FOLLOW_START_X, FOLLOW_START_Y = 28.0, 22.0
+FOLLOW_STOP_X, FOLLOW_STOP_Y = 14.0, 12.0
+MAX_YAW_SPEED = 24.0
+MAX_PITCH_SPEED = 15.0
+MOTOR_ACCEL_DEG_S2 = 42.0
+MOTOR_ACTIVE_PERIOD_S = 0.08
+AUTO_ZOOM_MAX = 2.4
+AUTO_ZOOM_MIN_INTERVAL_S = 0.40
+DEFAULT_VIRTUAL_CAMERA = "/dev/video43"
+
+
+def _usable_loopback_camera(path):
+    """Return path if it is a writable virtual v4l2loopback char device, else None."""
+    if not path:
+        return None
+    p = Path(str(path))
+    try:
+        info = p.stat()
+        if not stat.S_ISCHR(info.st_mode) or os.major(info.st_rdev) != 81:
+            return None
+        real = (Path("/sys/class/video4linux") / p.name).resolve(strict=True)
+        if "/devices/virtual/video4linux" not in str(real):
+            return None
+        if not os.access(p, os.R_OK | os.W_OK):
+            return None
+        return str(p)
+    except OSError:
+        return None
 VISION_KEYS = ("detector_model", "recognizer_model", "person_model", "person_module",
                "template_path", "frame_max_age_s", "native_capture_timestamps")
 VISION_FAILURES = {"camera_capture_ended", "camera_capture_error",
@@ -135,33 +227,65 @@ class Tracker:
             self._home_verified = False
             self._motion_watch = [None, None]
             self._desired_motion = None
+            self._zoom_factor = 1.0
+            self._last_zoom_cmd = 0.0
+            self._follow_active = False
+            self._smooth_target = None
             self._status = {"state": "starting", "name": str(name)[:96],
                             "enrolled": False, "frames": 0, "inferences": 0,
                             "face_count": 0, "owner_score": None, "pose": None,
                             "target_center": None, "inference_ms": None, "pose_read_ms": None,
                             "motor_ms": None, "motor_commands": 0, "reported_speed": None,
                             "submitted_speed": None, "feedback_age_s": None, "velocity_submitted": False,
-                            "awake": None,
+                            "awake": None, "zoom_factor": 1.0, "camera_optics": None,
+                            "head_pose": None, "virtual_camera": None,
                             "body_count": 0, "body_id": None, "bound_body_id": None,
+                            "face_box": None, "any_face_box": None, "body_box": None,
                             "framing_anchor": None, "look": None,
                             "motion_reason": "holding", "motor_state": "idle",
                             "target": "unknown", "enrollment": {"state": "idle", "samples": 0}}
         # Optional measurement metadata only; receipt/freshness clocks below
         # remain authoritative for the existing camera lifecycle and steering.
         # Opt-in: camera-owner/settings.json -> native_capture_timestamps: true.
-        # Keep V4L2 MJPG input at 15 fps (lowest camera rate) and decimate to 5 fps
-        # with framestep=3 so original V4L2 PTS values stay intact for showinfo.
+        # When the v4l2loopback virtual camera (/dev/video43) is available, capture
+        # 1920x1080@30fps MJPG once and split inside FFmpeg: 5 fps 720p BGR24 to
+        # tracking (preserving V4L2 PTS) and 30 fps 1080p YU12 to Discord/apps.
         native_timestamps = config.get("native_capture_timestamps") is True
-        vf = ("framestep=3,scale=1280:720,showinfo=checksum=0"
-              if native_timestamps else "framestep=3,scale=1280:720")
-        command = [str(config.get("ffmpeg_path", "ffmpeg")), "-nostdin", "-hide_banner",
-                   "-loglevel", "info" if native_timestamps else "error",
-                   *(["-nostats"] if native_timestamps else []), "-fflags", "+discardcorrupt", "-err_detect", "explode", "-f", "v4l2",
-                   "-input_format", "mjpeg", "-video_size", "1280x720", "-framerate", "15",
-                   "-threads", "1", *(["-copyts", "-timestamps", "default"] if native_timestamps else []),
-                   "-i", str(device), "-an", "-sn", "-vf", vf,
-                   "-fps_mode", "passthrough",
-                   "-threads", "1", "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"]
+        vcam_cfg = config.get("virtual_camera_device", DEFAULT_VIRTUAL_CAMERA)
+        vcam_dev = None if vcam_cfg is False else _usable_loopback_camera(vcam_cfg)
+        if vcam_dev is not None:
+            try:
+                subprocess.run(
+                    ["/usr/bin/v4l2-ctl", f"--device={vcam_dev}", "--set-ctrl=timeout=1000", "--set-output-parm=30"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=2.0, check=False,
+                )
+            except OSError:
+                pass
+            with self._lock:
+                self._status["virtual_camera"] = vcam_dev
+            track_chain = "framestep=3,scale=1280:720,showinfo=checksum=0" if native_timestamps else "framestep=3,scale=1280:720"
+            fgraph = f"[0:v]split=2[v_track][v_virt];[v_track]{track_chain}[out_track];[v_virt]format=yuv420p[out_virt]"
+            command = [str(config.get("ffmpeg_path", "ffmpeg")), "-nostdin", "-hide_banner",
+                       "-loglevel", "info" if native_timestamps else "error",
+                       *(["-nostats"] if native_timestamps else []), "-fflags", "+discardcorrupt", "-err_detect", "explode", "-f", "v4l2",
+                       "-input_format", "mjpeg", "-video_size", "1920x1080", "-framerate", "30",
+                       "-threads", "2", *(["-copyts", "-timestamps", "default"] if native_timestamps else []),
+                       "-i", str(device), "-filter_complex", fgraph,
+                       "-map", "[out_track]", "-an", "-sn", "-fps_mode", "passthrough",
+                       "-threads", "1", "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1",
+                       "-map", "[out_virt]", "-an", "-sn", "-f", "v4l2", "-pix_fmt", "yuv420p", vcam_dev]
+        else:
+            vf = ("framestep=3,scale=1280:720,showinfo=checksum=0"
+                  if native_timestamps else "framestep=3,scale=1280:720")
+            command = [str(config.get("ffmpeg_path", "ffmpeg")), "-nostdin", "-hide_banner",
+                       "-loglevel", "info" if native_timestamps else "error",
+                       *(["-nostats"] if native_timestamps else []), "-fflags", "+discardcorrupt", "-err_detect", "explode", "-f", "v4l2",
+                       "-input_format", "mjpeg", "-video_size", "1280x720", "-framerate", "15",
+                       "-threads", "1", *(["-copyts", "-timestamps", "default"] if native_timestamps else []),
+                       "-i", str(device), "-an", "-sn", "-vf", vf,
+                       "-fps_mode", "passthrough",
+                       "-threads", "1", "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"]
         try:
             with self._lock:
                 if not self._current(generation):
@@ -175,7 +299,8 @@ class Tracker:
                     self._vision = subprocess.Popen(
                         [sys.executable, "-P", str(Path(__file__).resolve()), str(theirs.fileno())],
                         pass_fds=(theirs.fileno(),), stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL, start_new_session=True)
+                        stdout=subprocess.DEVNULL, start_new_session=True,
+                        preexec_fn=_make_bg_vision_preexec(nice_target=5))
                 finally:
                     theirs.close()
             self._send({"op": "load", "config": {key: config[key] for key in VISION_KEYS if key in config}})
@@ -568,9 +693,15 @@ class Tracker:
                 raise RuntimeError("camera_motor_protocol_error")
         raise RuntimeError("camera_motor_response_unavailable")
 
-    def _gimbal(self, generation, velocity=None, motion=None):
+    def _gimbal(self, generation, velocity=None, motion=None, zoom_norm=None):
         operation_started = time.monotonic()
-        command = "get\n" if velocity is None else "speed " + " ".join(format(float(v), ".4f") for v in velocity) + "\n"
+        if zoom_norm is not None:
+            z = max(1.0, min(2.0, float(zoom_norm)))
+            command = f"zoom {z:.4f}\n"
+        elif velocity is None:
+            command = "get\n"
+        else:
+            command = "speed " + " ".join(format(float(v), ".4f") for v in velocity) + "\n"
         moving = velocity is not None and any(abs(float(v)) > 1e-6 for v in velocity)
         if moving:
             check = self._config.get("identity_check")
@@ -610,22 +741,38 @@ class Tracker:
             # The previous nonzero speed is never replayed.
             self._fail(generation, "camera_velocity_delivery_uncertain" if velocity is not None else "camera_pose_unavailable")
             return None
-        # Power as the helper's own SDK connection last read it (1 run, 3 sleep,
-        # 4 privacy): awake, asleep, or None when unread, older than five
-        # seconds or from a helper that predates the report.
+        # Power & optical status pushed by the helper's own SDK connection.
         power, power_age = data.get("dev_status"), data.get("status_age_s")
-        awake = (power == 1 if type(power) is int and power in (1, 3, 4)
-                 and type(power_age) in (int, float) and 0 <= power_age <= 5 else None)
+        status_fresh = type(power_age) in (int, float) and 0 <= power_age <= 5
+        awake = (power == 1 if type(power) is int and power in (1, 3, 4) and status_fresh else None)
+        submitted_zoom = data.get("submitted_zoom")
+        zoom_ratio = data.get("zoom_ratio")
+        if type(submitted_zoom) in (int, float) and math.isfinite(submitted_zoom) and 1.0 <= submitted_zoom <= 2.0:
+            zoom_factor = 1.0 + 3.0 * (float(submitted_zoom) - 1.0)
+        elif type(zoom_ratio) is int and 0 <= zoom_ratio <= 100 and status_fresh:
+            zoom_factor = 1.0 + 3.0 * (zoom_ratio / 100.0)
+        else:
+            zoom_factor = self._zoom_factor
+        optics = None
+        if status_fresh and type(zoom_ratio) is int and zoom_ratio >= 0:
+            optics = {
+                "zoom_ratio": zoom_ratio,
+                "auto_focus": bool(data.get("auto_focus")) if data.get("auto_focus") in (0, 1) else None,
+                "face_ae": bool(data.get("face_ae")) if data.get("face_ae") in (0, 1) else None,
+                "hdr": bool(data.get("hdr")) if data.get("hdr") in (0, 1) else None,
+            }
         with self._lock:
             if not self._current(generation):
                 return None
+            self._zoom_factor = zoom_factor
             self._status.update(pose={"yaw": round(pose[0],2), "pitch": round(pose[1],2)},
                                 reported_speed={"yaw": round(reported[0],3), "pitch": round(reported[1],3)},
                                 submitted_speed={"yaw": round(submitted[0],3), "pitch": round(submitted[1],3)},
                                 feedback_age_s=round(feedback_age,3), velocity_submitted=velocity is not None,
-                                awake=awake)
-            self._status["motor_ms" if velocity is not None else "pose_read_ms"] = round(
-                float(time.monotonic()-operation_started)*1000,1)
+                                awake=awake, zoom_factor=round(zoom_factor, 2), camera_optics=optics)
+            if zoom_norm is None:
+                self._status["motor_ms" if velocity is not None else "pose_read_ms"] = round(
+                    float(time.monotonic()-operation_started)*1000,1)
             self._velocity = submitted
         return pose
 
@@ -693,14 +840,67 @@ class Tracker:
                                 logging.exception("Camera motion notification failed")
                     wanted = (0.,0.)
                     reason = "optical_measurement_hold" if holding else "stopped_no_fresh_target"
+                    cur_zoom = max(1.0, float(self._zoom_factor))
+                    desired_zoom = 1.0
                     if fresh and motion["reason"] == "follow":
-                        ex,ey = float(motion["center"][0])-640., float(motion["center"][1])-360.
-                        # SDK speed readbacks fluctuate at rest; use actual pose
-                        # and proportional image error, not noisy speed damping.
-                        wanted = (0. if abs(ex)<8 else -1.4*ex/17.18,
-                                  0. if abs(ey)<6 else 1.4*ey/17.78)
-                        reason = "continuous_centering"
+                        raw_tx, raw_ty = float(motion["center"][0]), float(motion["center"][1])
+                        if self._smooth_target is None:
+                            self._smooth_target = (raw_tx, raw_ty)
+                        else:
+                            self._smooth_target = (
+                                0.78 * raw_tx + 0.22 * self._smooth_target[0],
+                                0.78 * raw_ty + 0.22 * self._smooth_target[1],
+                            )
+                        ex = self._smooth_target[0] - FRAME_TARGET_X
+                        ey = self._smooth_target[1] - FRAME_TARGET_Y
+                        if not self._follow_active:
+                            if abs(ex) > FOLLOW_START_X or abs(ey) > FOLLOW_START_Y:
+                                self._follow_active = True
+                        elif abs(ex) < FOLLOW_STOP_X and abs(ey) < FOLLOW_STOP_Y:
+                            self._follow_active = False
+                        if self._follow_active:
+                            # Critically-damped soft-landing curve: gentle gain within 60 px
+                            # of center (zero phase-lag overshoot), brisk gain further out.
+                            # Scale by 1/zoom_factor so zoomed 4K crop never oscillates.
+                            inv_z = 1.0 / cur_zoom
+                            def _soft_rate(err, stop, px_per_deg):
+                                a = abs(err)
+                                if a < stop:
+                                    return 0.0
+                                near = min(a, 60.0)
+                                far = max(0.0, a - 60.0)
+                                deg_s = (1.10 * near + 2.20 * far) * inv_z / px_per_deg
+                                return math.copysign(deg_s, err)
+                            wanted = (-_soft_rate(ex, FOLLOW_STOP_X, 17.18),
+                                      _soft_rate(ey, FOLLOW_STOP_Y, 17.78))
+                            reason = "continuous_centering"
+                        else:
+                            wanted = (0., 0.)
+                            reason = "centered_deadzone"
+                        # Lossless 4K sensor-crop auto-zoom for distant approach & recognition.
+                        with self._lock:
+                            fbox = self._status.get("face_box") or self._status.get("any_face_box")
+                            bbox = self._status.get("body_box")
+                            tlabel = self._status.get("target")
+                        if isinstance(fbox, list) and len(fbox) == 4 and float(fbox[3]) > 0:
+                            raw_fh = float(fbox[3]) / cur_zoom
+                            if raw_fh >= 130.0:
+                                desired_zoom = 1.0
+                            elif raw_fh < 105.0:
+                                desired_zoom = min(AUTO_ZOOM_MAX, max(1.0, 145.0 / max(32.0, raw_fh)))
+                            else:
+                                desired_zoom = cur_zoom
+                        elif tlabel == "person_unidentified" and isinstance(bbox, list) and len(bbox) == 4:
+                            raw_bh = (float(bbox[3]) - float(bbox[1])) / cur_zoom
+                            if raw_bh < 440.0:
+                                desired_zoom = min(AUTO_ZOOM_MAX, max(1.35, 540.0 / max(160.0, raw_bh)))
+                            else:
+                                desired_zoom = 1.0
+                        else:
+                            desired_zoom = cur_zoom if cur_zoom > 1.05 and tlabel == "owner_track_continuity" else 1.0
                     elif fresh and motion["reason"] == "return_home":
+                        self._follow_active = False
+                        self._smooth_target = None
                         error = (self._home[0]-pose[0], self._home[1]-pose[1])
                         wanted = tuple(0. if abs(v)<.3 else 1.4*v for v in error)
                         reason = "smooth_return_home"
@@ -712,16 +912,34 @@ class Tracker:
                                     self._status["motion_reason"] = "holding"
                             wanted = (0.,0.)
                     elif fresh and motion["reason"] == "look":
+                        self._follow_active = False
+                        self._smooth_target = None
                         # The return_home law, toward the look's goal or origin.
                         wanted = tuple(0. if abs(goal-at)<.3 else 1.4*(goal-at)
                                        for goal,at in zip(motion["binding"],pose))
                         reason = "look_"+motion["phase"]
+                    else:
+                        self._follow_active = False
+                        self._smooth_target = None
+                    # Apply smooth rate-limited optical zoom (pure lossless 4K sensor crop <= 2.4x).
+                    if (tick - self._last_zoom_cmd) >= AUTO_ZOOM_MIN_INTERVAL_S:
+                        z_diff = desired_zoom - cur_zoom
+                        if abs(z_diff) >= 0.08 or (desired_zoom <= 1.01 and cur_zoom > 1.03):
+                            next_zoom = cur_zoom + max(-0.45, min(0.45, z_diff))
+                            if desired_zoom <= 1.01 and next_zoom < 1.06:
+                                next_zoom = 1.0
+                            next_zoom = max(1.0, min(AUTO_ZOOM_MAX, next_zoom))
+                            zoom_norm = 1.0 + (next_zoom - 1.0) / 3.0
+                            self._last_zoom_cmd = tick
+                            if self._gimbal(generation, zoom_norm=zoom_norm) is None:
+                                return
                     dt = min(.3,max(.01,tick-previous))
                     previous = tick
                     if fresh:
-                        wanted = (max(-12.,min(12.,wanted[0])), max(-8.,min(8.,wanted[1])))
-                        # One gentle acceleration limit; loss/cancellation stops immediately.
-                        step = 20.*dt
+                        wanted = (max(-MAX_YAW_SPEED, min(MAX_YAW_SPEED, wanted[0])),
+                                  max(-MAX_PITCH_SPEED, min(MAX_PITCH_SPEED, wanted[1])))
+                        # Smooth acceleration limit; loss/cancellation stops immediately.
+                        step = MOTOR_ACCEL_DEG_S2 * dt
                         velocity = tuple(float(old+max(-step,min(step,new-old))) for old,new in zip(self._velocity,wanted))
                     else:
                         velocity = (0.,0.)
@@ -751,7 +969,7 @@ class Tracker:
                         and not any(self._motion_watch)
                         and not self._enrolling()
                     )
-                    timeout = MOTOR_PARKED_HEARTBEAT_S if parked else max(0.0, .2-(time.monotonic()-tick))
+                    timeout = MOTOR_PARKED_HEARTBEAT_S if parked else max(0.0, MOTOR_ACTIVE_PERIOD_S-(time.monotonic()-tick))
                     if self._current(generation) and timeout > 0:
                         self._motor_wake.wait(timeout)
         except Exception:
@@ -828,9 +1046,9 @@ class _Vision:
         for key, expected in MODEL_HASHES.items():
             if hashlib.sha256(Path(config[key]).read_bytes()).hexdigest() != expected:
                 raise ValueError("camera_model_checksum_mismatch")
-        cv2.setNumThreads(1)
+        cv2.setNumThreads(2)
         self._detector = cv2.FaceDetectorYN.create(
-            str(config["detector_model"]), "", (DETECT_WIDTH, DETECT_HEIGHT), .9, .3, 5000,
+            str(config["detector_model"]), "", (DETECT_WIDTH, DETECT_HEIGHT), YUNET_SCORE_THRESHOLD, .3, 5000,
             cv2.dnn.DNN_BACKEND_OPENCV, cv2.dnn.DNN_TARGET_CPU)
         self._recognizer = cv2.FaceRecognizerSF.create(
             str(config["recognizer_model"]), "", cv2.dnn.DNN_BACKEND_OPENCV,
@@ -875,11 +1093,13 @@ class _Vision:
         self._last_owner_score = None
         self._last_person_infer = 0.0
         self._cached_bodies = []
+        self._prev_had_faces = False
         self._running = False
         self._status = {"enrolled": bool(self._templates), "frames": 0, "inferences": 0,
                         "face_count": 0, "owner_score": None, "target_center": None,
                         "inference_ms": None, "body_count": 0, "body_id": None,
-                        "bound_body_id": None, "framing_anchor": None, "target": "unknown",
+                        "bound_body_id": None, "face_box": None, "any_face_box": None, "body_box": None,
+                        "head_pose": None, "framing_anchor": None, "target": "unknown",
                         "enrollment": {"state": "idle", "samples": 0}}
 
     def _load_templates(self, path):
@@ -906,7 +1126,8 @@ class _Vision:
         with self._lock:
             self._started_mono = time.monotonic()
             process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                       stdin=subprocess.DEVNULL, bufsize=0, start_new_session=True)
+                                       stdin=subprocess.DEVNULL, bufsize=0, start_new_session=True,
+                                       preexec_fn=_make_bg_vision_preexec(nice_target=5))
             self._capture = process
             self._threads = [
                 threading.Thread(target=self._read_frames, args=(process,), name="camera-reader"),
@@ -1118,13 +1339,19 @@ class _Vision:
 
     def _quality_feature(self, image, face, *, enrollment=True):
         x, y, width, height = face[:4]
-        if min(width, height) < (80 if enrollment else 48) or x < 2 or y < 2 or x + width > WIDTH - 2 or y + height > HEIGHT - 2:
+        margin = 2 if enrollment else -24
+        if (min(width, height) < (80 if enrollment else 48)
+                or x < margin or y < margin
+                or x + width > WIDTH - margin or y + height > HEIGHT - margin):
             return None, "small_or_clipped"
         landmarks = face[4:14].reshape(5, 2)
-        if not np.isfinite(face).all() or np.linalg.norm(landmarks[0] - landmarks[1]) < (20 if enrollment else 12):
+        if (not np.isfinite(face).all()
+                or np.linalg.norm(landmarks[0] - landmarks[1]) < (20 if enrollment else 12)
+                or (landmarks[:, 0] < 2).any() or (landmarks[:, 0] > WIDTH - 2).any()
+                or (landmarks[:, 1] < 2).any() or (landmarks[:, 1] > HEIGHT - 2).any()):
             return None, "landmarks"
         crop = self._recognizer.alignCrop(image, face)
-        if float(cv2.Laplacian(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var()) < 40:
+        if float(cv2.Laplacian(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var()) < (40 if enrollment else 22):
             return None, "blur"
         return self._normalize(self._recognizer.feature(crop)), None
 
@@ -1133,7 +1360,7 @@ class _Vision:
             started = self._enrollment_started
         if started is None:
             return
-        if now - started >= 40:
+        if now - started >= 45:
             with self._lock:
                 self._status["enrollment"].update(state="insufficient_quality", samples=len(self._samples))
                 self._samples = []
@@ -1146,13 +1373,15 @@ class _Vision:
         with self._lock:
             if not self._current() or self._enrollment_started != started:
                 return
-            if feature is not None and now - self._last_sample < .5:
+            if feature is not None and now - self._last_sample < .4:
                 rejection = "sample_interval"
             if feature is not None and self._samples:
                 similarities = [(feature @ sample.T).item() for sample in self._samples]
-                if max(similarities) >= .9985:
+                # Require genuine pose diversity (reject near-duplicate static views)
+                # while allowing smooth multi-angle sweeps across monitors.
+                if max(similarities) >= .965:
                     rejection = "duplicate_view"
-                elif similarities[0] < .5:
+                elif max(similarities) < .42 or similarities[0] < .25:
                     rejection = "identity_changed"
             if rejection is not None:
                 self._status["enrollment"]["last_rejection"] = rejection
@@ -1189,6 +1418,27 @@ class _Vision:
             finally:
                 if temporary is not None:
                     Path(temporary).unlink(missing_ok=True)
+
+    @staticmethod
+    def _estimate_head_pose(face):
+        """Lightweight normalized head yaw/pitch (-1..+1) from YuNet's 5 landmarks."""
+        if face is None or len(face) < 14 or not np.isfinite(face[:14]).all():
+            return None
+        re_x, re_y = float(face[4]), float(face[5])
+        le_x, le_y = float(face[6]), float(face[7])
+        n_x, n_y = float(face[8]), float(face[9])
+        rm_x, rm_y = float(face[10]), float(face[11])
+        lm_x, lm_y = float(face[12]), float(face[13])
+        iod = math.hypot(le_x - re_x, le_y - re_y)
+        if iod < 8.0:
+            return None
+        eye_mid_x = 0.5 * (re_x + le_x)
+        eye_mid_y = 0.5 * (re_y + le_y)
+        mouth_mid_y = 0.5 * (rm_y + lm_y)
+        em_dist = max(8.0, mouth_mid_y - eye_mid_y)
+        yaw = max(-1.0, min(1.0, (n_x - eye_mid_x) / (0.55 * iod)))
+        pitch = max(-1.0, min(1.0, ((n_y - eye_mid_y) / em_dist - 0.52) / 0.35))
+        return {"yaw": round(yaw, 3), "pitch": round(pitch, 3)}
 
     @staticmethod
     def _scale_faces(detected):
@@ -1368,7 +1618,16 @@ class _Vision:
                             scores = sorted(((feature @ template.T).item() for template in templates), reverse=True)
                             score = float(np.mean(scores[:min(3, len(scores))]))
                             best = score if best is None else max(best, score)
-                            if score >= .5:
+                            maintaining = (
+                                self._owner_confirmed
+                                and len(faces) == 1
+                                and (
+                                    self._body_id is not None
+                                    or self._face_box_small_movement(face, self._last_verified_face, self._last_sface_face)
+                                )
+                            )
+                            threshold = SFACE_MAINTAIN_THRESHOLD if maintaining else SFACE_ACQUIRE_THRESHOLD
+                            if score >= threshold:
                                 matches.append(face)
                         if len(matches) == 1:
                             self._last_sface_mono = observed
@@ -1387,6 +1646,8 @@ class _Vision:
                     self._last_owner_score = None
                 bodies = []
                 ran_person_detector = False
+                face_dropped = self._prev_had_faces and len(faces) == 0
+                self._prev_had_faces = len(faces) > 0
                 if self._person_detector is not None and templates and not enrolling:
                     if len(faces) == 0:
                         tracking_body = (
@@ -1395,12 +1656,12 @@ class _Vision:
                             or bool(self._person_tracker and self._person_tracker.tracks)
                         )
                         need_person_probe = (
-                            motion or tracking_body or self._owner_confirmed
+                            face_dropped or motion or tracking_body or self._owner_confirmed
                             or self._absent_since is None or (observed - self._absent_since) < 6.0
                         )
                         interval = PERSON_ACTIVE_INTERVAL_S if tracking_body else PERSON_IDLE_INTERVAL_S
                         if need_person_probe:
-                            if (observed - self._last_person_infer) >= interval:
+                            if face_dropped or (observed - self._last_person_infer) >= interval:
                                 self._last_person_infer = observed
                                 bodies = self._bodies(small, observed)
                                 self._cached_bodies = bodies
@@ -1410,7 +1671,18 @@ class _Vision:
                         else:
                             self._cached_bodies = []
                     else:
-                        self._cached_bodies = []
+                        # Refresh body track periodically while a face is visible so
+                        # owner_track_continuity and single-person framing stay live on head turns.
+                        if len(faces) == 1 or self._owner_confirmed or len(matches) == 1:
+                            if (observed - self._last_person_infer) >= PERSON_WITH_FACE_INTERVAL_S:
+                                self._last_person_infer = observed
+                                bodies = self._bodies(small, observed)
+                                self._cached_bodies = bodies
+                                ran_person_detector = True
+                            elif (observed - self._last_person_infer) < 1.8:
+                                bodies = self._cached_bodies
+                        else:
+                            self._cached_bodies = []
                 else:
                     self._cached_bodies = []
                 now = time.monotonic()
@@ -1424,10 +1696,11 @@ class _Vision:
                 selected_body_id = None
                 label = "unknown"
                 if not ran_person_detector and not bodies:
-                    # PersonDetector was gated off (face visible or quiet absent);
-                    # preserve face-based owner confirmation without a body track.
-                    self._body_id = None
-                    self._framing_anchor = None
+                    # PersonDetector was gated off; clear stale body binding
+                    # only when no face is actively maintaining identity.
+                    if len(matches) != 1:
+                        self._body_id = None
+                        self._framing_anchor = None
                     body = None
                     bound = False
                 else:
@@ -1436,15 +1709,16 @@ class _Vision:
                     if self._body_id is not None and not bound:
                         self._body_id = None
                         self._framing_anchor = None
-                        self._owner_confirmed = False
-                        self._match_times = []
-                retained = self._owner_confirmed and (bound or (self._body_id is None and observed-self._last_match <= 1.5))
+                        if len(matches) != 1:
+                            self._owner_confirmed = False
+                            self._match_times = []
+                retained = self._owner_confirmed and (bound or (observed - self._last_match <= 1.5))
                 if not retained:
                     self._owner_confirmed = False
                 if len(matches) == 1:
                     matched_body = self._containing_body(matches[0], bodies)
-                    if self._body_id is not None and (matched_body is None or matched_body["id"] != self._body_id):
-                        # A new body needs its own initial repeated face proof.
+                    if self._body_id is not None and matched_body is not None and matched_body["id"] != self._body_id:
+                        # A different body ID needs its own initial repeated face proof.
                         self._body_id = None
                         self._framing_anchor = None
                         self._owner_confirmed = False
@@ -1457,22 +1731,25 @@ class _Vision:
                     if retained or (len(self._match_times) >= 3 and observed-self._match_times[0] >= .8):
                         face = matches[0]
                         body = matched_body
-                        self._body_id = body["id"] if self._body_unambiguous(body, bodies) and body["score"] >= .5 else None
+                        if bodies or ran_person_detector:
+                            self._body_id = body["id"] if self._body_unambiguous(body, bodies) and body["score"] >= .5 else None
                         selected_body_id = self._body_id
                         self._last_match = observed
                         self._owner_confirmed = True
-                        target = (face[0]+face[2]/2, face[1]+face[3]/2)
-                        if self._body_id is not None:
+                        # Always steer directly to the live detected face center (never overwrite
+                        # with a slower-refreshing body-box fraction). Save a head-clamped framing
+                        # anchor purely as a fallback for frames when no face is visible.
+                        target = (float(face[0] + face[2] / 2.0), float(face[1] + face[3] / 2.0))
+                        if self._body_id is not None and body is not None:
                             x1,y1,x2,y2 = body["box"]
                             relative = ((target[0]-x1)/max(1,x2-x1), (target[1]-y1)/max(1,y2-y1))
                             if all(math.isfinite(value) for value in relative):
-                                fractions = (max(.1,min(.9,float(relative[0]))), max(.05,min(.75,float(relative[1]))))
+                                fractions = (max(.15,min(.85,float(relative[0]))), max(.05,min(.30,float(relative[1]))))
                                 previous = self._framing_anchor
                                 if previous is not None and previous[0] == self._body_id:
                                     fractions = tuple(float(.7*old+.3*new) for old,new in zip(previous[1],fractions))
                                 self._framing_anchor = (self._body_id, fractions)
-                                target = (float(x1+fractions[0]*(x2-x1)), float(y1+fractions[1]*(y2-y1)))
-                        else:
+                        elif bodies or ran_person_detector:
                             self._framing_anchor = None
                         label = "owner_verified"
                     else:
@@ -1490,12 +1767,24 @@ class _Vision:
                 else:
                     self._match_times = []
                     # Identity is historical face evidence; continuity is the exact
-                    # current unambiguous body track. Profile scores are not new IDs.
+                    # current unambiguous body track. If YuNet sees a face inside that
+                    # bound body (e.g. turned head or clipped top edge), steer straight
+                    # to that face so the gimbal re-centers the head instead of diving
+                    # into the torso!
                     if bound and self._owner_confirmed:
                         x1,y1,x2,y2 = body["box"]
-                        anchor = self._framing_anchor
-                        fractions = anchor[1] if anchor is not None and anchor[0] == self._body_id else (.5,.35)
-                        target = (float(x1+fractions[0]*(x2-x1)), float(y1+fractions[1]*(y2-y1)))
+                        body_faces = [
+                            f for f in faces
+                            if x1 - 40.0 <= (f[0] + f[2] / 2.0) <= x2 + 40.0
+                            and y1 - 80.0 <= (f[1] + f[3] / 2.0) <= y2
+                        ]
+                        if len(body_faces) == 1:
+                            bf = body_faces[0]
+                            target = (float(bf[0] + bf[2] / 2.0), float(bf[1] + bf[3] / 2.0))
+                        else:
+                            anchor = self._framing_anchor
+                            fractions = anchor[1] if anchor is not None and anchor[0] == self._body_id else (.5,.22)
+                            target = (float(x1+fractions[0]*(x2-x1)), float(y1+min(.28, fractions[1])*(y2-y1)))
                         selected_body_id = self._body_id
                         label = "owner_track_continuity"
                     else:
@@ -1508,7 +1797,16 @@ class _Vision:
                     person = bodies[0]
                     if person["score"] >= .5 and person.get("observations", 0) >= 2:
                         x1,y1,x2,y2 = person["box"]
-                        target = ((x1+x2)/2, y1+.35*(y2-y1))
+                        pfaces = [
+                            f for f in faces
+                            if x1 - 40.0 <= (f[0] + f[2] / 2.0) <= x2 + 40.0
+                            and y1 - 80.0 <= (f[1] + f[3] / 2.0) <= y2
+                        ]
+                        if len(pfaces) == 1:
+                            pf = pfaces[0]
+                            target = (float(pf[0] + pf[2] / 2.0), float(pf[1] + pf[3] / 2.0))
+                        else:
+                            target = ((x1+x2)/2, y1+.22*(y2-y1))
                         selected_body_id = person["id"]
                         label = "person_unidentified"
                 if target is None and not faces and not bodies and not enrolling and not self._owner_confirmed:
@@ -1520,7 +1818,8 @@ class _Vision:
                     self._absent_since = None
                     if (label == "owner_verified" and self._owner_confirmed and target is not None
                             and not enrolling and not external_active
-                            and abs(target[0] - WIDTH / 2.0) < 8.0 and abs(target[1] - HEIGHT / 2.0) < 6.0):
+                            and abs(target[0] - FRAME_TARGET_X) < FOLLOW_START_X
+                            and abs(target[1] - FRAME_TARGET_Y) < FOLLOW_START_Y):
                         self._centered_streak += 1
                         self._settled = self._centered_streak >= 3
                     else:
@@ -1534,13 +1833,25 @@ class _Vision:
                                         inference_ms=round((now-tick)*1000, 1), quality_rejections=quality_rejections)
                     self._status.update(body_count=len(bodies), body_id=bodies[0]["id"] if len(bodies)==1 else None,
                                         bound_body_id=self._body_id)
+                    owner_face_box = [round(float(v), 1) for v in matches[0][:4]] if len(matches) == 1 else None
+                    largest_face = max(faces, key=lambda f: float(f[2]) * float(f[3])) if len(faces) >= 1 else None
+                    any_face_box = [round(float(v), 1) for v in largest_face[:4]] if largest_face is not None else None
+                    head_pose = self._estimate_head_pose(matches[0] if len(matches) == 1 else largest_face)
+                    active_body = (
+                        next((b for b in bodies if b["id"] == selected_body_id), None)
+                        if selected_body_id is not None else (bodies[0] if len(bodies) == 1 else None)
+                    )
+                    active_body_box = ([round(float(v), 1) for v in active_body["box"]]
+                                       if active_body is not None else None)
+                    self._status.update(face_box=owner_face_box, any_face_box=any_face_box,
+                                        body_box=active_body_box, head_pose=head_pose)
                     anchor = self._framing_anchor
                     self._status["framing_anchor"] = None if anchor is None else {
                         "body_id": int(anchor[0]), "x_fraction": round(float(anchor[1][0]),4), "y_fraction": round(float(anchor[1][1]),4)}
                     self._status["inferences"] += 1
                     metadata = {**capture_metadata, "analyzed": True, "target": label,
                                 "cosine": None if best is None else round(best, 3),
-                                "face_box": [round(float(v), 1) for v in matches[0][:4]] if len(matches)==1 else None,
+                                "face_box": owner_face_box,
                                 "checked_unix_ns": time.time_ns()}
                     metadata["target_center"] = self._status["target_center"]
                     self._observed = (image, item[1], observed, metadata)

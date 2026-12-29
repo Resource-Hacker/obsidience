@@ -26,6 +26,7 @@ from .live_inbox import LIVE_INBOX
 log = logging.getLogger(__name__)
 
 DEFAULT_CHANNELS: frozenset[str] = frozenset({
+    "CHANNEL",
     "SAY",
     "YELL",
     "PARTY",
@@ -38,8 +39,6 @@ DEFAULT_CHANNELS: frozenset[str] = frozenset({
 })
 _ALWAYS_SKIP_CHANNELS: frozenset[str] = frozenset({
     "TEXT_EMOTE",
-    "WHISPER_INFORM",
-    "WHISPER_OUT",
 })
 
 _MAX_QUEUE = 6
@@ -329,13 +328,24 @@ class WowChatTTS:
         """Validate channel, self flag, mute state, and spam filters."""
         if not isinstance(entry, dict):
             return False, "invalid_entry"
-        if entry.get("isSelf") is True:
-            return False, "self"
+        is_self = entry.get("isSelf") is True
+        if is_self:
+            rp = LIVE_INBOX.roleplay_settings()
+            if not rp.get("roleplayActive", True) or rp.get("narrateSelfChat", True) is False:
+                return False, "self"
         raw_chan = str(entry.get("channel") or "").strip().upper()
         if raw_chan.startswith("CHAT_MSG_"):
             raw_chan = raw_chan[9:]
+        if raw_chan in {"WHISPER_INFORM", "WHISPER_OUT"}:
+            raw_chan = "WHISPER"
         if not raw_chan or raw_chan in _ALWAYS_SKIP_CHANNELS or raw_chan.startswith("MONSTER_"):
             return False, "skipped_channel"
+        if raw_chan == "CHANNEL":
+            idx = entry.get("channelIndex")
+            cname = str(entry.get("channelName") or "").strip().lower()
+            is_general = (isinstance(idx, (int, float)) and int(idx) == 1) or cname.startswith("general")
+            if not is_general:
+                return False, "channel_disabled"
         with self._lock:
             if not self._enabled:
                 return False, "disabled"
@@ -343,7 +353,7 @@ class WowChatTTS:
                 return False, "channel_disabled"
             sender = str(entry.get("sender") or "").strip()
             guid = str(entry.get("guid") or "").strip()
-            if self._is_muted_locked(sender, guid):
+            if not is_self and self._is_muted_locked(sender, guid):
                 return False, "muted"
         raw_text = str(entry.get("text") or "")
         if is_spam_or_command(raw_text):

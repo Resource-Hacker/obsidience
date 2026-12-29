@@ -224,8 +224,10 @@ async def turn_recall(ctx, query, *, emit, run, context_text='', evaluation=None
     from ..memory.hindsight import MEMORY
     recall_started = time.perf_counter()
     params = ctx.get('params') or {}
-    query = (query, '')
-    if evaluation is None and params.get('conversation_id'):
+    explicit_query = str(params.get('recall_query') or '').strip()
+    recall_timeout = float(params.get('recall_timeout') or 0.75)
+    query = (explicit_query or query, '')
+    if not explicit_query and evaluation is None and params.get('conversation_id'):
         from .adk.sessions import binding
         if binding(params['conversation_id']) is not None:
             query = recall_query(query[0], params['conversation_id'])
@@ -240,7 +242,7 @@ async def turn_recall(ctx, query, *, emit, run, context_text='', evaluation=None
         # Started at admission; duration_ms below is the remaining wait.
         value = await prefetched[2]
     else:
-        value = await MEMORY.recall(ctx['_agent_ref'], *query, scope=ctx.get('_memory_scope', ''))
+        value = await MEMORY.recall(ctx['_agent_ref'], *query, timeout=recall_timeout, scope=ctx.get('_memory_scope', ''))
     from . import activity
     refs = [row['ref'] for row in value.get('memories', [])]
     if refs:

@@ -9,7 +9,7 @@ _G.ObsidienceBridge = addon
 local MAX_CHAT_LOG = 500
 local MAX_RECENT_CHAT = 15
 local MAX_GROUP_MEMBERS = 10
-local MAX_CONTEXT_BYTES = 12000
+local MAX_CONTEXT_BYTES = 17500
 local MAX_CHAT_MESSAGE_BYTES = 250
 local MAX_STORED_TEXT_BYTES = 512
 local COPY_DEBOUNCE_SECONDS = 0.25
@@ -45,6 +45,12 @@ local MONSTER_EVENTS = {
   CHAT_MSG_MONSTER_SAY = true,
   CHAT_MSG_MONSTER_YELL = true,
   CHAT_MSG_MONSTER_EMOTE = true,
+}
+
+local MONSTER_CHANNELS = {
+  MONSTER_SAY = true,
+  MONSTER_YELL = true,
+  MONSTER_EMOTE = true,
 }
 
 local ALLOWED_SEND_CHANNELS = {
@@ -316,6 +322,59 @@ local function encodeJson(val, depth)
   return "null"
 end
 
+local function collectWaypointLive()
+  local wp = nil
+  local usedOwnerApi = false
+  local sq = _G.SquanchOn
+  if type(sq) == "table" and type(sq.GetOwnerUserWaypoint) == "function" then
+    local ok, ownerWp = pcall(sq.GetOwnerUserWaypoint, sq)
+    if ok then
+      usedOwnerApi = true
+      wp = ownerWp
+    end
+  end
+  local mapApi = _G.C_Map
+  if not usedOwnerApi and mapApi and type(mapApi.HasUserWaypoint) == "function" and type(mapApi.GetUserWaypoint) == "function" then
+    if toBool(query(mapApi.HasUserWaypoint)) then
+      wp = query(mapApi.GetUserWaypoint)
+    end
+  end
+  if isSecret(wp) or type(wp) ~= "table" then
+    return nil
+  end
+
+  local uiMapId = publicNum(wp.uiMapID) or publicNum(wp.uiMapId)
+  local pos = wp.position
+  local px, py = nil, nil
+  if not isSecret(pos) and type(pos) == "table" then
+    if type(pos.GetXY) == "function" then
+      px, py = query(pos.GetXY, pos)
+    else
+      px, py = publicNum(pos.x), publicNum(pos.y)
+    end
+  end
+  px = publicNum(px)
+  py = publicNum(py)
+  if not (uiMapId and px and py) then
+    return nil
+  end
+
+  local zone = nil
+  if mapApi and type(mapApi.GetMapInfo) == "function" then
+    local info = query(mapApi.GetMapInfo, uiMapId)
+    if not isSecret(info) and type(info) == "table" then
+      zone = nonEmptyStr(info.name)
+    end
+  end
+
+  return {
+    uiMapId = uiMapId,
+    x = math.floor(px * 1000 + 0.5) / 10,
+    y = math.floor(py * 1000 + 0.5) / 10,
+    zone = zone,
+  }
+end
+
 local function collectPlayerLive()
   local mapApi = _G.C_Map
   local uiMapId = mapApi and mapApi.GetBestMapForUnit and publicNum(query(mapApi.GetBestMapForUnit, "player")) or nil
@@ -349,6 +408,7 @@ local function collectPlayerLive()
   local race = nonEmptyStr(query(_G.UnitRace, "player"))
   local className = nonEmptyStr(query(_G.UnitClass, "player"))
   local inCombat = toBool(query(_G.InCombatLockdown)) or toBool(query(_G.UnitAffectingCombat, "player"))
+  local wp = collectWaypointLive()
 
   return {
     name = nonEmptyStr(query(_G.UnitName, "player")),
@@ -368,7 +428,173 @@ local function collectPlayerLive()
     healthPct = healthPct,
     copper = copper,
     unspentTalents = unspentTalents,
+    hasWaypoint = (wp ~= nil),
+    waypoint = wp,
   }
+end
+
+local MSP_STATUS_CODES = {
+  ["1"] = "OOC",
+  ["2"] = "IC",
+  ["3"] = "LFC",
+  ["4"] = "STORYTELLER",
+}
+
+local function cleanRpField(raw, maxBytes)
+  local s = nonEmptyStr(raw)
+  if not s then return nil end
+  local cleaned = trim(truncateUtf8(stripEscapes(s), maxBytes))
+  return cleaned ~= "" and cleaned or nil
+end
+
+local function normalizeRpRealm(realm)
+  local r = nonEmptyStr(realm)
+  if not r then
+    r = nonEmptyStr(query(_G.GetNormalizedRealmName)) or nonEmptyStr(query(_G.GetRealmName)) or ""
+  end
+  return (r:gsub("[%s%-']", ""))
+end
+
+local function isUnitToken(s)
+  if s == "target" or s == "focus" or s == "mouseover" or s == "player" then
+    return true
+  end
+  return string.match(s, "^party%d+$") ~= nil or string.match(s, "^raid%d+$") ~= nil
+end
+
+local function regionalUniqueNamesEnabled()
+  if type(_G.RegionalUniqueNamesEnabled) == "function" then
+    local ok, enabled = pcall(_G.RegionalUniqueNamesEnabled)
+    if ok then return enabled == true end
+  end
+  local chomp = _G.AddOn_Chomp
+  if type(chomp) == "table" and type(chomp.RegionalUniqueNamesEnabled) == "function" then
+    local ok, enabled = pcall(chomp.RegionalUniqueNamesEnabled)
+    if ok then return enabled == true end
+  end
+  return false
+end
+
+local function safeMspChar(mspChar, name)
+  if type(mspChar) ~= "table" or type(name) ~= "string" or name == "" then
+    return nil
+  end
+  local ok, entry = pcall(function() return mspChar[name] end)
+  if ok and type(entry) == "table" then
+    return entry
+  end
+  return nil
+end
+
+local function canonicalPlayerName(nameOrUnit)
+  local s = nonEmptyStr(nameOrUnit)
+  if not s then return nil, nil end
+  local regional = regionalUniqueNamesEnabled()
+  if isUnitToken(s) then
+    if not toBool(query(_G.UnitExists, s)) or not toBool(query(_G.UnitIsPlayer, s)) then
+      return nil, nil
+    end
+    local n, r = query(_G.UnitFullName, s)
+    if not nonEmptyStr(n) then
+      n, r = query(_G.UnitName, s)
+    end
+    n = nonEmptyStr(n)
+    if not n then return nil, nil end
+    if regional then
+      -- WoW Forever uses "Firstname Surname" with no "-Realm" suffix.
+      local stripped = string.match(n, "^([^%-]+)%-.+$") or n
+      return stripped, stripped
+    end
+    local nr = normalizeRpRealm(r)
+    return (nr ~= "" and (n .. "-" .. nr) or n), n
+  end
+  if regional then
+    local stripped = string.match(s, "^([^%-]+)%-.+$") or s
+    return stripped, stripped
+  end
+  local short, realm = string.match(s, "^([^%-]+)%-(.+)$")
+  if short and short ~= "" then
+    local nr = normalizeRpRealm(realm)
+    return (nr ~= "" and (short .. "-" .. nr) or short), short
+  end
+  local nr = normalizeRpRealm(nil)
+  return (nr ~= "" and (s .. "-" .. nr) or s), s
+end
+
+local function collectPlayerRpProfile(nameOrUnit, includeDescription)
+  local key = nonEmptyStr(nameOrUnit)
+  if not key then return nil end
+
+  local raw = nil
+  local sq = _G.SquanchOn
+  if type(sq) == "table" and type(sq.GetRoleplayProfile) == "function" then
+    local ok, prof = pcall(sq.GetRoleplayProfile, sq, key)
+    if ok and type(prof) == "table" then
+      raw = prof
+    end
+  elseif type(_G.msp) == "table" and type(_G.msp.char) == "table" then
+    local full, short = canonicalPlayerName(key)
+    local entry = full and safeMspChar(_G.msp.char, full) or nil
+    if not entry and not isUnitToken(key) then
+      entry = safeMspChar(_G.msp.char, key)
+    end
+    if type(entry) == "table" and type(entry.field) == "table" then
+      local f = entry.field
+      local va = cleanRpField(f.VA, 48)
+      local na = cleanRpField(f.NA, 64)
+      local nt = cleanRpField(f.NT, 80)
+      local cu = cleanRpField(f.CU, 160)
+      local co = cleanRpField(f.CO, 120)
+      local de = cleanRpField(f.DE, 240)
+      local hi = cleanRpField(f.HI, 240)
+      local fc = trim(publicStr(f.FC) or "")
+      local st = MSP_STATUS_CODES[fc]
+      if va or na or nt or cu or st or de then
+        raw = {
+          name = na or cleanRpField(short, 64),
+          title = nt,
+          status = st or "IC",
+          currently = cu,
+          addon = va or "MSP",
+          description = de or hi,
+          oocNote = co,
+        }
+      end
+    end
+  end
+
+  if type(raw) ~= "table" then
+    return nil
+  end
+
+  local out = {
+    name = cleanRpField(raw.name, 64),
+    title = cleanRpField(raw.title, 80),
+    status = cleanRpField(raw.status, 16),
+    currently = cleanRpField(raw.currently, 160),
+    addon = cleanRpField(raw.addon, 48),
+  }
+  if includeDescription == true then
+    out.description = cleanRpField(raw.description, 240)
+    out.oocNote = cleanRpField(raw.oocNote, 120)
+  end
+  if not (out.name or out.title or out.status or out.currently or out.addon or out.description or out.oocNote) then
+    return nil
+  end
+  return out
+end
+
+local function compactChatRp(prof)
+  if type(prof) ~= "table" then return nil end
+  local out = {
+    name = cleanRpField(prof.name, 64),
+    status = cleanRpField(prof.status, 16),
+    currently = cleanRpField(prof.currently, 160),
+  }
+  if not (out.name or out.status or out.currently) then
+    return nil
+  end
+  return out
 end
 
 local function collectTargetLive()
@@ -379,8 +605,9 @@ local function collectTargetLive()
   local tName, tRealm = query(_G.UnitName, "target")
   local factionEn, factionLoc = query(_G.UnitFactionGroup, "target")
   local guildName = nonEmptyStr(query(_G.GetGuildInfo, "target"))
+  local isPlayer = toBool(query(_G.UnitIsPlayer, "target"))
 
-  return {
+  local target = {
     exists = true,
     name = nonEmptyStr(tName),
     realm = nonEmptyStr(tRealm),
@@ -389,13 +616,17 @@ local function collectTargetLive()
     level = publicNum(query(_G.UnitLevel, "target")),
     faction = nonEmptyStr(factionEn) or nonEmptyStr(factionLoc),
     guild = guildName,
-    isPlayer = toBool(query(_G.UnitIsPlayer, "target")),
+    isPlayer = isPlayer,
     isEnemy = toBool(query(_G.UnitIsEnemy, "player", "target")),
     isFriend = toBool(query(_G.UnitIsFriend, "player", "target")),
     isDead = toBool(query(_G.UnitIsDeadOrGhost, "target")),
     reaction = publicNum(query(_G.UnitReaction, "target", "player")),
     creatureType = nonEmptyStr(query(_G.UnitCreatureType, "target")),
   }
+  if isPlayer then
+    target.rp = collectPlayerRpProfile("target", true)
+  end
+  return target
 end
 
 local function collectPetLive()
@@ -507,6 +738,21 @@ local function collectRecentChat(db)
       if cur < limit then
         counts[bucket] = cur + 1
         totalTaken = totalTaken + 1
+        local entryRp = compactChatRp(e.rp)
+        if not entryRp and e.isSelf ~= true and not MONSTER_CHANNELS[e.channel] then
+          local sName = nonEmptyStr(e.sender)
+          if sName then
+            local sRealm = nonEmptyStr(e.realm)
+            local fullSender = (not regionalUniqueNamesEnabled() and sRealm) and (sName .. "-" .. sRealm) or sName
+            local okRp, prof = pcall(collectPlayerRpProfile, fullSender, false)
+            if okRp and type(prof) == "table" then
+              entryRp = compactChatRp(prof)
+              if entryRp then
+                e.rp = entryRp
+              end
+            end
+          end
+        end
         selected[#selected + 1] = {
           seq = publicNum(e.seq),
           ts = publicNum(e.ts),
@@ -518,6 +764,7 @@ local function collectRecentChat(db)
           isSelf = e.isSelf == true,
           target = nonEmptyStr(e.target),
           zone = nonEmptyStr(e.zone),
+          rp = entryRp,
         }
         if totalTaken >= MAX_TOTAL then
           break
@@ -553,6 +800,21 @@ local function collectRoleplayLive()
   }
   if publicBool(raw.roleplayActive) ~= nil then
     out.roleplayActive = raw.roleplayActive == true
+  end
+  if publicBool(raw.narrateSelfChat) ~= nil then
+    out.narrateSelfChat = raw.narrateSelfChat == true
+  end
+  if nonEmptyStr(raw.rpStatus) then
+    local st = string.lower(trim(raw.rpStatus))
+    if st == "ic" or st == "lfc" or st == "ooc" then
+      out.rpStatus = st
+    end
+  end
+  if publicStr(raw.rpCurrently) ~= nil then
+    out.rpCurrently = trim(truncateUtf8(stripEscapes(raw.rpCurrently), 160))
+  end
+  if publicBool(raw.rpMapScanVisible) ~= nil then
+    out.rpMapScanVisible = raw.rpMapScanVisible == true
   end
   return out
 end
@@ -604,6 +866,70 @@ local function collectPeopleTalkedToLive(limit)
   return out
 end
 
+local function collectNearbyRoleplayersLive(limit)
+  local sq = _G.SquanchOn
+  if not (type(sq) == "table" and type(sq.GetNearbyRoleplayers) == "function") then
+    return nil
+  end
+  local cap = limit or 8
+  if cap > 8 then cap = 8 end
+  local ok, raw = pcall(sq.GetNearbyRoleplayers, sq, cap)
+  if not ok or type(raw) ~= "table" then
+    return nil
+  end
+  local out = {}
+  local maxN = math.min(#raw, cap)
+  for i = 1, maxN do
+    local p = raw[i]
+    if type(p) == "table" then
+      local name = cleanRpField(p.name, 64)
+      local shortName = cleanRpField(p.shortName, 48)
+      local fullName = cleanRpField(p.fullName, 64)
+      if name or shortName or fullName then
+        out[#out + 1] = {
+          name = name or shortName or fullName,
+          shortName = shortName,
+          fullName = fullName,
+          title = cleanRpField(p.title, 80),
+          status = cleanRpField(p.status, 16),
+          currently = cleanRpField(p.currently, 160),
+          addon = cleanRpField(p.addon, 48),
+        }
+      end
+    end
+  end
+  return out
+end
+
+local function collectSelfRpLive()
+  local sq = _G.SquanchOn
+  if not (type(sq) == "table" and type(sq.GetSelfRoleplayProfile) == "function") then
+    return nil
+  end
+  local ok, raw = pcall(sq.GetSelfRoleplayProfile, sq)
+  if not ok or type(raw) ~= "table" then
+    return nil
+  end
+  local externalTRP3
+  if publicBool(raw.externalTRP3) ~= nil then
+    externalTRP3 = raw.externalTRP3 == true
+  else
+    externalTRP3 = type(_G.TRP3_API) == "table" and type(_G.TRP3_API.register) == "table"
+  end
+  local out = {
+    name = cleanRpField(raw.name, 64),
+    title = cleanRpField(raw.title, 80),
+    status = cleanRpField(raw.status, 16),
+    currently = cleanRpField(raw.currently, 160),
+    addon = cleanRpField(raw.addon, 48),
+    externalTRP3 = externalTRP3,
+  }
+  if not (out.name or out.title or out.status or out.currently) then
+    return nil
+  end
+  return out
+end
+
 local function collectQuestsLive()
   local hpMax = publicNum(query(_G.UnitHealthMax, "player")) or 0
   if hpMax <= 0 then
@@ -639,7 +965,7 @@ local function collectQuestsLive()
                 for _, obj in ipairs(rawObjs) do
                   if #objs >= limit then break end
                   if type(obj) == "table" and nonEmptyStr(obj.text) and (isComplete or not (obj.finished == true)) then
-                    objs[#objs + 1] = truncateUtf8(stripEscapes(obj.text), 110)
+                    objs[#objs + 1] = truncateUtf8(stripEscapes(obj.text), 220)
                   end
                 end
                 if #objs == 0 then objs = nil end
@@ -678,7 +1004,7 @@ local function collectQuestsLive()
               if #objs >= 3 then break end
               local desc, _, finished = query(_G.GetQuestLogLeaderBoard, j, i)
               if nonEmptyStr(desc) and not (finished == true or finished == 1) then
-                objs[#objs + 1] = truncateUtf8(stripEscapes(desc), 72)
+                objs[#objs + 1] = truncateUtf8(stripEscapes(desc), 220)
               end
             end
             if #objs == 0 then objs = nil end
@@ -850,10 +1176,30 @@ function addon:BuildLiveContextJson()
   if people ~= nil and #people > 0 then
     ctx.peopleTalkedTo = people
   end
+  local nearbyRp = collectNearbyRoleplayersLive(8)
+  if nearbyRp ~= nil and #nearbyRp > 0 then
+    ctx.nearbyRoleplayers = nearbyRp
+  end
+  local selfRp = collectSelfRpLive()
+  if selfRp ~= nil then
+    ctx.selfRp = selfRp
+  end
 
   local encoded = encodeJson(ctx)
-  -- Strictly bound payload below MAX_CONTEXT_BYTES: trim peopleTalkedTo first,
-  -- then oldest recentChat entries, then group members, then quest objectives.
+  -- Strictly bound payload below MAX_CONTEXT_BYTES: trim target.rp.description
+  -- first, then nearbyRoleplayers, then peopleTalkedTo, then oldest recentChat
+  -- entries, then group members, then quest objectives.
+  if #encoded > MAX_CONTEXT_BYTES and type(ctx.target) == "table" and type(ctx.target.rp) == "table" and ctx.target.rp.description ~= nil then
+    ctx.target.rp.description = nil
+    encoded = encodeJson(ctx)
+  end
+  while #encoded > MAX_CONTEXT_BYTES and type(ctx.nearbyRoleplayers) == "table" and #ctx.nearbyRoleplayers > 0 do
+    table.remove(ctx.nearbyRoleplayers)
+    if #ctx.nearbyRoleplayers == 0 then
+      ctx.nearbyRoleplayers = nil
+    end
+    encoded = encodeJson(ctx)
+  end
   while #encoded > MAX_CONTEXT_BYTES and type(ctx.peopleTalkedTo) == "table" and #ctx.peopleTalkedTo > 0 do
     table.remove(ctx.peopleTalkedTo)
     if #ctx.peopleTalkedTo == 0 then
@@ -1305,6 +1651,15 @@ local function handleChatEvent(event, arg1, arg2, _, arg4, _, _, _, arg8, arg9, 
   local seq = (db.chatSeq or 0) + 1
   db.chatSeq = seq
 
+  local chatRp = nil
+  if not isMonster and not isSelf and sender ~= "" then
+    local fullSender = (not regionalUniqueNamesEnabled() and realm) and (sender .. "-" .. realm) or sender
+    local okRp, prof = pcall(collectPlayerRpProfile, fullSender, false)
+    if okRp and type(prof) == "table" then
+      chatRp = compactChatRp(prof)
+    end
+  end
+
   local ts = nowEpoch()
   local log = db.chatLog
   log[#log + 1] = {
@@ -1324,6 +1679,7 @@ local function handleChatEvent(event, arg1, arg2, _, arg4, _, _, _, arg8, arg9, 
     text = cleanText,
     isSelf = isSelf and true or false,
     target = target,
+    rp = chatRp,
   }
 
   while #log > MAX_CHAT_LOG do
@@ -1348,6 +1704,7 @@ local URGENT_SAPI_KINDS = {
   voice_control = true,
   combat_start = true,
   spoken_state = true,
+  editbox_state = true,
 }
 local sapiVoiceId = nil
 local sapiQueue = {}
@@ -1397,8 +1754,17 @@ local function isNativeVoiceSpeaking()
   return false
 end
 
+local function isNativeVoicePending()
+  local sq = _G.SquanchOn
+  if type(sq) == "table" and type(sq.IsNativeVoicePending) == "function" then
+    local ok, pending = pcall(sq.IsNativeVoicePending, sq)
+    return ok and pending == true
+  end
+  return false
+end
+
 local function isVoicePlaybackBusy()
-  return isSpokenPlayersPending() or isNativeVoiceSpeaking()
+  return isSpokenPlayersPending() or isNativeVoiceSpeaking() or isNativeVoicePending()
 end
 
 local flushSapiQueue
@@ -1438,8 +1804,8 @@ flushSapiQueue = function()
     while #sapiQueue > 4 do table.remove(sapiQueue, 1) end
     return
   end
-  if isSpokenPlayersPending() then
-    scheduleSapiFlush(0.15)
+  if isSpokenPlayersPending() or isNativeVoicePending() then
+    scheduleSapiFlush(0.10)
     return
   end
 
@@ -1477,8 +1843,8 @@ local function enqueueSapiPayload(kind, jsonBody)
   end
   if sapiVoiceId == nil then return false end
 
-  if kind == "state" or kind == "spoken_state" then
-    -- Coalesce queued state / spoken_state snapshots so only the freshest sends.
+  if kind == "state" or kind == "spoken_state" or kind == "editbox_state" then
+    -- Coalesce queued state / spoken_state / editbox_state snapshots so only the freshest sends.
     for i = #sapiQueue, 1, -1 do
       if sapiQueue[i].kind == kind then
         table.remove(sapiQueue, i)
@@ -1572,6 +1938,12 @@ end
 
 function addon:SendSpatialPacket(tbl)
   if type(tbl) ~= "table" then return false end
+  if tbl.op == "pose" and isVoicePlaybackBusy() then
+    return false
+  end
+  if tbl.op == "speak" and isNativeVoicePending() then
+    return false
+  end
   if sapiVoiceId == nil then
     if tbl.op == "pose" then
       return false
@@ -1910,8 +2282,20 @@ local function handleMilestoneEvent(event, arg1, arg2, arg3)
       scheduleQuestCompletionScan()
     end
     return true
-  elseif event == "QUEST_WATCH_UPDATE" then
+  elseif event == "QUEST_WATCH_UPDATE" or event == "QUEST_LOG_UPDATE" then
     scheduleQuestCompletionScan()
+    return true
+  elseif event == "QUEST_ACCEPTED" then
+    scheduleQuestCompletionScan()
+    addon:ScheduleTelemetryState(0.4)
+    return true
+  elseif event == "QUEST_REMOVED" then
+    local qid = publicNum(arg1)
+    if qid then
+      completedQuests[qid] = nil
+    end
+    scheduleQuestCompletionScan()
+    addon:ScheduleTelemetryState(0.4)
     return true
   elseif event == "PLAYER_REGEN_DISABLED" then
     inCombatFlag = true
@@ -1949,6 +2333,7 @@ end
 
 local chatFrame = CreateFrame("Frame", "ObsidienceChatEventFrame")
 pcall(chatFrame.RegisterEvent, chatFrame, "PLAYER_ENTERING_WORLD")
+pcall(chatFrame.RegisterEvent, chatFrame, "PLAYER_LOGOUT")
 pcall(chatFrame.RegisterEvent, chatFrame, "VOICE_CHAT_TTS_VOICES_UPDATE")
 pcall(chatFrame.RegisterEvent, chatFrame, "VOICE_CHAT_TTS_PLAYBACK_FINISHED")
 pcall(chatFrame.RegisterEvent, chatFrame, "VOICE_CHAT_TTS_PLAYBACK_FAILED")
@@ -1957,6 +2342,7 @@ pcall(chatFrame.RegisterEvent, chatFrame, "GROUP_ROSTER_UPDATE")
 pcall(chatFrame.RegisterEvent, chatFrame, "ZONE_CHANGED_NEW_AREA")
 pcall(chatFrame.RegisterEvent, chatFrame, "ZONE_CHANGED")
 pcall(chatFrame.RegisterEvent, chatFrame, "ZONE_CHANGED_INDOORS")
+pcall(chatFrame.RegisterEvent, chatFrame, "USER_WAYPOINT_UPDATED")
 pcall(chatFrame.RegisterEvent, chatFrame, "PLAYER_LEVEL_UP")
 pcall(chatFrame.RegisterEvent, chatFrame, "QUEST_TURNED_IN")
 pcall(chatFrame.RegisterEvent, chatFrame, "CHARACTER_POINTS_CHANGED")
@@ -1966,6 +2352,9 @@ pcall(chatFrame.RegisterEvent, chatFrame, "PLAYER_ALIVE")
 pcall(chatFrame.RegisterEvent, chatFrame, "CHAT_MSG_LOOT")
 pcall(chatFrame.RegisterEvent, chatFrame, "UNIT_QUEST_LOG_CHANGED")
 pcall(chatFrame.RegisterEvent, chatFrame, "QUEST_WATCH_UPDATE")
+pcall(chatFrame.RegisterEvent, chatFrame, "QUEST_LOG_UPDATE")
+pcall(chatFrame.RegisterEvent, chatFrame, "QUEST_ACCEPTED")
+pcall(chatFrame.RegisterEvent, chatFrame, "QUEST_REMOVED")
 pcall(chatFrame.RegisterEvent, chatFrame, "SKILL_LINES_CHANGED")
 pcall(chatFrame.RegisterEvent, chatFrame, "PLAYER_REGEN_DISABLED")
 pcall(chatFrame.RegisterEvent, chatFrame, "PLAYER_REGEN_ENABLED")
@@ -1977,6 +2366,165 @@ end
 
 local spokenHooked = false
 local lastSpokenSpeaking = false
+local rpCallbackHooked = false
+local lastRpPushAt = 0
+local hookedEditBoxes = {}
+local openEditBoxes = {}
+local lastSentEditBoxOpen = nil
+local editBoxGlobalHooksDone = false
+
+local function isObsidienceBridgeEditBox(editBox)
+  if not editBox then return true end
+  if editBox == copyBox or editBox == _G.ObsidienceBridgeCopyBox or editBox == _G.ObsidienceBridgePasteBox then
+    return true
+  end
+  if type(editBox.GetName) == "function" then
+    local ok, name = pcall(editBox.GetName, editBox)
+    if ok and (name == "ObsidienceBridgeCopyBox" or name == "ObsidienceBridgePasteBox") then
+      return true
+    end
+  end
+  return false
+end
+
+local function syncEditBoxState(forceSend)
+  local isOpen = next(openEditBoxes) ~= nil
+  if forceSend or isOpen ~= lastSentEditBoxOpen then
+    local sent = addon:PushTelemetryEvent("editbox_state", { open = isOpen })
+    if sent then
+      lastSentEditBoxOpen = isOpen
+    end
+  end
+end
+
+local function hookOneChatEditBoxState(editBox)
+  if type(editBox) ~= "table" or hookedEditBoxes[editBox] or isObsidienceBridgeEditBox(editBox) then
+    return
+  end
+  if type(editBox.HookScript) ~= "function" then
+    return
+  end
+  local okFocus = pcall(editBox.HookScript, editBox, "OnEditFocusGained", function(self)
+    openEditBoxes[self] = true
+    syncEditBoxState(false)
+  end)
+  pcall(editBox.HookScript, editBox, "OnEditFocusLost", function(self)
+    openEditBoxes[self] = nil
+    syncEditBoxState(false)
+  end)
+  pcall(editBox.HookScript, editBox, "OnHide", function(self)
+    if openEditBoxes[self] then
+      openEditBoxes[self] = nil
+      syncEditBoxState(false)
+    end
+  end)
+  if okFocus then
+    hookedEditBoxes[editBox] = true
+  end
+end
+
+local function ensureChatEditBoxStateHooks()
+  for i = 1, 10 do
+    hookOneChatEditBoxState(_G["ChatFrame" .. i .. "EditBox"])
+  end
+  local defFrame = _G.DEFAULT_CHAT_FRAME
+  if type(defFrame) == "table" and defFrame.editBox then
+    hookOneChatEditBoxState(defFrame.editBox)
+  end
+  if not editBoxGlobalHooksDone and type(_G.hooksecurefunc) == "function" then
+    local okAny = false
+    if type(_G.ChatEdit_ActivateChat) == "function" then
+      local ok = pcall(_G.hooksecurefunc, "ChatEdit_ActivateChat", function(editBox)
+        hookOneChatEditBoxState(editBox)
+      end)
+      if ok then okAny = true end
+    end
+    if type(_G.ChatEdit_DeactivateChat) == "function" then
+      local ok = pcall(_G.hooksecurefunc, "ChatEdit_DeactivateChat", function(editBox)
+        if editBox then
+          openEditBoxes[editBox] = nil
+        else
+          for k in pairs(openEditBoxes) do
+            openEditBoxes[k] = nil
+          end
+        end
+        syncEditBoxState(false)
+      end)
+      if ok then okAny = true end
+    end
+    if okAny then
+      editBoxGlobalHooksDone = true
+    end
+  end
+end
+
+local function ensureRpCallbackHook()
+  if rpCallbackHooked then return end
+  local sq = _G.SquanchOn
+  if type(sq) == "table" and type(sq.RegisterRoleplayCallback) == "function" then
+    local ok = pcall(sq.RegisterRoleplayCallback, sq, function(kind, prof)
+      if kind ~= "profile_received" or type(prof) ~= "table" then return end
+      local profFull = nonEmptyStr(prof.fullName)
+      local profShort = nonEmptyStr(prof.shortName)
+      if not (profFull or profShort) then return end
+      local profCanonFull, profCanonShort = canonicalPlayerName(profFull or profShort)
+      local profFullLower = (profCanonFull or profFull) and string.lower(profCanonFull or profFull) or nil
+      local profShortLower = (profCanonShort or profShort) and string.lower(profCanonShort or profShort) or nil
+
+      local matched = false
+      if toBool(query(_G.UnitExists, "target")) and toBool(query(_G.UnitIsPlayer, "target")) then
+        local tFull, tShort = canonicalPlayerName("target")
+        if (tFull and profFullLower and string.lower(tFull) == profFullLower)
+            or (tShort and profShortLower and string.lower(tShort) == profShortLower) then
+          matched = true
+        end
+      end
+
+      local db = ensureChatDB()
+      local log = db.chatLog
+      if type(log) == "table" and #log > 0 then
+        local cutoff = nowEpoch() - 600
+        local compact = nil
+        local regional = regionalUniqueNamesEnabled()
+        local startIdx = math.max(1, #log - 24)
+        for i = #log, startIdx, -1 do
+          local e = log[i]
+          if type(e) == "table" and e.isSelf ~= true and not MONSTER_CHANNELS[e.channel] then
+            local eTs = publicNum(e.ts)
+            if not eTs or eTs >= cutoff then
+              local sName = nonEmptyStr(e.sender)
+              if sName then
+                local sRealm = nonEmptyStr(e.realm)
+                local candidate = (not regional and sRealm) and (sName .. "-" .. sRealm) or sName
+                local eFull, eShort = canonicalPlayerName(candidate)
+                if (eFull and profFullLower and string.lower(eFull) == profFullLower)
+                    or (eShort and profShortLower and string.lower(eShort) == profShortLower) then
+                  matched = true
+                  if compact == nil then
+                    compact = compactChatRp(prof) or false
+                  end
+                  if compact then
+                    e.rp = compact
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+
+      if matched and not sapiStateTimer then
+        local now = nowMono()
+        local delay = ((now - lastRpPushAt) < 0.5) and 0.5 or 0.25
+        lastRpPushAt = now
+        addon:ScheduleTelemetryState(delay)
+      end
+    end)
+    if ok then
+      rpCallbackHooked = true
+    end
+  end
+end
 
 local function ensureSpokenCallbackHook()
   if spokenHooked then return end
@@ -2016,6 +2564,13 @@ chatFrame:SetScript("OnEvent", function(_, event, ...)
     wasDead = toBool(query(_G.UnitIsDeadOrGhost, "player"))
     checkPetDeathState(true)
     ensureSpokenCallbackHook()
+    ensureRpCallbackHook()
+    ensureChatEditBoxStateHooks()
+    for k in pairs(openEditBoxes) do
+      openEditBoxes[k] = nil
+    end
+    lastSentEditBoxOpen = nil
+    syncEditBoxState(true)
     if lastTalentPoints == nil then
       lastTalentPoints = readUnspentTalentPoints() or 0
     end
@@ -2027,8 +2582,24 @@ chatFrame:SetScript("OnEvent", function(_, event, ...)
     if _G.C_Timer and type(_G.C_Timer.After) == "function" then
       _G.C_Timer.After(4.0, function()
         ensureSpokenCallbackHook()
+        ensureRpCallbackHook()
+        ensureChatEditBoxStateHooks()
+        if lastSentEditBoxOpen == nil then
+          syncEditBoxState(true)
+        end
         addon:ScheduleTelemetryState(0.1)
       end)
+    end
+    return
+  elseif event == "PLAYER_LOGOUT" then
+    local wasOpen = (next(openEditBoxes) ~= nil) or (lastSentEditBoxOpen == true)
+    for k in pairs(openEditBoxes) do
+      openEditBoxes[k] = nil
+    end
+    if wasOpen then
+      lastSentEditBoxOpen = false
+      addon:PushTelemetryEvent("editbox_state", { open = false })
+      flushSapiQueue()
     end
     return
   elseif event == "SKILL_LINES_CHANGED" then
@@ -2037,6 +2608,9 @@ chatFrame:SetScript("OnEvent", function(_, event, ...)
   elseif event == "VOICE_CHAT_TTS_VOICES_UPDATE" then
     sapiVoiceId = findSapiTelemetryVoice()
     if sapiVoiceId ~= nil then
+      if lastSentEditBoxOpen == nil then
+        syncEditBoxState(true)
+      end
       addon:ScheduleTelemetryState(0.5)
     end
     return
@@ -2047,7 +2621,7 @@ chatFrame:SetScript("OnEvent", function(_, event, ...)
     return
   elseif event == "PLAYER_TARGET_CHANGED" or event == "GROUP_ROSTER_UPDATE"
       or event == "ZONE_CHANGED_NEW_AREA" or event == "ZONE_CHANGED"
-      or event == "ZONE_CHANGED_INDOORS" then
+      or event == "ZONE_CHANGED_INDOORS" or event == "USER_WAYPOINT_UPDATED" then
     addon:ScheduleTelemetryState(0.15)
     return
   end

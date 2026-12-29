@@ -45,7 +45,10 @@ if [[ $name == *.* ]]; then
     port=${name##*.}
     hubdir=/sys/bus/usb/devices/$hub
     case "$(<"$hubdir/idVendor"):$(<"$hubdir/idProduct")" in
-        2109:2822|0bda:5411) control=$hubdir/$hub:1.0/$hub-port$port/disable ;;
+        # Only VIA VL817 (2109:2822) has verified clean VBUS recovery.
+        # Realtek 0bda:5411 port disable (1-1.2-port3) failed to re-enumerate
+        # UMA-8 on 2026-12-29 06:27:06 (exit 70), leaving voice dead until replug.
+        2109:2822) control=$hubdir/$hub:1.0/$hub-port$port/disable ;;
     esac
 fi
 

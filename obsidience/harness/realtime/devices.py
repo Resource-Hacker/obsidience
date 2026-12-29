@@ -14,8 +14,9 @@ from typing import Any
 
 from ..host.inventory import DEVICE_LABELS, RTX_4000_DEVICE
 
-PROJECT_ROOT = Path("/home/wissenschafter/Projects/obsidience")
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
 MEDIA_SETTINGS_PATH = PROJECT_ROOT / "obsidience/state/media-settings.json"
+POCKET_ROOT = Path("/var/lib/ai/models/obsidience-realtime/pocket-tts")
 DEFAULT_MICROPHONE = (
     "alsa_input.usb-Remo_Tech_Co.__Ltd._OBSBOT_Tiny_2_Lite-02.analog-stereo"
 )
@@ -28,7 +29,8 @@ REALTIME_AEC_SOURCE = "obsidience_realtime_aec_source"
 REALTIME_AEC_CAPTURE = "obsidience_realtime_aec_capture"
 REALTIME_AEC_REFERENCE = "obsidience_realtime_aec_reference"
 INTERFACE_KINDS = ("microphone", "speaker", "camera")
-TTS_VOICES = ("starfleet", "hal", "ultron")
+VOICE_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}\Z")
+HIDDEN_DESKTOP_VOICES = frozenset({"squancher"})
 VOICE_LABELS = {
     "starfleet": "Star Trek Computer",
     "hal": "HAL",
@@ -46,7 +48,7 @@ VOICE_ALIASES = {
 # pw-dump JSON (1,021 objects, 2026-10-19); the former 2 MiB bound then read as a
 # lost UMA-8 reference, stopped voice and refused every restart.
 MAX_PACTL_BYTES = 16 * 1024 * 1024
-OBSBOT_CONTROL = Path("/home/wissenschafter/src/obsbot/obsbot_ctl")
+OBSBOT_CONTROL = Path.home() / "src/obsbot/obsbot_ctl"
 MICROPHONE_PROBE_SAMPLES = 16_000
 # Speech ASR shares the chipset RTX 4000 with the model (owner, 2026-10-18); the
 # speech worker is launched on it and the speech status reports it.
@@ -69,6 +71,46 @@ def _defaults() -> dict[str, Any]:
         "camera": DEFAULT_CAMERA,
         "tts_voice": DEFAULT_TTS_VOICE,
     }
+
+
+def voice_state_path(root: Path, voice: str) -> Path:
+    if not isinstance(voice, str) or VOICE_ID.fullmatch(voice) is None:
+        raise ValueError("Invalid Pocket voice ID")
+    path = root / "voices" / f"{voice}.safetensors"
+    if not path.is_file() or path.is_symlink():
+        raise FileNotFoundError("Selected Pocket voice is not installed")
+    return path
+
+
+def voice_catalog() -> list[dict[str, str]]:
+    return [
+        {"id": path.stem, "label": VOICE_LABELS.get(path.stem.casefold(), path.stem.title())}
+        for path in sorted((POCKET_ROOT / "voices").glob("*.safetensors"))
+        if (VOICE_ID.fullmatch(path.stem)
+            and path.stem.casefold() not in HIDDEN_DESKTOP_VOICES
+            and not path.stem.casefold().startswith("wow_")
+            and path.is_file() and not path.is_symlink())
+    ]
+
+
+def resolve_voice(requested: object) -> str:
+    name = requested.strip() if isinstance(requested, str) else ""
+    options = voice_catalog()
+    installed = {voice["id"] for voice in options}
+    if name in installed:
+        return name
+    folded = name.casefold()
+    matches = {voice["id"] for voice in options
+               if folded in {voice["id"].casefold(), voice["label"].casefold()}}
+    aliases = {**VOICE_ALIASES, **_read_settings().get("tts_voice_aliases", {})}
+    matches.update(voice for alias, voice in aliases.items()
+                   if alias.strip().casefold() == folded and voice in installed)
+    if len(matches) == 1:
+        return next(iter(matches))
+    if matches:
+        raise ValueError("Voice name is ambiguous. Use the exact installed voice ID.")
+    available = ", ".join(voice["label"] for voice in options)
+    raise ValueError(f"Voice is not installed. Available voices: {available or 'none'}.")
 
 
 def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
@@ -95,43 +137,18 @@ def _read_settings() -> dict[str, Any]:
                 settings[key] = (
                     DEFAULT_CAMERA if key == "camera" and value == "adb:tft" else value
                 )
-        if settings["tts_voice"] not in TTS_VOICES:
-            settings["tts_voice"] = DEFAULT_TTS_VOICE
-        raw_aliases = raw.get("tts_voice_aliases")
-        if isinstance(raw_aliases, dict):
+        aliases = raw.get("tts_voice_aliases")
+        if isinstance(aliases, dict):
             settings["tts_voice_aliases"] = {
-                key.strip(): value.strip()
-                for key, value in raw_aliases.items()
-                if isinstance(key, str) and key.strip() and isinstance(value, str) and value.strip()
+                name: voice for name, voice in aliases.items()
+                if 0 < len(name.strip()) <= 64 and name.isprintable()
+                and isinstance(voice, str) and VOICE_ID.fullmatch(voice)
             }
+        try:
+            voice_state_path(POCKET_ROOT, settings["tts_voice"])
+        except (ValueError, OSError):
+            settings["tts_voice"] = DEFAULT_TTS_VOICE
         return settings
-
-
-def voice_catalog() -> list[dict[str, str]]:
-    return [
-        {"id": voice, "label": VOICE_LABELS.get(voice, voice.title())}
-        for voice in TTS_VOICES
-    ]
-
-
-def resolve_voice(requested: object) -> str:
-    name = requested.strip() if isinstance(requested, str) else ""
-    options = voice_catalog()
-    installed = {voice["id"] for voice in options}
-    if name in installed:
-        return name
-    folded = name.casefold()
-    matches = {voice["id"] for voice in options
-               if folded in {voice["id"].casefold(), voice["label"].casefold()}}
-    aliases = {**VOICE_ALIASES, **_read_settings().get("tts_voice_aliases", {})}
-    matches.update(voice for alias, voice in aliases.items()
-                   if alias.strip().casefold() == folded and voice in installed)
-    if len(matches) == 1:
-        return next(iter(matches))
-    if matches:
-        raise ValueError("Voice name is ambiguous. Use the exact installed voice ID.")
-    available = ", ".join(voice["label"] for voice in options)
-    raise ValueError(f"Voice is not installed. Available voices: {available or 'none'}.")
 
 
 def _write_settings(settings: dict[str, Any]) -> None:
@@ -511,6 +528,48 @@ def uma8_stall_evidence() -> list[str]:
     return evidence
 
 
+def uma8_hub_vid_pid() -> tuple[str, str] | None:
+    """Return the upstream USB hub (idVendor, idProduct) for UMA-8, or None."""
+    def read(path: Path) -> str:
+        try:
+            return path.read_text(encoding="ascii").strip()[:32]
+        except (OSError, UnicodeError):
+            return ""
+
+    matches = [path for path in Path("/sys/bus/usb/devices").glob("*")
+               if read(path / "idVendor") == "2752" and read(path / "idProduct") == "001c"]
+    if len(matches) != 1 or "." not in matches[0].name:
+        return None
+    hub = matches[0].name.rsplit(".", 1)[0]
+    hub_dir = Path("/sys/bus/usb/devices") / hub
+    vid, pid = read(hub_dir / "idVendor"), read(hub_dir / "idProduct")
+    return (vid, pid) if vid and pid else None
+
+
+def reset_uma8_pipewire_streams() -> list[str]:
+    """Soft-reset PipeWire UMA-8 PCM handles via suspend/resume without USB disconnect."""
+    nodes = (("source", UMA8_SOURCE), ("sink", UMA8_REFERENCE_SINK))
+    results: list[str] = []
+
+    def _set_suspend(flag: str) -> None:
+        for kind, node_name in nodes:
+            try:
+                proc = subprocess.run(
+                    ("/usr/bin/pactl", f"suspend-{kind}", node_name, flag),
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                    check=False, timeout=3,
+                )
+                detail = (proc.stderr or proc.stdout).strip()[:80]
+                results.append(f"{kind} suspend={flag} rc={proc.returncode}" + (f" ({detail})" if detail else ""))
+            except (OSError, subprocess.SubprocessError) as exc:
+                results.append(f"{kind} suspend={flag} err={type(exc).__name__}")
+
+    _set_suspend("1")
+    time.sleep(0.6)
+    _set_suspend("0")
+    return results
+
+
 def uma8_reference_state(speaker: str) -> tuple[bool, tuple | None]:
     """Check admitted resources on an audio-device event, never by idle polling.
 
@@ -762,9 +821,10 @@ def set_interface(kind: object, selection: object) -> dict[str, Any]:
     option = next((item for item in slot["options"] if item["id"] == selected_value), None)
     if option is None or not option["available"]:
         raise ValueError(f"{selected_kind} selection is not currently available")
-    current = _read_settings()
-    current[selected_kind] = selected_value
-    _write_settings(current)
+    with _SETTINGS_LOCK:
+        current = _read_settings()
+        current[selected_kind] = selected_value
+        _write_settings(current)
     return settings()
 
 
@@ -783,20 +843,18 @@ def speech_runtime() -> dict[str, Any]:
     }
 
 
-def set_voice(voice: object) -> dict[str, Any]:
-    selected = resolve_voice(voice)
-    current = _read_settings()
-    current["tts_voice"] = selected
-    _write_settings(current)
-    return speech_runtime()
+def set_voice(voice: str) -> None:
+    voice_state_path(POCKET_ROOT, voice)
+    with _SETTINGS_LOCK:
+        current = _read_settings()
+        current["tts_voice"] = voice
+        _write_settings(current)
 
 
 __all__ = [
     "interface_catalog",
-    "resolve_voice",
     "set_interface",
     "set_voice",
     "speech_runtime",
     "settings",
-    "voice_catalog",
 ]

@@ -66,6 +66,9 @@ _routes: dict[tuple, BaseLlm] = {}
 # The current model step's metrics, set by the plugin before each request; the
 # admission client records the provider's acknowledged input count there.
 ADMISSION: ContextVar[dict | None] = ContextVar('obsidience_admission', default=None)
+# Optional per-turn llama.cpp sampling overrides (e.g. SillyTavern-style DRY + min_p
+# for Squancher RP turns); strictly None for deterministic Executive / Task runs.
+SAMPLING_OVERRIDE: ContextVar[dict[str, Any] | None] = ContextVar('obsidience_sampling_override', default=None)
 
 _FINISH = {'length': types.FinishReason.MAX_TOKENS, 'stop': types.FinishReason.STOP,
            'tool_calls': types.FinishReason.STOP, 'function_call': types.FinishReason.STOP,
@@ -337,6 +340,14 @@ class LocalLlm(BaseLlm):
         if tools:
             body['tools'] = tools
         body.update(args.get('extra_body') or {})
+        if (sampling := SAMPLING_OVERRIDE.get()) and isinstance(sampling, dict):
+            for s_key in (
+                'temperature', 'min_p', 'top_p', 'repeat_penalty', 'repeat_last_n',
+                'dry_multiplier', 'dry_base', 'dry_allowed_length', 'dry_penalty_last_n',
+                'dry_sequence_breakers', 'xtc_probability', 'xtc_threshold',
+            ):
+                if s_key in sampling and sampling[s_key] is not None:
+                    body[s_key] = sampling[s_key]
         # Resolve the current leased slot at request time (after hold_model / slot relaunch)
         # so an LlmAgent built during a slot transition never sends an unpinned request.
         if self.model_lane is not None:
@@ -596,6 +607,8 @@ def route(spec, effort: str, lane: str | None = None):
     from ...models import runtime as model_runtime
     effective_lane = model_runtime.EXECUTIVE_LANE if lane is None else lane
     pinned = model_runtime.slot_fields(spec, effective_lane)
+    # Persona replies are not capped below the model's own limit (owner, 2026-10-28); a runaway
+    # that reaches it is retried once by the plugin and never fails in silence.
     max_tokens = spec.max_output_tokens
     kind = model_client()
     key = (spec.id, spec.base_url, effort, kind, effective_lane, pinned.get('id_slot'),

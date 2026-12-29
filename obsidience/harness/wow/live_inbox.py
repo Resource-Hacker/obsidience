@@ -59,6 +59,32 @@ _PERSIST_PATH = Path.home() / ".local" / "state" / "obsidience-wow-inbox" / "sna
 _PERSIST_MAX_AGE_S = 1800.0
 _PERSIST_MIN_INTERVAL_S = 1.0
 _PUBLIC_CHAT_CHANNELS = frozenset({"CHANNEL"})
+_CHAT_MAX_AGE_S = 900.0
+_CHAT_EDITBOX_MAX_AGE_S = 45.0
+_ZONE_SCOPED_CHAT_CHANNELS = frozenset({
+    "SAY",
+    "YELL",
+    "EMOTE",
+    "TEXT_EMOTE",
+    "MONSTER",
+    "MONSTER_SAY",
+    "MONSTER_YELL",
+    "MONSTER_EMOTE",
+    "CHANNEL",
+    "CHANNEL:1",
+    "CHANNEL:2",
+    "CHANNEL:3",
+})
+
+
+def _as_quest_id(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        qid = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return qid if qid > 0 else None
 
 
 def _chat_channel_bucket(entry: dict[str, Any]) -> str:
@@ -83,15 +109,56 @@ def _chat_channel_bucket(entry: dict[str, Any]) -> str:
                 return f"CHANNEL:{base}"
         return "CHANNEL:other"
     return ch
+
+
+def chat_entry_is_fresh(
+    entry: Any,
+    *,
+    current_zone: str = "",
+    now: float | None = None,
+    max_age_s: float = _CHAT_MAX_AGE_S,
+) -> bool:
+    """Return True if a WoW chat entry is within ``max_age_s`` and matches ``current_zone`` for zone-scoped channels."""
+    if not isinstance(entry, dict):
+        return False
+    raw_ts = entry.get("ts")
+    ts: float | None = None
+    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and float(raw_ts) > 0:
+        ts = float(raw_ts)
+    else:
+        raw_iso = entry.get("iso")
+        if isinstance(raw_iso, str) and raw_iso.strip():
+            try:
+                ts = datetime.fromisoformat(raw_iso.strip().replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                ts = None
+    if ts is None:
+        return False
+    cur_now = time.time() if now is None else float(now)
+    if (cur_now - ts) > max_age_s:
+        return False
+    cur_zone = str(current_zone or "").strip().casefold()
+    entry_zone = str(entry.get("zone") or "").strip().casefold()
+    if cur_zone and entry_zone and entry_zone != cur_zone:
+        raw_ch = str(entry.get("channel") or "").strip().upper()
+        bucket = _chat_channel_bucket(entry)
+        if raw_ch in _ZONE_SCOPED_CHAT_CHANNELS or bucket in _ZONE_SCOPED_CHAT_CHANNELS:
+            return False
+    return True
 _DEFAULT_ROLEPLAY_SETTINGS: dict[str, Any] = {
     "roleplayActive": True,
+    "narrateSelfChat": True,
     "lookingForGuild": False,
     "guildDeclineStyle": "firm",
     "guildNote": "",
     "trackPeople": True,
     "readerChatButton": True,
+    "rpStatus": "ic",
+    "rpCurrently": "",
+    "rpMapScanVisible": True,
 }
 _VALID_DECLINE_STYLES = frozenset({"firm", "casual", "brief"})
+_VALID_RP_STATUSES = frozenset({"ic", "lfc", "ooc"})
 
 
 def _normalize_roleplay_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
@@ -99,6 +166,8 @@ def _normalize_roleplay_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
     if isinstance(raw, dict):
         if "roleplayActive" in raw and raw["roleplayActive"] is not None:
             merged["roleplayActive"] = bool(raw["roleplayActive"])
+        if "narrateSelfChat" in raw and raw["narrateSelfChat"] is not None:
+            merged["narrateSelfChat"] = bool(raw["narrateSelfChat"])
         if "lookingForGuild" in raw and raw["lookingForGuild"] is not None:
             merged["lookingForGuild"] = bool(raw["lookingForGuild"])
         style = str(raw.get("guildDeclineStyle") or "").strip().lower()
@@ -110,6 +179,13 @@ def _normalize_roleplay_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
             merged["trackPeople"] = bool(raw["trackPeople"])
         if "readerChatButton" in raw and raw["readerChatButton"] is not None:
             merged["readerChatButton"] = bool(raw["readerChatButton"])
+        rp_status = str(raw.get("rpStatus") or "").strip().lower()
+        if rp_status in _VALID_RP_STATUSES:
+            merged["rpStatus"] = rp_status
+        if "rpCurrently" in raw and raw["rpCurrently"] is not None:
+            merged["rpCurrently"] = " ".join(str(raw["rpCurrently"]).split()).strip()[:160]
+        if "rpMapScanVisible" in raw and raw["rpMapScanVisible"] is not None:
+            merged["rpMapScanVisible"] = bool(raw["rpMapScanVisible"])
     return merged
 
 
@@ -136,7 +212,11 @@ class WowLiveInbox:
         self._latest_reader_open: bool = False
         self._spoken_speaking: bool = False
         self._spoken_speaking_since: float = 0.0
+        self._chat_editbox_open: bool = False
+        self._chat_editbox_updated_mono: float = 0.0
         self._latest_people: list[dict[str, Any]] = []
+        self._latest_nearby_rp: list[dict[str, Any]] = []
+        self._latest_self_rp: dict[str, Any] = {}
         self._recent_kills: deque[dict[str, Any]] = deque(maxlen=6)
         self._last_living_enemy: dict[str, Any] | None = None
         self._was_in_combat: bool = False
@@ -238,6 +318,18 @@ class WowLiveInbox:
                     return False
             return True
 
+    def chat_editbox_open(self, *, max_age_s: float = _CHAT_EDITBOX_MAX_AGE_S) -> bool:
+        """Return True when WoW recently reported a chat EditBox has focus."""
+        with self._lock:
+            if not self._chat_editbox_open:
+                return False
+            if max_age_s > 0 and self._chat_editbox_updated_mono > 0.0:
+                if (time.monotonic() - self._chat_editbox_updated_mono) > max_age_s:
+                    self._chat_editbox_open = False
+                    self._chat_editbox_updated_mono = 0.0
+                    return False
+            return True
+
     def in_combat(self, *, max_age_s: float = 120.0) -> bool:
         """Return True when fresh WoW telemetry reports the player is in combat."""
         with self._lock:
@@ -246,6 +338,18 @@ class WowLiveInbox:
             if max_age_s > 0 and (time.monotonic() - self._last_rx_mono) > max_age_s:
                 return False
             return bool(self._latest_player.get("inCombat"))
+
+    def has_active_waypoint(self, *, max_age_s: float = 300.0) -> bool:
+        """Return True when fresh WoW telemetry reports an active user waypoint."""
+        with self._lock:
+            if self._last_rx_mono <= 0.0:
+                return False
+            if max_age_s > 0 and (time.monotonic() - self._last_rx_mono) > max_age_s:
+                return False
+            return bool(
+                self._latest_player.get("hasWaypoint")
+                or isinstance(self._latest_player.get("waypoint"), dict)
+            )
 
     def native_voice_ready(self) -> bool:
         """Return True when WoW reported the native in-game SAPI5 voice is available."""
@@ -276,6 +380,16 @@ class WowLiveInbox:
             bound = max(0, int(limit))
             return [dict(item) for item in self._latest_people[:bound]]
 
+    def nearby_roleplayers(self, limit: int = 8, *, max_age_s: float = 300.0) -> list[dict[str, Any]]:
+        """Return recently observed nearby MSP/TRP3 roleplayers pushed from ``SquanchOn``."""
+        with self._lock:
+            if self._last_rx_mono <= 0.0:
+                return []
+            if max_age_s > 0 and (time.monotonic() - self._last_rx_mono) > max_age_s:
+                return []
+            bound = max(0, int(limit))
+            return [dict(item) for item in self._latest_nearby_rp[:bound]]
+
     def event_loop(self) -> asyncio.AbstractEventLoop | None:
         return self._loop
 
@@ -284,7 +398,16 @@ class WowLiveInbox:
 
     def status(self) -> dict[str, Any]:
         with self._lock:
-            age_s = round(time.monotonic() - self._last_rx_mono, 1) if self._last_rx_mono > 0 else None
+            now_mono = time.monotonic()
+            age_s = round(now_mono - self._last_rx_mono, 1) if self._last_rx_mono > 0 else None
+            has_waypoint = bool(
+                self._last_rx_mono > 0.0
+                and (now_mono - self._last_rx_mono) <= 300.0
+                and (
+                    self._latest_player.get("hasWaypoint")
+                    or isinstance(self._latest_player.get("waypoint"), dict)
+                )
+            )
             return {
                 "inbox_dir": str(self.inbox_path()),
                 "inbox_exists": self.inbox_path().is_dir(),
@@ -302,8 +425,16 @@ class WowLiveInbox:
                 "age_seconds": age_s,
                 "recent_chat_buffered": len(self._recent_chat),
                 "has_live_player": bool(self._latest_player),
+                "has_waypoint": has_waypoint,
                 "reader_open": bool(self._latest_reader_open),
                 "spoken_speaking": bool(self._spoken_speaking),
+                "chat_editbox_open": bool(
+                    self._chat_editbox_open
+                    and (
+                        self._chat_editbox_updated_mono <= 0.0
+                        or (now_mono - self._chat_editbox_updated_mono) <= _CHAT_EDITBOX_MAX_AGE_S
+                    )
+                ),
                 "roleplay": _normalize_roleplay_settings(self._latest_roleplay),
             }
 
@@ -369,6 +500,10 @@ class WowLiveInbox:
             }
         if self._latest_people:
             ctx["peopleTalkedTo"] = [dict(p) for p in self._latest_people[:12]]
+        if self._latest_nearby_rp:
+            ctx["nearbyRoleplayers"] = [dict(p) for p in self._latest_nearby_rp[:12]]
+        if self._latest_self_rp:
+            ctx["selfRp"] = dict(self._latest_self_rp)
         now_m = time.monotonic()
         kills_out: list[dict[str, Any]] = []
         for k in reversed(self._recent_kills):
@@ -392,6 +527,14 @@ class WowLiveInbox:
             self._latest_reader_open = bool(ctx.get("readerOpen"))
         if isinstance(ctx.get("peopleTalkedTo"), list):
             self._latest_people = [dict(p) for p in ctx["peopleTalkedTo"] if isinstance(p, dict) and p.get("name")][:24]
+        if isinstance(ctx.get("nearbyRoleplayers"), list):
+            self._latest_nearby_rp = [
+                dict(p)
+                for p in ctx["nearbyRoleplayers"]
+                if isinstance(p, dict) and (p.get("name") or p.get("rpName") or p.get("shortName") or p.get("fullName"))
+            ][:12]
+        if isinstance(ctx.get("selfRp"), dict):
+            self._latest_self_rp = dict(ctx["selfRp"])
         rp = ctx.get("roleplay")
         if isinstance(rp, dict):
             self._latest_roleplay = dict(rp)
@@ -586,6 +729,17 @@ class WowLiveInbox:
                 self._chat_pushed += 1
             elif kind == "game_event":
                 self._game_events += 1
+                ev_name = str(data.get("event") or "").strip().lower()
+                if ev_name in {"quest_turned_in", "quest_removed", "quest_abandoned"} and self._latest_quests is not None:
+                    qid = _as_quest_id(data.get("questId"))
+                    if qid is not None:
+                        before_len = len(self._latest_quests)
+                        self._latest_quests = [
+                            q for q in self._latest_quests
+                            if not (isinstance(q, dict) and _as_quest_id(q.get("questId")) == qid)
+                        ]
+                        if len(self._latest_quests) != before_len:
+                            self._persist_dirty = True
                 game_event = dict(data)
                 game_event_cb = self._game_event_callback
             elif kind == "panel_select":
@@ -613,6 +767,10 @@ class WowLiveInbox:
                     spoken_cb = self._spoken_state_callback
                 elif new_sp:
                     self._spoken_speaking_since = now_mono
+            elif kind == "editbox_state":
+                is_open = bool(data.get("open"))
+                self._chat_editbox_open = is_open
+                self._chat_editbox_updated_mono = now_mono if is_open else 0.0
             elif kind == "friend_added":
                 friend_added_event = dict(data)
             elif isinstance(data.get("player"), dict):
@@ -758,6 +916,8 @@ class WowLiveInbox:
                 "roleplay": dict(self._latest_roleplay),
                 "reader_open": self._latest_reader_open,
                 "people": [dict(p) for p in self._latest_people[:24]],
+                "nearby_roleplayers": [dict(p) for p in self._latest_nearby_rp[:12]],
+                "self_rp": dict(self._latest_self_rp),
                 "chat_by_channel": {
                     b: [dict(e) for e in buf]
                     for b, buf in self._chat_by_channel.items()
@@ -813,6 +973,24 @@ class WowLiveInbox:
                 self._native_voice_ready = bool(data.get("native_voice_ready"))
             if isinstance(data.get("people"), list):
                 self._latest_people = [dict(p) for p in data["people"] if isinstance(p, dict) and p.get("name")][:24]
+            raw_nearby_rp = (
+                data.get("nearby_roleplayers")
+                if isinstance(data.get("nearby_roleplayers"), list)
+                else data.get("nearbyRoleplayers")
+            )
+            if isinstance(raw_nearby_rp, list):
+                self._latest_nearby_rp = [
+                    dict(p)
+                    for p in raw_nearby_rp
+                    if isinstance(p, dict) and (p.get("name") or p.get("rpName") or p.get("shortName") or p.get("fullName"))
+                ][:12]
+            raw_self_rp = (
+                data.get("self_rp")
+                if isinstance(data.get("self_rp"), dict)
+                else data.get("selfRp")
+            )
+            if isinstance(raw_self_rp, dict):
+                self._latest_self_rp = dict(raw_self_rp)
             restored_entries: list[dict[str, Any]] = []
             by_chan = data.get("chat_by_channel")
             if isinstance(by_chan, dict):

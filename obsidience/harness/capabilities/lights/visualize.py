@@ -95,7 +95,7 @@ def _select(stream_id):
                   if _props(node).get("media.class") == "Stream/Output/Audio"
                   and node.get("info", {}).get("state") == "running"
                   and (identifier == stream_id if stream_id is not None else
-                       _props(node).get("application.name") == "WEBRTC VoiceEngine"
+                       _props(node).get("application.name") in {"WEBRTC VoiceEngine", "Discord"}
                        and _props(node).get("application.process.binary", "").lower() == "discord")]
     if len(candidates) != 1:
         raise ValueError("Select one unique currently playing audio stream from visualizer sources")

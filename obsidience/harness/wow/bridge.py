@@ -24,7 +24,7 @@ _PASTE_LOCK = threading.Lock()
 _LAST_PASTE_AT = 0.0
 _MIN_PASTE_GAP_S = 0.30
 
-_WOW_CLASSES = frozenset({"steam_app_0", "wow.exe", "world of warcraft"})
+_WOW_CLASSES = frozenset({"steam_app_0", "wow.exe", "wowclassic.exe", "world of warcraft"})
 _EVIOCGKEY_BASE = 0x80004518  # _IOC(_IOC_READ, 'E', 0x18, len)
 _KEY_MAX = 0x2FF
 _KEY_BUF_LEN = (_KEY_MAX + 8) // 8
@@ -129,8 +129,8 @@ def graphical_env(*, fresh: bool = False) -> dict[str, str]:
     return env
 
 
-def _hypr_active_window_fast(env: dict[str, str]) -> dict[str, Any]:
-    """Query Hyprland activewindow directly over its UNIX socket (~0.1 ms)."""
+def _hypr_json_fast(env: dict[str, str], command: str) -> Any:
+    """Query Hyprland JSON directly over its UNIX socket (~0.1 ms), falling back to hyprctl."""
     sig = env.get("HYPRLAND_INSTANCE_SIGNATURE") or ""
     xdg = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     if sig:
@@ -139,25 +139,28 @@ def _hypr_active_window_fast(env: dict[str, str]) -> dict[str, Any]:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
                 sock.settimeout(0.35)
                 sock.connect(sock_path)
-                sock.sendall(b"j/activewindow")
+                sock.sendall(f"j/{command}".encode("ascii"))
                 chunks: list[bytes] = []
                 while True:
-                    data = sock.recv(4096)
+                    data = sock.recv(8192)
                     if not data:
                         break
                     chunks.append(data)
                 raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
-                parsed = json.loads(raw) if raw else {}
-                if isinstance(parsed, dict):
-                    return parsed
+                return json.loads(raw) if raw else None
         except Exception:
             pass
     try:
-        raw_active = subprocess.check_output(["hyprctl", "activewindow", "-j"], text=True, env=env, timeout=2).strip()
-        parsed = json.loads(raw_active) if raw_active else {}
-        return parsed if isinstance(parsed, dict) else {}
+        raw_out = subprocess.check_output(["hyprctl", command, "-j"], text=True, env=env, timeout=2).strip()
+        return json.loads(raw_out) if raw_out else None
     except Exception:
-        return {}
+        return None
+
+
+def _hypr_active_window_fast(env: dict[str, str]) -> dict[str, Any]:
+    """Query Hyprland activewindow directly over its UNIX socket (~0.1 ms)."""
+    parsed = _hypr_json_fast(env, "activewindow")
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def is_wow_window(win: Any) -> bool:
@@ -166,7 +169,59 @@ def is_wow_window(win: Any) -> bool:
     cls = str(win.get("class") or "").strip().lower()
     init_cls = str(win.get("initialClass") or "").strip().lower()
     title = str(win.get("title") or "").strip().lower()
-    return cls in _WOW_CLASSES or init_cls in _WOW_CLASSES or "world of warcraft" in title
+    return cls in _WOW_CLASSES or init_cls in _WOW_CLASSES or title == "world of warcraft"
+
+
+def is_wow_visible(
+    env: dict[str, str],
+    *,
+    active: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Return ``(wow_window, prev_active_address)`` only if WoW is visibly mapped on an active monitor workspace."""
+    if active is None:
+        active = _hypr_active_window_fast(env)
+    if is_wow_window(active):
+        return active, None
+
+    prev_addr = str(active.get("address") or "") if isinstance(active, dict) else ""
+    clients = _hypr_json_fast(env, "clients")
+    if not isinstance(clients, list):
+        return None, None
+    wow_win = next(
+        (
+            client for client in clients
+            if isinstance(client, dict)
+            and client.get("mapped") is True
+            and not client.get("hidden")
+            and is_wow_window(client)
+        ),
+        None,
+    )
+    if wow_win is None:
+        return None, None
+
+    ws = wow_win.get("workspace")
+    ws_id = ws.get("id") if isinstance(ws, dict) else None
+    if not isinstance(ws_id, int):
+        return None, None
+
+    monitors = _hypr_json_fast(env, "monitors")
+    if not isinstance(monitors, list):
+        return None, None
+    active_ws_ids: set[int] = set()
+    for mon in monitors:
+        if not isinstance(mon, dict) or mon.get("dpmsStatus") is False:
+            continue
+        aw = mon.get("activeWorkspace")
+        if isinstance(aw, dict) and isinstance(aw.get("id"), int):
+            active_ws_ids.add(aw["id"])
+        sw = mon.get("specialWorkspace")
+        if isinstance(sw, dict) and isinstance(sw.get("id"), int) and sw["id"] != 0:
+            active_ws_ids.add(sw["id"])
+
+    if ws_id in active_ws_ids:
+        return wow_win, (prev_addr or None)
+    return None, None
 
 
 def find_wow_window(env: dict[str, str]) -> tuple[dict[str, Any] | None, str | None]:
@@ -223,24 +278,48 @@ def modifiers_held() -> bool:
     return False
 
 
-def ydotool_socket(env: dict[str, str]) -> str | None:
-    cand = env.get("YDOTOOL_SOCKET")
-    if cand and os.path.exists(cand):
-        return cand
+def _unix_socket_live(path: str) -> bool:
+    """Return True only if ``path`` exists and a daemon is actively accepting connections."""
+    if not path or not os.path.exists(path):
+        return False
+    for sock_type in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        try:
+            with socket.socket(socket.AF_UNIX, sock_type) as probe:
+                probe.settimeout(0.15)
+                probe.connect(path)
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def ydotool_socket(env: dict[str, str], *, fresh: bool = False) -> str | None:
+    global _YDOTOOL_SOCK_CACHE
+    now = time.monotonic()
+    if not fresh and _YDOTOOL_SOCK_CACHE is not None and (now - _YDOTOOL_SOCK_CACHE[1]) < 5.0:
+        cached = _YDOTOOL_SOCK_CACHE[0]
+        if cached is None or os.path.exists(cached):
+            return cached
     xdg = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    candidates: list[str] = []
+    cand = env.get("YDOTOOL_SOCKET")
+    if cand:
+        candidates.append(cand)
     for path in (os.path.join(xdg, ".ydotool_socket"), "/tmp/.ydotool_socket"):
-        if os.path.exists(path):
-            return path
-    return None
+        if path not in candidates:
+            candidates.append(path)
+    found: str | None = None
+    for path in candidates:
+        if _unix_socket_live(path):
+            found = path
+            break
+    _YDOTOOL_SOCK_CACHE = (found, now)
+    return found
 
 
 def active_window_address(env: dict[str, str]) -> str:
-    try:
-        raw = subprocess.check_output(["hyprctl", "activewindow", "-j"], text=True, env=env, timeout=2).strip()
-        data = json.loads(raw) if raw else {}
-        return str(data.get("address") or "") if isinstance(data, dict) else ""
-    except Exception:
-        return ""
+    active = _hypr_active_window_fast(env)
+    return str(active.get("address") or "") if isinstance(active, dict) else ""
 
 
 def send_ydotool_keys(env: dict[str, str], sock: str, *events: str, delay_ms: int = 15) -> None:
@@ -276,6 +355,38 @@ def send_hypr_key(env: dict[str, str], address: str, key: str, state: str | None
         raise RuntimeError(f"Hyprland key dispatch rejected ({key}/{state}): {out[:200]}")
 
 
+def _resolve_wow_target(
+    env: dict[str, str],
+    *,
+    active_only: bool,
+    allow_if_visible: bool,
+) -> tuple[dict[str, Any] | None, str | None]:
+    if active_only:
+        active = _hypr_active_window_fast(env)
+        if is_wow_window(active):
+            return active, None
+        if allow_if_visible:
+            return is_wow_visible(env, active=active)
+        return None, None
+    return find_wow_window(env)
+
+
+def _copy_clipboard_fallback(env: dict[str, str], payload: str, *, key: str, press_enter: bool, reason: str) -> dict[str, Any]:
+    subprocess.run(
+        ["wl-copy", "--", payload],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=2,
+        check=True,
+    )
+    return {
+        "delivery": "clipboard",
+        "reason": reason,
+        "hint": f"Payload copied to clipboard. Press {key} then Ctrl+V" + (" then Enter" if press_enter else "") + " in WoW to apply it.",
+    }
+
+
 def deliver_payload(
     payload: str,
     *,
@@ -283,6 +394,7 @@ def deliver_payload(
     trigger_key: str | None = None,
     press_enter: bool = False,
     active_only: bool = False,
+    allow_if_visible: bool = False,
 ) -> dict[str, Any]:
     """Deliver a tagged Obsidience payload into the running WoW addon's hidden EditBox.
 
@@ -290,31 +402,18 @@ def deliver_payload(
     after Ctrl+V so Blizzard hardware-event-protected APIs (``SendChatMessage``
     for SAY/YELL, ``DoEmote``) execute cleanly inside ``OnEnterPressed``.
     When ``active_only=True``, skips delivery if WoW is not already the focused
-    window so background live trace updates never steal desktop focus.
+    window so background live trace updates never steal desktop focus — unless
+    ``allow_if_visible=True`` and WoW is visibly mapped on an active monitor
+    workspace, in which case focus is briefly switched and restored in ``finally:``.
     """
     key = (trigger_key or str(wow_config().get("waypoint_trigger_key") or "F12")).strip() or "F12"
     env = graphical_env()
-    wow_win, prev_addr = find_wow_window(env) if auto_paste else (None, None)
-
-    if active_only:
-        if not auto_paste or wow_win is None or str(prev_addr or "") != str(wow_win.get("address") or ""):
-            return {"delivery": "skipped_inactive", "reason": "wow_not_focused"}
-
-    if not auto_paste or wow_win is None:
-        subprocess.run(
-            ["wl-copy", "--", payload],
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=2,
-            check=True,
+    if not auto_paste:
+        if active_only:
+            return {"delivery": "skipped_inactive", "reason": "clipboard_only_mode"}
+        return _copy_clipboard_fallback(
+            env, payload, key=key, press_enter=press_enter, reason="clipboard_only_mode",
         )
-        reason = "clipboard_only_mode" if not auto_paste else "wow_not_running"
-        return {
-            "delivery": "clipboard",
-            "reason": reason,
-            "hint": f"Payload copied to clipboard. Press {key} then Ctrl+V" + (" then Enter" if press_enter else "") + " in WoW to apply it.",
-        }
 
     global _LAST_PASTE_AT
     with _PASTE_LOCK:
@@ -323,15 +422,34 @@ def deliver_payload(
         gap = _MIN_PASTE_GAP_S - (time.monotonic() - _LAST_PASTE_AT)
         if gap > 0:
             time.sleep(gap)
+        wow_win, _ = _resolve_wow_target(
+            env,
+            active_only=active_only,
+            allow_if_visible=allow_if_visible,
+        )
+        if wow_win is None:
+            if active_only:
+                return {"delivery": "skipped_inactive", "reason": "wow_not_focused"}
+            return _copy_clipboard_fallback(
+                env, payload, key=key, press_enter=press_enter, reason="wow_not_running",
+            )
+        from .live_inbox import LIVE_INBOX
+        if LIVE_INBOX.chat_editbox_open():
+            return {
+                "ok": False,
+                "delivery": "skipped_editbox_open",
+                "reason": "wow_chat_editbox_open",
+            }
         result = _deliver_in_game_paste(
             payload,
             env=env,
-            wow_win=wow_win,
-            prev_addr=prev_addr,
             key=key,
             press_enter=press_enter,
+            active_only=active_only,
+            allow_if_visible=allow_if_visible,
         )
-        _LAST_PASTE_AT = time.monotonic()
+        if result.get("delivery") == "in_game_paste":
+            _LAST_PASTE_AT = time.monotonic()
         return result
 
 
@@ -339,14 +457,40 @@ def _deliver_in_game_paste(
     payload: str,
     *,
     env: dict[str, str],
-    wow_win: dict[str, Any],
-    prev_addr: str | None,
     key: str,
     press_enter: bool,
+    active_only: bool,
+    allow_if_visible: bool,
 ) -> dict[str, Any]:
     deadline = time.monotonic() + 0.50
     while modifiers_held() and time.monotonic() < deadline:
         time.sleep(0.015)
+    if modifiers_held():
+        return {
+            "ok": False,
+            "delivery": "skipped_modifiers_held",
+            "reason": "modifiers_held",
+        }
+
+    wow_win, prev_addr = _resolve_wow_target(
+        env,
+        active_only=active_only,
+        allow_if_visible=allow_if_visible,
+    )
+    if wow_win is None:
+        if active_only:
+            return {"delivery": "skipped_inactive", "reason": "wow_not_focused"}
+        return _copy_clipboard_fallback(
+            env, payload, key=key, press_enter=press_enter, reason="wow_not_running",
+        )
+
+    from .live_inbox import LIVE_INBOX
+    if LIVE_INBOX.chat_editbox_open():
+        return {
+            "ok": False,
+            "delivery": "skipped_editbox_open",
+            "reason": "wow_chat_editbox_open",
+        }
 
     prev_clip = subprocess.run(["wl-paste", "-n"], env=env, capture_output=True, timeout=2)
     subprocess.run(
@@ -357,6 +501,7 @@ def _deliver_in_game_paste(
         timeout=2,
         check=True,
     )
+    wrote_clip = True
 
     addr = str(wow_win["address"])
     switched_focus = False
@@ -377,6 +522,15 @@ def _deliver_in_game_paste(
             key_delay = 6 if (not press_enter and not switched_focus) else 15
             send_ydotool_keys(env, ysock, f"{trig_code}:1", f"{trig_code}:0", delay_ms=key_delay)
             time.sleep(0.025 if (not press_enter and not switched_focus) else 0.045)
+            if active_window_address(env) != addr:
+                return {
+                    "ok": False,
+                    "delivery": "skipped_focus_lost",
+                    "reason": "wow_focus_lost_before_paste",
+                    "input_backend": input_backend,
+                    "window_address": addr,
+                    "restored_focus": switched_focus,
+                }
             send_ydotool_keys(
                 env, ysock,
                 f"{_KEY_LEFTCTRL}:1", f"{_KEY_V}:1", f"{_KEY_V}:0", f"{_KEY_LEFTCTRL}:0",
@@ -384,6 +538,15 @@ def _deliver_in_game_paste(
             )
             if press_enter:
                 time.sleep(0.045)
+                if active_window_address(env) != addr:
+                    return {
+                        "ok": False,
+                        "delivery": "skipped_focus_lost",
+                        "reason": "wow_focus_lost_before_enter",
+                        "input_backend": input_backend,
+                        "window_address": addr,
+                        "restored_focus": switched_focus,
+                    }
                 send_ydotool_keys(env, ysock, f"{_KEY_ENTER}:1", f"{_KEY_ENTER}:0", delay_ms=15)
         else:
             send_hypr_key(env, addr, key, "down")
@@ -408,26 +571,29 @@ def _deliver_in_game_paste(
                 focus_window(env, prev_addr)
             except Exception:
                 pass
-        try:
-            if prev_clip.returncode == 0 and prev_clip.stdout:
-                subprocess.run(
-                    ["wl-copy"],
-                    input=prev_clip.stdout,
-                    env=env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=2,
-                )
-            else:
-                subprocess.run(
-                    ["wl-copy", "--clear"],
-                    env=env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=2,
-                )
-        except Exception:
-            pass
+        if wrote_clip:
+            try:
+                cur_clip = subprocess.run(["wl-paste", "-n"], env=env, capture_output=True, timeout=2)
+                if cur_clip.returncode == 0 and cur_clip.stdout == payload.encode("utf-8"):
+                    if prev_clip.returncode == 0 and prev_clip.stdout:
+                        subprocess.run(
+                            ["wl-copy"],
+                            input=prev_clip.stdout,
+                            env=env,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=2,
+                        )
+                    else:
+                        subprocess.run(
+                            ["wl-copy", "--clear"],
+                            env=env,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=2,
+                        )
+            except Exception:
+                pass
 
     return {
         "delivery": "in_game_paste",
@@ -440,12 +606,18 @@ def _deliver_in_game_paste(
     }
 
 
-def trigger_wow_keybind(chord: str, *, active_only: bool = False) -> dict[str, Any]:
+def trigger_wow_keybind(
+    chord: str,
+    *,
+    active_only: bool = False,
+    allow_if_visible: bool = False,
+) -> dict[str, Any]:
     """Send a single direct keybind chord (e.g. ``ALT-SHIFT-F1``) to WoW.
 
     Zero clipboard access and zero hidden EditBox paste — used by Squancher's
     instant voice reflex emote lane and reticle voice-state beacon.
-    When ``active_only=True``, never steals focus from another foreground window.
+    When ``active_only=True``, skips unfocused delivery unless ``allow_if_visible=True``
+    and WoW is visibly mapped on an active monitor workspace (brief focus + restore).
     """
     parts = [p.strip().upper() for p in (chord or "").split("-") if p.strip()]
     if not parts:
@@ -466,11 +638,18 @@ def trigger_wow_keybind(chord: str, *, active_only: bool = False) -> dict[str, A
             mod_codes.append(code)
 
     env = graphical_env()
+    wow_was_focused = False
     if active_only:
         active = _hypr_active_window_fast(env)
-        if not is_wow_window(active):
+        if is_wow_window(active):
+            wow_win, prev_addr = active, None
+            wow_was_focused = True
+        elif allow_if_visible:
+            wow_win, prev_addr = is_wow_visible(env, active=active)
+            if wow_win is None:
+                return {"ok": False, "reason": "wow_not_focused"}
+        else:
             return {"ok": False, "reason": "wow_not_focused"}
-        wow_win, prev_addr = active, None
     else:
         wow_win, prev_addr = find_wow_window(env)
         if wow_win is None:
@@ -482,7 +661,7 @@ def trigger_wow_keybind(chord: str, *, active_only: bool = False) -> dict[str, A
     # Share _PASTE_LOCK with deliver_payload so CTRL-SHIFT-F8..F11 voice-state
     # chords never collide mid-keystroke with F12 + Ctrl+V OBSCMD~ACTIVITY pastes.
     with _PASTE_LOCK:
-        wait_s = 0.12 if active_only else 0.35
+        wait_s = 0.12 if wow_was_focused else 0.35
         deadline = time.monotonic() + wait_s
         while modifiers_held() and time.monotonic() < deadline:
             time.sleep(0.008)
@@ -495,7 +674,7 @@ def trigger_wow_keybind(chord: str, *, active_only: bool = False) -> dict[str, A
                 time.sleep(0.060)
 
             ysock = ydotool_socket(env)
-            already_active = active_only or (active_window_address(env) == addr)
+            already_active = wow_was_focused or (active_window_address(env) == addr)
             if ysock and not mods_still_held and already_active:
                 input_backend = "ydotool"
                 events = (
@@ -503,10 +682,33 @@ def trigger_wow_keybind(chord: str, *, active_only: bool = False) -> dict[str, A
                     + [f"{key_code}:1", f"{key_code}:0"]
                     + [f"{c}:0" for c in reversed(mod_codes)]
                 )
-                send_ydotool_keys(env, ysock, *events, delay_ms=2 if active_only else 10)
+                send_ydotool_keys(env, ysock, *events, delay_ms=2 if wow_was_focused else 10)
             else:
-                hypr_mods = " ".join(mod_names)
-                send_hypr_key(env, addr, base_key, mods=hypr_mods)
+                hypr_mod_keys = {"CTRL": "Control_L", "SHIFT": "Shift_L", "ALT": "Alt_L"}
+                pressed_mods: list[tuple[str, str]] = []
+                try:
+                    held_names: list[str] = []
+                    for m in mod_names:
+                        sym = hypr_mod_keys[m]
+                        if m not in held_names:
+                            held_names.append(m)
+                            send_hypr_key(env, addr, sym, "down", mods=" ".join(held_names))
+                            pressed_mods.append((m, sym))
+                            time.sleep(0.015)
+                    hypr_mods = " ".join(held_names)
+                    send_hypr_key(env, addr, base_key, mods=hypr_mods)
+                    time.sleep(0.015)
+                finally:
+                    remaining = [m for m, _ in pressed_mods]
+                    for m, sym in reversed(pressed_mods):
+                        if remaining and remaining[-1] == m:
+                            remaining.pop()
+                        try:
+                            send_hypr_key(env, addr, sym, "up", mods=" ".join(remaining))
+                        except Exception:
+                            pass
+                        if remaining:
+                            time.sleep(0.010)
         finally:
             if switched_focus and prev_addr:
                 try:
@@ -529,6 +731,7 @@ def notify_companion_voice_state(
     state: str,
     *,
     active_only: bool = True,
+    allow_if_visible: bool = False,
     force: bool = False,
 ) -> dict[str, Any]:
     """Update SquanchOn's center yellow reticle wayfinder voice glow cleanly."""
@@ -540,7 +743,11 @@ def notify_companion_voice_state(
     last_state, last_at = _LAST_COMPANION_VOICE
     if not force and norm == last_state and (now - last_at) < 0.8:
         return {"ok": True, "deduped": True, "state": norm}
-    res = trigger_wow_keybind(COMPANION_VOICE_KEYBINDS[norm], active_only=active_only)
+    res = trigger_wow_keybind(
+        COMPANION_VOICE_KEYBINDS[norm],
+        active_only=active_only,
+        allow_if_visible=allow_if_visible,
+    )
     if res.get("ok"):
         _LAST_COMPANION_VOICE = (norm, now)
     res["state"] = norm

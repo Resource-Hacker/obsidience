@@ -169,7 +169,7 @@ async def execute(args: dict, context: dict) -> str:
         delivery = await asyncio.to_thread(deliver_payload, "OBSWAY~CLEAR~END", auto_paste=auto_paste, trigger_key=trigger_key)
         return json.dumps({"ok": True, "action": "clear", "payload": "OBSWAY~CLEAR~END", **delivery}, ensure_ascii=False)
 
-    ui_map_id = args.get("ui_map_id")
+    ui_map_id = args.get("ui_map_id") if args.get("ui_map_id") is not None else args.get("uiMapId")
     zone = str(args.get("zone") or "").strip()
     x = args.get("x")
     y = args.get("y")
@@ -177,21 +177,26 @@ async def execute(args: dict, context: dict) -> str:
     query = str(args.get("query") or "").strip()
     resolved_meta: dict[str, Any] = {}
 
-    if (x is None or y is None or (ui_map_id is None and not zone)) and query:
+    if query:
         hit = await _resolve_from_mcp(query, zone)
-        if hit is None:
+        if hit is not None:
+            if hit.get("ui_map_id"):
+                ui_map_id = hit["ui_map_id"]
+            hit_zone = str(hit.get("zone") or "").strip()
+            if hit_zone:
+                zone = hit_zone
+            if hit.get("x") is not None and hit.get("y") is not None:
+                x = hit["x"]
+                y = hit["y"]
+            if not label:
+                sub = f" ({hit['subname']})" if hit.get("subname") else ""
+                label = f"{hit['name']}{sub}"
+            resolved_meta = {k: v for k, v in hit.items() if k in {"npc_id", "wowhead_url"} and v}
+        elif x is None or y is None or (ui_map_id is None and not zone):
             return json.dumps({
                 "ok": False,
                 "error": f"Could not resolve coordinates for {query!r} from wowhead MCP. Provide explicit zone/ui_map_id and x, y coordinates.",
             }, ensure_ascii=False)
-        ui_map_id = ui_map_id or hit.get("ui_map_id")
-        zone = zone or str(hit.get("zone") or "")
-        x = hit["x"] if x is None else x
-        y = hit["y"] if y is None else y
-        if not label:
-            sub = f" ({hit['subname']})" if hit.get("subname") else ""
-            label = f"{hit['name']}{sub}"
-        resolved_meta = {k: v for k, v in hit.items() if k in {"npc_id", "wowhead_url"} and v}
 
     if x is None or y is None:
         return json.dumps({"ok": False, "error": "x and y coordinates (or query) are required"}, ensure_ascii=False)
@@ -204,10 +209,20 @@ async def execute(args: dict, context: dict) -> str:
     if not (0.0 <= fx <= 100.0 and 0.0 <= fy <= 100.0):
         return json.dumps({"ok": False, "error": f"Coordinates out of range 0..100: ({fx}, {fy})"}, ensure_ascii=False)
 
-    if ui_map_id is None and zone:
-        ui_map_id, zone = _resolve_zone_name(zone)
-    elif isinstance(ui_map_id, str) and ui_map_id.isdigit():
+    if isinstance(ui_map_id, bool):
+        ui_map_id = None
+    elif isinstance(ui_map_id, str) and ui_map_id.strip().isdigit():
+        ui_map_id = int(ui_map_id.strip())
+    elif isinstance(ui_map_id, float) and ui_map_id.is_integer():
         ui_map_id = int(ui_map_id)
+    elif not isinstance(ui_map_id, int):
+        ui_map_id = None
+
+    if zone:
+        zone_map_id, resolved_zone = _resolve_zone_name(zone)
+        if zone_map_id is not None and ui_map_id != zone_map_id:
+            ui_map_id = zone_map_id
+        zone = resolved_zone or zone
 
     clean_label = label.replace("~", "-").replace("|", "-").replace("\n", " ").replace("\r", " ").strip()[:80]
     if isinstance(ui_map_id, int) and ui_map_id > 0:

@@ -11,6 +11,7 @@ Delivery path:
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 import re
@@ -23,13 +24,29 @@ from .waypoint import _resolve_from_mcp, _resolve_zone_name
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _CODE_FRAGMENT_RE = re.compile(
-    r"(?:\}\s*,?\s*\{|\{\s*['\"]?(?:zone|detail|summary|label|query|waypoint|options)['\"]?\s*:|"
+    r"(?:<\|[^|>]{0,40}\|?>|"
+    r"</?[a-zA-Z][a-zA-Z0-9_-]{0,20}(?:\s+[^>]*)?>|"
+    r"\}\s*,?\s*\{|\{\s*['\"]?(?:zone|detail|summary|label|query|waypoint|options|kind|prompt|tag|chat|ui_map_id|uiMapId|item_id|itemId)['\"]?\s*:|"
     r"\}\s*\]\s*,?\s*(?:summary|detail|options)\s*:|"
-    r"(?:^|[\s,{}\[\]])(?:detail|summary|waypoint|options)\s*:\s*['\"]?|"
+    r"(?:^|[\s,{}\[\]<>/])(?:detail|summary|waypoint|options|query|zone|kind|label|prompt|tag|chat|ui_map_id|uiMapId|item_id|itemId)\s*:\s*['\"]?|"
     r"[{}]{2,}|\]\s*,)",
     re.I,
 )
+_LABEL_ACTION_LEAD_RE = re.compile(
+    r"^(?:go\s+see|go\s+to|head\s+(?:back\s+)?to|talk\s+to|speak\s+(?:to|with)|see|visit|turn\s+in|find|fly\s+to|return\s+to|hit|dive\s+into|check\s+out)\s+",
+    re.I,
+)
 _ZONE_IN_STR_RE = re.compile(r"zone['\"]?\s*[:=]\s*['\"]([A-Za-z0-9 ':\-]{2,64})['\"]", re.I)
+_X_IN_STR_RE = re.compile(r"(?:^|[\s,{])['\"]?x['\"]?\s*[:=]\s*['\"]?(-?\d+(?:\.\d+)?)['\"]?", re.I)
+_Y_IN_STR_RE = re.compile(r"(?:^|[\s,{])['\"]?y['\"]?\s*[:=]\s*['\"]?(-?\d+(?:\.\d+)?)['\"]?", re.I)
+_MAP_ID_KEYS = ("ui_map_id", "uiMapId", "uiMapID", "mapId", "mapID", "map_id")
+_MAP_ID_IN_STR_RE = re.compile(
+    r"(?:^|[\s,{])['\"]?(?:ui_map_id|uiMapId|uiMapID|mapId|mapID|map_id)['\"]?\s*[:=]\s*['\"]?(\d+)['\"]?",
+    re.I,
+)
+_COORDS_PAIR_IN_STR_RE = re.compile(
+    r"(?:^|[\s,(])(\d{1,3}(?:\.\d+)?)\s*[,\s]\s*(\d{1,3}(?:\.\d+)?)\s*\)?\s*$"
+)
 _ALLOWED_CHAT_CHANNELS = frozenset({"SAY", "YELL", "EMOTE", "PARTY", "RAID", "GUILD", "WHISPER"})
 _MAX_PANEL_JSON_CHARS = 7500
 
@@ -42,32 +59,115 @@ def _clean_text(raw: Any, max_len: int) -> str:
 
 
 def _sanitize_display_text(raw: Any, max_len: int) -> str:
-    """Clean display text and strip accidental JSON/code fragments from model args."""
-    text = _clean_text(raw, max_len * 2)
+    """Clean display text and strip accidental JSON/HTML/delimiter fragments from model args."""
+    text = str(raw or "")
+    # Match <|"|> token spills before _clean_text replaces "|" with "/".
+    m = _CODE_FRAGMENT_RE.search(text)
+    if m:
+        text = text[:m.start()]
+    text = _clean_text(text, max_len * 2)
     if not text:
         return ""
-    # Truncate at any accidental JSON/code spill (e.g. "}},{detail:" or "}}],summary:")
     m = _CODE_FRAGMENT_RE.search(text)
     if m:
         text = text[:m.start()].strip()
-    text = text.strip(" \t\r\n{}[]\"',;")
+    text = text.strip(" \t\r\n{}[]<>\"',;:")
     # If fewer than 2 alphanumeric chars remain, treat as pure garbage and discard
     if len(re.findall(r"[A-Za-z0-9]", text)) < 2:
         return ""
     return text[:max_len]
 
 
+def _fallback_query_from_label(label: str) -> str:
+    """Recover an NPC/place query from a clean option label when a delimiter slip dropped `query`."""
+    cleaned = _LABEL_ACTION_LEAD_RE.sub("", label or "").strip(" \t\r\n.,!?:;")
+    if len(re.findall(r"[A-Za-z0-9]", cleaned)) >= 2:
+        return cleaned[:200]
+    return ""
+
+
+def _parse_ui_map_id(raw_id: Any) -> int | None:
+    if isinstance(raw_id, bool):
+        return None
+    if isinstance(raw_id, int):
+        return raw_id if raw_id > 0 else None
+    if isinstance(raw_id, str) and raw_id.strip().isdigit():
+        val = int(raw_id.strip())
+        return val if val > 0 else None
+    if isinstance(raw_id, float) and raw_id.is_integer():
+        val = int(raw_id)
+        return val if val > 0 else None
+    return None
+
+
+def _extract_map_id(data: dict[str, Any]) -> int | None:
+    for key in _MAP_ID_KEYS:
+        val = _parse_ui_map_id(data.get(key))
+        if val is not None:
+            return val
+    return None
+
+
+def _parse_coords(raw_x: Any, raw_y: Any) -> tuple[float, float] | None:
+    if raw_x is None or raw_y is None or isinstance(raw_x, bool) or isinstance(raw_y, bool):
+        return None
+    try:
+        fx, fy = float(raw_x), float(raw_y)
+    except (TypeError, ValueError):
+        return None
+    if 0.0 < fx <= 1.0 and 0.0 < fy <= 1.0:
+        fx, fy = fx * 100.0, fy * 100.0
+    if not (0.0 <= fx <= 100.0 and 0.0 <= fy <= 100.0):
+        return None
+    return fx, fy
+
+
 def _coerce_waypoint_dict(raw_opt: dict[str, Any]) -> dict[str, Any] | None:
-    """Accept nested waypoint dict, malformed stringified dict, or flat zone/x/y/ui_map_id fields."""
+    """Accept nested waypoint dict, malformed stringified dict, or flat zone/x/y/map-id fields."""
     raw_wp = raw_opt.get("waypoint")
     wp: dict[str, Any] = {}
     if isinstance(raw_wp, dict):
         wp.update(raw_wp)
     elif isinstance(raw_wp, str) and raw_wp.strip():
-        zm = _ZONE_IN_STR_RE.search(raw_wp)
-        if zm:
-            wp["zone"] = _sanitize_display_text(zm.group(1), 64)
-    for key in ("ui_map_id", "uiMapId", "zone", "x", "y"):
+        text = raw_wp.strip()
+        parsed: Any = None
+        if text.startswith("{") and text.endswith("}"):
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                try:
+                    parsed = ast.literal_eval(text)
+                except (ValueError, SyntaxError):
+                    parsed = None
+        if isinstance(parsed, dict):
+            wp.update(parsed)
+        else:
+            zm = _ZONE_IN_STR_RE.search(text)
+            if zm:
+                wp["zone"] = _sanitize_display_text(zm.group(1), 64)
+            xm = _X_IN_STR_RE.search(text)
+            if xm:
+                wp["x"] = float(xm.group(1))
+            ym = _Y_IN_STR_RE.search(text)
+            if ym:
+                wp["y"] = float(ym.group(1))
+            mm = _MAP_ID_IN_STR_RE.search(text)
+            if mm:
+                wp["ui_map_id"] = int(mm.group(1))
+            if "x" not in wp and "y" not in wp:
+                cm = _COORDS_PAIR_IN_STR_RE.search(text)
+                if cm:
+                    wp["x"] = float(cm.group(1))
+                    wp["y"] = float(cm.group(2))
+                    if "zone" not in wp:
+                        prefix = text[:cm.start()].strip()
+                        if prefix and not any(ch in prefix for ch in ("{", "}", "=", ":")):
+                            cleaned_zone = _sanitize_display_text(re.sub(r"^/way\s+", "", prefix, flags=re.I), 64)
+                            if cleaned_zone:
+                                wp["zone"] = cleaned_zone
+    for key in (*_MAP_ID_KEYS, "zone", "x", "y"):
+        if key in _MAP_ID_KEYS and _extract_map_id(wp) is not None:
+            continue
         if key in raw_opt and raw_opt.get(key) is not None and key not in wp:
             wp[key] = raw_opt.get(key)
     if "zone" in wp:
@@ -113,44 +213,49 @@ async def _resolve_zone_ui_map(zone: str) -> tuple[int | None, str]:
 async def _normalize_waypoint(
     raw_wp: dict[str, Any] | None,
     *,
-    opt_query: str,
-    fallback_label: str,
+    opt_query: str = "",
+    fallback_label: str = "",
 ) -> dict[str, Any] | None:
     wp_src = dict(raw_wp or {})
-    ui_map_id = wp_src.get("ui_map_id") if wp_src.get("ui_map_id") is not None else wp_src.get("uiMapId")
+    ui_map_id = _extract_map_id(wp_src)
     zone = _clean_text(wp_src.get("zone"), 120)
-    x = wp_src.get("x")
-    y = wp_src.get("y")
+    coords = _parse_coords(wp_src.get("x"), wp_src.get("y"))
     wp_label = _clean_text(wp_src.get("label"), 80)
     wp_query = _clean_text(wp_src.get("query") or opt_query, 200)
 
-    if (x is None or y is None or (ui_map_id is None and not zone)) and wp_query:
+    if zone:
+        if ui_map_id is None:
+            zone_map_id, resolved_zone = await _resolve_zone_ui_map(zone)
+            if zone_map_id is not None:
+                ui_map_id = zone_map_id
+        else:
+            _, resolved_zone = _resolve_zone_name(zone)
+        zone = _clean_text(resolved_zone or zone, 120)
+
+    if wp_query and (coords is None or ui_map_id is None):
         hit = await _resolve_from_mcp(wp_query, zone)
         if hit is not None:
-            ui_map_id = ui_map_id or hit.get("ui_map_id")
-            zone = zone or _clean_text(hit.get("zone"), 120)
-            x = hit["x"] if x is None else x
-            y = hit["y"] if y is None else y
+            if ui_map_id is None:
+                ui_map_id = _parse_ui_map_id(hit.get("ui_map_id"))
+            if not zone:
+                hit_zone = _clean_text(hit.get("zone"), 120)
+                if hit_zone:
+                    zone = hit_zone
+            if coords is None:
+                coords = _parse_coords(hit.get("x"), hit.get("y"))
             if not wp_label:
                 sub = f" ({hit['subname']})" if hit.get("subname") else ""
                 wp_label = _clean_text(f"{hit['name']}{sub}", 80)
 
-    if x is None or y is None:
+    if coords is None:
         return None
-    try:
-        fx, fy = float(x), float(y)
-    except (TypeError, ValueError):
-        return None
-    if 0.0 < fx <= 1.0 and 0.0 < fy <= 1.0:
-        fx, fy = fx * 100.0, fy * 100.0
-    if not (0.0 <= fx <= 100.0 and 0.0 <= fy <= 100.0):
-        return None
+    fx, fy = coords
 
-    if isinstance(ui_map_id, str) and ui_map_id.isdigit():
-        ui_map_id = int(ui_map_id)
-    if ui_map_id is None and zone:
-        ui_map_id, resolved_zone = await _resolve_zone_ui_map(zone)
-        zone = _clean_text(resolved_zone, 120)
+    if zone and ui_map_id is None:
+        zone_map_id, resolved_zone = await _resolve_zone_ui_map(zone)
+        if zone_map_id is not None:
+            ui_map_id = zone_map_id
+        zone = _clean_text(resolved_zone or zone, 120)
 
     has_map = isinstance(ui_map_id, int) and ui_map_id > 0
     if not has_map and not zone:
@@ -251,7 +356,14 @@ async def execute(args: dict, context: dict) -> str:
 
         wp_out: dict[str, Any] | None = None
         if kind == "waypoint" or raw_wp is not None or opt_query:
-            wp_out = await _normalize_waypoint(raw_wp, opt_query=opt_query, fallback_label=label)
+            effective_query = opt_query
+            if kind == "waypoint" and not effective_query and (
+                raw_wp is None
+                or _parse_coords(raw_wp.get("x"), raw_wp.get("y")) is None
+                or (_extract_map_id(raw_wp) is None and not _clean_text(raw_wp.get("zone"), 120))
+            ):
+                effective_query = _fallback_query_from_label(label)
+            wp_out = await _normalize_waypoint(raw_wp, opt_query=effective_query, fallback_label=label)
             if kind == "waypoint" and wp_out is None:
                 warnings.append(f"Option {label!r}: waypoint coordinates could not be resolved; downgraded to prompt.")
                 kind = "prompt"

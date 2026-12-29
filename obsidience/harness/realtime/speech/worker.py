@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import atexit
 import contextlib
 import copy
 import json
 import os
+import queue
 import re
+import socket
+import subprocess
 import sys
 import threading
 import time
@@ -85,6 +89,9 @@ from pipecat.transports.local.audio import (
     LocalAudioTransportParams,
 )
 from pocket_tts import TTSModel
+from pocket_tts.default_parameters import MAX_TOKEN_PER_CHUNK
+from pocket_tts.models.text_chunking import prepare_text_prompt, split_into_best_sentences
+from ..devices import voice_state_path
 from .cues import CueAudioFrame, CueMarker, ReplyFinished, load_assets, CHUNK_BYTES, OPENING_CUES
 
 SAMPLE_RATE = 16_000
@@ -154,15 +161,42 @@ _DANGLING_END = re.compile(
 SHORT_REPLIES = frozenset({
     "yes", "no", "yeah", "yep", "nope", "okay", "ok", "sure", "stop", "thanks",
     "thank you", "never mind", "nevermind", "cancel", "correct", "right",
+    "one", "two", "three", "four",
+    "first", "second", "third", "fourth",
+    "first one", "second one", "third one", "fourth one",
+    "option one", "option two", "option three", "option four",
+    "number one", "number two", "number three", "number four",
+    "let's go", "lets go", "not now", "dismiss", "close",
 })
 WAKE_COMMAND_WAIT_SECS = 8
+SQUANCHER_FOLLOW_UP_SECS = 18.0
+EXTERNAL_FOLLOW_UP_ONSET_GRACE_SECS = 0.85
+PLAYBACK_ECHO_TAIL_SECS = 1.5
+
+
+def _echo_words(text: str) -> tuple[str, ...]:
+    return tuple(re.findall(r"\w+", text.casefold().replace("’", "'").replace("'", "")))
+
+
+def _echo_prefix(words: tuple[str, ...], reference: tuple[str, ...]) -> bool:
+    size = len(words)
+    return bool(size) and any(
+        words[:-1] == reference[start:start + size - 1]
+        and reference[start + size - 1].startswith(words[-1])
+        for start in range(len(reference) - size + 1)
+    )
+
+
 SEMANTIC_TEXT_MAX_CHARS = 2_000
+WAKE_WINDOW_MAX_SECS = 45.0
+SEMANTIC_MAX_SEGMENTS = 6
 # A bare wake name starts a segment or follows a recognized-word pause,
 # optionally after hey/ok/okay. Explicit "hey <name>" also addresses mid-segment.
 WAKE_PAUSE_SECS = 0.4
 # A name ending the recognized text may still become "computer's"; the next
 # ASR delta normally arrives within one or two 80-160 ms steps.
 WAKE_CONFIRM_SECS = 0.35
+SQUANCHER_WAKE_CONFIRM_SECS = 0.16
 # A CPU keyword spotter (wakeword.py) hears the name ~0.2 s after it ends, well
 # before ASR text. At a segment start it chirps and interrupts at once; ASR text
 # still opens the command window, or the segment's end drops the spot quietly.
@@ -171,6 +205,8 @@ WAKE_SPOTTER_MODEL = "/var/lib/ai/models/obsidience-realtime/wake-word/computer.
 # Latest spot after the segment's VAD onset: "hey computer", spoken slowly.
 WAKE_SPOT_ONSET_SECS = 1.6
 WAKE_STRIP = " ,.!?:;—-'’\t\n"
+WAKE_QUOTES = ("'", "’", '"', "‘", "“", "”", "«", "»")
+_DESKTOP_WAKE_LEAD = re.compile(r"[\W_]*(?:(?:hey|hay|ok|okay)\b[\W_]*)?", re.IGNORECASE)
 # Up to two leading fillers or short recognizer scraps can precede an address.
 _WAKE_LEAD = re.compile(r"[\W_]*(?:(?:uh|um|er|oh|so|yeah|yo|well|hmm|hm|and|but|[A-Za-z]{1,2})\b[\W_]*){0,2}"
                         r"(?:(?:hey|hay|ok|okay)\b[\W_]*)?", re.IGNORECASE)
@@ -178,9 +214,30 @@ _WAKE_LEAD = re.compile(r"[\W_]*(?:(?:uh|um|er|oh|so|yeah|yo|well|hmm|hm|and|but
 _WAKE_EXPLICIT_LEAD = re.compile(r"(?<!\w)(?:hey|hay)\b[\W_]*$", re.IGNORECASE)
 # Short acknowledgements that must not interrupt a playing Realtime reply.
 BACKCHANNEL_PHRASES = ("okay", "uh-huh", "mm-hmm", "yeah", "right")
+STOP_CONTROLS = frozenset({
+    "stop", "no stop", "please stop", "stop please", "no please stop",
+    "stop talking", "stop speaking", "stop responding", "stop it",
+    "quiet", "be quiet", "shut up", "enough", "that's enough",
+    "cancel", "never mind", "nevermind",
+})
+_DIRECTED_REQUEST = re.compile(
+    r"^(?:(?:are|do|did|have|can|could|would|will) you "
+    r"|(?:can|could|should|may) (?:i|we) "
+    r"|(?:what|which) (?:\w+ ){1,2}(?:is|are|was|were|do|does|did|should|can|would) "
+    r"|(?:what|where|when|why|who|how) (?:is|are|was|were|do|does|did|can|could|should|"
+    r"would|will|much|many|long|time|date|day|old|far) "
+    r"|(?:what's|where's|when's|who's|how's) "
+    r"|(?:is|are|was|were) (?:that|this|it|there) "
+    r"|(?:please )?(?:say|show|tell|explain|repeat|open|close|start|stop|pause|resume|"
+    r"mute|unmute|turn|set|change|switch|use|find|search|look|check|play|skip|go|take|"
+    r"give|make|move|read|summarize|cancel|continue|wait) |(?:no )?i meant "
+    r"|actually (?:use|show|set|change|switch|open|close|stop|make) )\w+"
+    r"|^(?:that is wrong|that's wrong)\b"
+)
 # Speech PCM needs level correction independently of the selected device volume.
 # A fixed gain preserves pauses and syllable dynamics across streaming chunks.
 TTS_GAIN = 10.0 ** (9.0 / 20.0)
+HAL_TTS_GAIN = 10.0 ** (6.0 / 20.0)
 TTS_PEAK_KNEE = 0.85
 TTS_PEAK_CEILING = 0.95
 
@@ -308,20 +365,23 @@ _WAKE_COPULA_LEAD = re.compile(r"\b(?:is|was|isn't|wasn't|that's|it's|thats|its)
 
 
 def classify_wake(text: str, address: int | None, scanned: int, pattern: re.Pattern,
-                  *, final: bool = False) -> tuple[str, int, int, list[str]]:
+                  *, final: bool = False, segment_start_only: bool = False) -> tuple[str, int, int, list[str]]:
     """Classify explicit wake addresses while rejecting mentions and possessives."""
+    lead = _DESKTOP_WAKE_LEAD if segment_start_only else _WAKE_LEAD
     rejected: list[str] = []
     for match in pattern.finditer(text, scanned):
         after = text[match.end():]
-        addressed = (_WAKE_EXPLICIT_LEAD.search(text, 0, match.start()) is not None
-                     or (address is not None and match.start() >= address
-                         and _WAKE_LEAD.fullmatch(text, address, match.start()) is not None))
-        if not final and after in ("", "'", "’"):
+        greeting = _WAKE_EXPLICIT_LEAD.search(text, 0, match.start()) is not None
+        addressed = (greeting or (address is not None and match.start() >= address
+                                  and (not segment_start_only or address == 0)
+                                  and lead.fullmatch(text, address, match.start()) is not None))
+        if not final and after in ("", "'", "’") and (addressed or not segment_start_only):
             return "pending", match.end(), scanned, rejected
         if after[:1] in ("'", "’") and after[1:2].isalnum():
             rejected.append("possessive")
-        elif (_WAKE_MENTION_FOLLOW.match(after) is not None
-              or _WAKE_COPULA_LEAD.search(text, 0, match.start()) is not None):
+        elif (not (segment_start_only and greeting)
+              and (_WAKE_MENTION_FOLLOW.match(after) is not None
+                   or _WAKE_COPULA_LEAD.search(text, 0, match.start()) is not None)):
             rejected.append("mention")
         elif addressed:
             return "accept", match.end(), match.end(), rejected
@@ -333,24 +393,23 @@ def classify_wake(text: str, address: int | None, scanned: int, pattern: re.Patt
 
 def wake_patterns(wake_word: str, wake_aliases=(), wake_anchor: bool = False,
                   wake_explicit_aliases=()) -> tuple[re.Pattern, re.Pattern]:
-    """The (name, explicit-address) patterns for one wake identity.
-
-    The explicit pattern adds the explicit-address-only spellings; without any
-    it is the name pattern itself.
-    """
-    # A multi-word address may arrive joined or punctuated ("Name, Word", "Nameword");
-    # configured aliases cover names the recognizer spells several ways.
-    names = [wake_word.strip() or "Computer", *(alias.strip() for alias in wake_aliases if alias.strip())]
-    forms = [r"[\W_]*".join(map(re.escape, name.split())) for name in names]
-    if wake_anchor and (tail := (wake_word.strip().split() or [""])[-1]):
-        # A recognizer spells an unusual first name many ways but the last word
-        # is stable; at an utterance start, up to two short lead words then it.
+    """The (name, explicit-address) patterns for one wake identity."""
+    canonical = wake_word.strip() or "Computer"
+    names = [canonical, *(alias.strip() for alias in wake_aliases if alias.strip())]
+    forms: list[str] = []
+    canon_low = canonical.casefold()
+    for alias in wake_aliases:
+        al = alias.strip()
+        if al and len(al) < len(canonical) and canon_low.startswith(al.casefold()):
+            tail = canonical[len(al):].strip()
+            if tail:
+                forms.append(r"[\W_]*".join(map(re.escape, (*al.split(), *tail.split()))))
+    for name in sorted(dict.fromkeys(names), key=len, reverse=True):
+        forms.append(r"[\W_]*".join(map(re.escape, name.split())))
+    if wake_anchor and (tail := (canonical.split() or [""])[-1]):
         forms.append(r"(?:[a-z]+[\W_]*){0,2}" + re.escape(tail))
+    forms = list(dict.fromkeys(forms))
     pattern = re.compile(rf"(?<!\w)(?:{'|'.join(forms)})(?!\w)", re.IGNORECASE)
-    # Explicit-address-only tier: riskier recognizer spellings of a short
-    # name (its phonetic family) that wake the assistant only as a direct address
-    # (utterance start or "hey <name>"), never on the name-anywhere auto
-    # path, so a common word inside an ordinary utterance cannot false-wake.
     explicit = [alias.strip() for alias in wake_explicit_aliases if alias.strip()]
     explicit_forms = forms + [r"[\W_]*".join(map(re.escape, alias.split())) for alias in explicit]
     return pattern, (re.compile(rf"(?<!\w)(?:{'|'.join(explicit_forms)})(?!\w)", re.IGNORECASE)
@@ -576,6 +635,7 @@ class NeMoLocalAudioTransport(LocalAudioTransport):
 # new sound starts behind at most that much silence (a restarted stream would also
 # start cleanly, but becomes a new sink-input that the TV voice router does not follow).
 KEEPALIVE_LEAD_SECS = 0.025
+ENDING_CUE_GAP_SECS = 0.160
 KEEPALIVE_PCM = b"\0" * (TTS_SAMPLE_RATE // 100 * 2)
 KEEPALIVE_BUSY_NS = 30_000_000  # Consecutive real writes come < 5 ms apart.
 # A blocking write returns once the stream has room, leaving about its buffer queued
@@ -583,9 +643,276 @@ KEEPALIVE_BUSY_NS = 30_000_000  # Consecutive real writes come < 5 ms apart.
 # longer than that inside one sound let it play silence (playback_gaps).
 STREAM_UNDERRUN_NS = 60_000_000
 
+_WOW_SIDE_TARGETS = frozenset({"squancher", "wow_chat"})
+_WOW_SINK_CACHE_TTL_SECS = 20.0
+_WOW_SINK_DEFAULT_VOLUME = 0.85
+_WOW_SINK_VOLUME_MIN = 0.35
+_WOW_SINK_VOLUME_MAX = 1.0
+_WOW_SINK_TIMEOUT_SECS = 1.5
+_WOW_SINK_CACHE_LOCK = threading.Lock()
+_WOW_SINK_CACHE: tuple[float, tuple[str | None, float]] | None = None
+
+
+def _resolve_wow_audio_sink(*, force: bool = False) -> tuple[str | None, float]:
+    """Resolve World of Warcraft's active PipeWire sink name and stream volume."""
+    global _WOW_SINK_CACHE
+    now = time.monotonic()
+    if not force:
+        with _WOW_SINK_CACHE_LOCK:
+            if _WOW_SINK_CACHE is not None and now < _WOW_SINK_CACHE[0]:
+                return _WOW_SINK_CACHE[1]
+
+    sink_name: str | None = None
+    volume = _WOW_SINK_DEFAULT_VOLUME
+
+    try:
+        inputs_res = subprocess.run(
+            ["pactl", "list", "sink-inputs"],
+            capture_output=True, text=True, check=False, timeout=_WOW_SINK_TIMEOUT_SECS,
+        )
+        if inputs_res.returncode == 0 and inputs_res.stdout:
+            matched_block: str | None = None
+            for block in re.split(r"(?m)^(?=Sink Input #)", inputs_res.stdout):
+                if not block.startswith("Sink Input #"):
+                    continue
+                names = re.findall(r'(?m)^\s*(?:application|node)\.name\s*=\s*"([^"]*)"', block)
+                if not any("world of warcraft" in name.casefold() for name in names):
+                    continue
+                if matched_block is None:
+                    matched_block = block
+                if re.search(r"(?m)^\s*Corked:\s*no\b", block):
+                    matched_block = block
+                    break
+
+            if matched_block is not None:
+                m_vol = re.search(r"(?m)^\s*Volume:\s*(.+)$", matched_block)
+                if m_vol:
+                    pcts = [int(p) for p in re.findall(r"/\s*(\d+)%", m_vol.group(1))]
+                    if pcts:
+                        volume = max(_WOW_SINK_VOLUME_MIN, min(_WOW_SINK_VOLUME_MAX, max(pcts) / 100.0))
+                m_sink = re.search(r"(?m)^\s*Sink:\s*(\S+)", matched_block)
+                if m_sink:
+                    sink_id = m_sink.group(1)
+                    sinks_res = subprocess.run(
+                        ["pactl", "list", "sinks", "short"],
+                        capture_output=True, text=True, check=False, timeout=_WOW_SINK_TIMEOUT_SECS,
+                    )
+                    if sinks_res.returncode == 0 and sinks_res.stdout:
+                        for line in sinks_res.stdout.splitlines():
+                            parts = line.split()
+                            if len(parts) >= 2 and parts[0] == sink_id:
+                                sink_name = parts[1]
+                                break
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    if not sink_name:
+        try:
+            default_res = subprocess.run(
+                ["pactl", "get-default-sink"],
+                capture_output=True, text=True, check=False, timeout=_WOW_SINK_TIMEOUT_SECS,
+            )
+            if default_res.returncode == 0:
+                sink_name = default_res.stdout.strip() or None
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    result = (sink_name, volume)
+    with _WOW_SINK_CACHE_LOCK:
+        _WOW_SINK_CACHE = (time.monotonic() + _WOW_SINK_CACHE_TTL_SECS, result)
+    return result
+
+
+def _reap_proc(proc: subprocess.Popen[bytes], io_lock: threading.Lock) -> None:
+    if proc.poll() is None:
+        with contextlib.suppress(OSError):
+            proc.terminate()
+        try:
+            proc.wait(timeout=0.2)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=0.5)
+    if io_lock.acquire(timeout=0.2):
+        try:
+            stdin = proc.stdin
+            if stdin is not None and not stdin.closed:
+                with contextlib.suppress(OSError):
+                    stdin.close()
+        finally:
+            io_lock.release()
+
+
+def _write_all(proc: subprocess.Popen[bytes], io_lock: threading.Lock, data: bytes) -> None:
+    with io_lock:
+        stdin = proc.stdin
+        if stdin is None or stdin.closed:
+            raise BrokenPipeError("pw-cat stdin closed")
+        view = memoryview(data)
+        while view:
+            written = stdin.write(view)
+            if not written:
+                raise BrokenPipeError("pw-cat short write")
+            view = view[written:]
+
+
+def _finish_blocking(proc: subprocess.Popen[bytes], io_lock: threading.Lock, timeout: float) -> int | None:
+    with io_lock:
+        stdin = proc.stdin
+        if stdin is not None and not stdin.closed:
+            with contextlib.suppress(OSError):
+                stdin.close()
+    try:
+        return proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _reap_proc(proc, io_lock)
+        return proc.returncode
+
+
+class _GameSinkPlayer:
+    """One PipeWire ``pw-cat`` side-sink stream owned by ``SpeechTimingAudioOutput``."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._seq = 0
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._io_lock: threading.Lock | None = None
+        self._draining: tuple[subprocess.Popen[bytes], threading.Lock] | None = None
+        self._sample_rate = 0
+        self._num_channels = 0
+
+    @property
+    def active(self) -> bool:
+        with self._lock:
+            return self._proc is not None and self._proc.poll() is None
+
+    async def start(
+        self,
+        *,
+        sample_rate: int = TTS_SAMPLE_RATE,
+        num_channels: int = 1,
+        media_name: str = "WoW Voice",
+    ) -> bool:
+        with self._lock:
+            if (self._proc is not None and self._proc.poll() is None
+                    and self._sample_rate == sample_rate and self._num_channels == num_channels):
+                return True
+        self.abort()
+        with self._lock:
+            seq = self._seq
+        safe_media = re.sub(r'["{}\r\n\\]', "", media_name).strip() or "WoW Voice"
+        props = f'{{ application.name = "Obsidience WoW Voice" media.name = "{safe_media}" }}'
+
+        def _start_sync() -> bool:
+            sink_name, volume = _resolve_wow_audio_sink()
+            with self._lock:
+                if seq != self._seq:
+                    return False
+            cmd = [
+                "pw-cat", "--playback", "--raw",
+                "--rate", str(sample_rate),
+                "--channels", str(num_channels),
+                "--format", "s16",
+                "--media-role", "Game",
+                "--latency", "120ms",
+                "--properties", props,
+            ]
+            if sink_name:
+                cmd += ["--target", sink_name]
+            cmd += ["--volume", f"{volume:.2f}", "-"]
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    bufsize=0,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                logger.warning("game-sink pw-cat spawn failed: {}", exc)
+                return False
+            io_lock = threading.Lock()
+            with self._lock:
+                if seq != self._seq:
+                    reap_now = True
+                else:
+                    self._proc = proc
+                    self._io_lock = io_lock
+                    self._sample_rate = sample_rate
+                    self._num_channels = num_channels
+                    reap_now = False
+            if reap_now:
+                _reap_proc(proc, io_lock)
+                return False
+            return True
+
+        try:
+            return await asyncio.to_thread(_start_sync)
+        except asyncio.CancelledError:
+            self.abort()
+            raise
+
+    async def write(self, data: bytes) -> bool:
+        with self._lock:
+            proc = self._proc
+            io_lock = self._io_lock
+            seq = self._seq
+        if proc is None or io_lock is None:
+            return False
+        if not data:
+            return proc.poll() is None
+        try:
+            await asyncio.to_thread(_write_all, proc, io_lock, data)
+            return True
+        except asyncio.CancelledError:
+            self.abort()
+            raise
+        except (OSError, ValueError):
+            reap: tuple[subprocess.Popen[bytes], threading.Lock] | None = None
+            with self._lock:
+                if self._seq == seq and self._proc is proc:
+                    reap = (proc, io_lock)
+                    self._proc = None
+                    self._io_lock = None
+            if reap is not None:
+                _reap_proc(*reap)
+            return False
+
+    async def finish(self, timeout: float = 2.0) -> int | None:
+        with self._lock:
+            proc = self._proc
+            io_lock = self._io_lock
+            if proc is None or io_lock is None:
+                return None
+            self._proc = None
+            self._io_lock = None
+            self._draining = (proc, io_lock)
+        try:
+            return await asyncio.to_thread(_finish_blocking, proc, io_lock, timeout)
+        except asyncio.CancelledError:
+            _reap_proc(proc, io_lock)
+            raise
+        finally:
+            with self._lock:
+                if self._draining is not None and self._draining[0] is proc:
+                    self._draining = None
+
+    def abort(self) -> None:
+        with self._lock:
+            self._seq += 1
+            active = (self._proc, self._io_lock) if self._proc is not None and self._io_lock is not None else None
+            self._proc = None
+            self._io_lock = None
+            draining = self._draining
+            self._draining = None
+        for item in (active, draining):
+            if item is not None:
+                _reap_proc(*item)
+
 
 class SpeechTimingAudioOutput(LocalAudioOutputTransport):
-    """Observe the existing ordered output queue; never own a second audio path."""
+    """Observe the ordered output queue and route WoW-targeted replies to WoW's PipeWire sink."""
 
     def __init__(self, py_audio, params, playback) -> None:
         super().__init__(py_audio, params)
@@ -593,18 +920,25 @@ class SpeechTimingAudioOutput(LocalAudioOutputTransport):
         self._timing = None
         self._first_write = False
         self._binding = None
+        self._echo_part: RenderedSpeechFrame | None = None
         self._cue_binding = None
         self._cue_failed = False
         self._cue_wrote = False
         self._reply_failed = False
-        # Playback continuity: when the last write returned, when the queued audio
-        # will have played (keepalive), and the underruns inside the cue or reply
-        # being written (playback_gaps).
         self._last_write_ns = 0
         self._play_end = 0.0
+        self._speech_end = 0.0
         self._writing = False
         self._keepalive: asyncio.Task | None = None
         self._gaps: dict | None = None
+        self._game_sink = _GameSinkPlayer()
+        self._side_reply = False
+        self._side_fallback = False
+        self._side_last_write_ns = 0
+        self._side_play_end = 0.0
+
+    def abort_side_sink(self) -> None:
+        self._game_sink.abort()
 
     async def start(self, frame: StartFrame) -> None:
         await super().start(frame)
@@ -612,15 +946,14 @@ class SpeechTimingAudioOutput(LocalAudioOutputTransport):
             self._keepalive = self.create_task(self._keep_flowing(), name="speech-output-keepalive")
 
     async def cleanup(self) -> None:
+        self._game_sink.abort()
         if self._keepalive is not None:
             await self.cancel_task(self._keepalive)
             self._keepalive = None
-            # Let a silence write already on the write thread finish before closing.
             await asyncio.get_running_loop().run_in_executor(self._executor, lambda: None)
         await super().cleanup()
 
     async def _keep_flowing(self) -> None:
-        # Writes share the transport's single write thread, so they stay ordered.
         loop = asyncio.get_running_loop()
         while self._out_stream is not None:
             lead = self._play_end - time.monotonic()
@@ -629,25 +962,20 @@ class SpeechTimingAudioOutput(LocalAudioOutputTransport):
                 continue
             if self._writing or (time.monotonic_ns() - self._last_write_ns < KEEPALIVE_BUSY_NS and any(
                     sender._audio_queue.qsize() for sender in self._media_senders.values())):
-                # Real audio is streaming; never interleave silence. A barge-in hold
-                # stops the writes with audio still queued, and keeps the stream flowing.
                 await asyncio.sleep(0.005)
                 continue
             await loop.run_in_executor(self._executor, self._out_stream.write, KEEPALIVE_PCM)
             self._play_end = max(self._play_end, time.monotonic()) + 0.010
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        if direction is FrameDirection.DOWNSTREAM and isinstance(frame, (StartInterruptionFrame, CancelFrame)):
+            self._game_sink.abort()
         if (direction is FrameDirection.DOWNSTREAM
                 and isinstance(frame, StartInterruptionFrame)
                 and not frame.metadata.get("obsidience_playback_cancel")
                 and self._playback._ready_cue_binding is not None):
-            # Natural speech still cancels reasoning/TTS upstream and keeps
-            # capture live, but must not flush an opening chirp already playing.
             return
         await super().process_frame(frame, direction)
-        # The open input window is local speech state. Queue its acknowledgement
-        # as soon as native interruption clears old output, without a Harness
-        # round trip or waiting for conversation/model cancellation cleanup.
         turn = self._playback._turn_taking
         if (direction is FrameDirection.DOWNSTREAM
                 and isinstance(frame, StartInterruptionFrame)
@@ -662,8 +990,19 @@ class SpeechTimingAudioOutput(LocalAudioOutputTransport):
             await self._playback.queue_cue(turn._wake_cue_name, self._playback.generation)
 
     async def push_frame(self, frame: Frame, direction=FrameDirection.DOWNSTREAM) -> None:
+        if direction is FrameDirection.DOWNSTREAM and isinstance(frame, RenderedSpeechFrame):
+            self._echo_part = frame
+            return
         if direction is FrameDirection.DOWNSTREAM and isinstance(frame, CueMarker):
             if not frame.end:
+                if (frame.cue_name in {"complete", "follow_up", "error"} and self._binding
+                        and (frame.generation, frame.epoch) == (self._binding["generation"], self._binding["epoch"])):
+                    deadline = self._speech_end + ENDING_CUE_GAP_SECS
+                    while self._playback.cue_current(frame):
+                        remaining = deadline - max(time.monotonic(), self._play_end)
+                        if remaining <= 0:
+                            break
+                        await asyncio.sleep(remaining)
                 self._gaps_start("cue", frame.cue_name)
                 self._cue_binding = frame
                 self._cue_failed = False
@@ -675,6 +1014,8 @@ class SpeechTimingAudioOutput(LocalAudioOutputTransport):
                     self._playback._pending_ready_cue_binding = None
             elif self._cue_binding is not None and self._playback.cue_current(frame) and not self._cue_failed and self._cue_wrote:
                 emit("cue_finished", name=frame.cue_name, generation=frame.generation, epoch=frame.epoch)
+                if frame.cue_name == "follow_up" and self._playback._turn_taking is not None:
+                    self._playback._turn_taking.open_follow_up((frame.generation, frame.epoch), finished=True)
             if frame.end:
                 self._gaps_report()
                 if (frame.cue_name in OPENING_CUES
@@ -684,25 +1025,47 @@ class SpeechTimingAudioOutput(LocalAudioOutputTransport):
         elif direction is FrameDirection.DOWNSTREAM and isinstance(frame, ReplyFinished):
             self._gaps_report()
             name = self._playback.reply_finished(frame.binding, frame.successful)
+            if self._game_sink.active and not self._playback._chunks:
+                await self._game_sink.finish()
             if name and not self._reply_failed:
                 await self._playback.close_reply(name, frame.binding["generation"])
-        # Upstream queues this marker with PCM and forwards it only when its
-        # output task reaches it. Binding at process_frame would race old audio.
         if direction is FrameDirection.DOWNSTREAM and isinstance(frame, TTSStartedFrame):
             binding = frame.metadata.get("obsidience_output")
-            if not _same_reply(binding, self._binding):
-                # An appended chunk keeps its reply's write-failure state.
+            new_reply = not _same_reply(binding, self._binding)
+            if new_reply:
+                self._game_sink.abort()
                 self._reply_failed = False
+                self._speech_end = 0.0
+                self._side_play_end = 0.0
+                self._side_fallback = False
+            if new_reply or self._gaps is None:
                 self._gaps_start("reply", "")
-            elif self._gaps is not None:
-                # Waiting for the next sentence's text is pacing, not an underrun.
+            else:
                 self._gaps["armed"] = False
             self._timing = frame.metadata.get("obsidience_timing")
             self._binding = binding
             self._first_write = False
+            target = binding.get("target") if isinstance(binding, dict) else None
+            self._side_reply = target in _WOW_SIDE_TARGETS
+            if (self._side_reply and not self._side_fallback and not self._game_sink.active
+                    and binding is not None and self._playback is not None
+                    and (binding["generation"], binding["epoch"])
+                    == (self._playback.generation, self._playback.epoch)):
+                media_name = "Squancher" if target == "squancher" else "WoW Chat"
+                started_ok = await self._game_sink.start(
+                    sample_rate=self._sample_rate or TTS_SAMPLE_RATE,
+                    num_channels=self._params.audio_out_channels,
+                    media_name=media_name,
+                )
+                if not started_ok and (binding["generation"], binding["epoch"]) == (
+                    self._playback.generation, self._playback.epoch
+                ):
+                    logger.warning("game-sink pw-cat start failed; falling back to desk audio")
+                    self._side_fallback = True
         elif direction is FrameDirection.DOWNSTREAM and isinstance(frame, (TTSStoppedFrame, BotStoppedSpeakingFrame)):
-            # A chunk already appended behind this one continues without an idle gap.
             if not (isinstance(frame, TTSStoppedFrame) and self._playback.reply_continues(self._binding)):
+                if isinstance(frame, TTSStoppedFrame) and self._side_reply:
+                    await self._game_sink.finish()
                 self._output_level("idle", 0.0)
         await super().push_frame(frame, direction)
 
@@ -712,8 +1075,6 @@ class SpeechTimingAudioOutput(LocalAudioOutputTransport):
                       "count": 0, "ms": 0.0, "max_ms": 0.0, "writer_late": 0}
 
     def _gaps_note(self, frame, idle_ns: int) -> None:
-        # The writer came back after the queued audio had played out: pipewire-pulse
-        # filled silence. Counted only inside one cue or reply.
         gaps = self._gaps
         if gaps is not None:
             if gaps["armed"] and idle_ns > STREAM_UNDERRUN_NS:
@@ -723,7 +1084,6 @@ class SpeechTimingAudioOutput(LocalAudioOutputTransport):
                 gaps["max_ms"] = max(gaps["max_ms"], late)
                 sender = self._media_senders.get(frame.transport_destination)
                 if sender is not None and sender._audio_queue.qsize() > 0:
-                    # Audio was already queued: the writer path was late, not synthesis.
                     gaps["writer_late"] += 1
             gaps["armed"] = True
             gaps["frames"] += 1
@@ -745,50 +1105,104 @@ class SpeechTimingAudioOutput(LocalAudioOutputTransport):
 
     async def write_audio_frame(self, frame) -> bool:
         is_cue = isinstance(frame, CueAudioFrame)
-        if is_cue and (self._cue_binding is None or not self._playback.cue_current(self._cue_binding)):
+        cue_marker = self._cue_binding if is_cue else None
+        if is_cue and (cue_marker is None or not self._playback.cue_current(cue_marker)):
             return False
         timing = self._timing
-        binding = self._binding
+        binding = self._binding or (
+            frame.metadata.get("obsidience_output") if isinstance(frame.metadata, dict) else None
+        )
         def current_reply() -> bool:
             return (binding is not None and self._playback is not None
                     and (binding["generation"], binding["epoch"])
                     == (self._playback.generation, self._playback.epoch))
         if isinstance(frame, TTSAudioRawFrame) and not current_reply():
-            # An opening chirp may outlive natural interruption. Any old TTS
-            # already queued behind it must still be discarded.
+            if self._game_sink.active:
+                self._game_sink.abort()
             return False
         if isinstance(frame, TTSAudioRawFrame) and self._playback is not None:
-            # Owner barge-in: duck at once, hold after sustained speech, resume on quiet.
             held = time.monotonic_ns()
             await self._playback.barge_in_audio(frame, lambda: self._output_level("idle", 0.0))
             if not current_reply():
+                if self._game_sink.active:
+                    self._game_sink.abort()
                 return False
             if self._gaps is not None and time.monotonic_ns() - held >= BARGE_IN_POLL_SECS * 1e9:
-                self._gaps["armed"] = False  # A barge-in hold is a deliberate pause.
-        idle_ns = time.monotonic_ns() - self._last_write_ns
+                self._gaps["armed"] = False
+        target = binding.get("target") if isinstance(binding, dict) else None
+        use_side = (not is_cue and isinstance(frame, TTSAudioRawFrame)
+                    and target in _WOW_SIDE_TARGETS and not self._side_fallback)
         start = time.monotonic()
-        self._writing = True
-        try:
-            written = await super().write_audio_frame(frame)
-        except Exception:
-            if is_cue:
-                self._cue_failed = True
-            else:
-                self._reply_failed = True
-            if not is_cue and current_reply():
-                self._playback.cancel_cues()
-            if not is_cue:
-                self._output_level("idle", 0.0)
-            raise
-        finally:
-            self._writing = False
+        written = False
+        side_idle_ns = 0
+        idle_ns = 0
+        if use_side:
+            if not self._game_sink.active:
+                media_name = "Squancher" if target == "squancher" else "WoW Chat"
+                started_ok = await self._game_sink.start(
+                    sample_rate=frame.sample_rate,
+                    num_channels=frame.num_channels,
+                    media_name=media_name,
+                )
+                if not started_ok:
+                    if not current_reply():
+                        return False
+                    logger.warning("game-sink pw-cat start failed; falling back to desk audio")
+                    self._side_fallback = True
+                    use_side = False
+            if use_side:
+                side_idle_ns = time.monotonic_ns() - self._side_last_write_ns
+                start = time.monotonic()
+                if await self._game_sink.write(frame.audio):
+                    written = True
+                elif not current_reply():
+                    return False
+                else:
+                    logger.warning("game-sink pw-cat write failed; falling back to desk audio")
+                    self._side_fallback = True
+                    use_side = False
+        if not use_side:
+            idle_ns = time.monotonic_ns() - self._last_write_ns
+            start = time.monotonic()
+            self._writing = True
+            try:
+                written = await super().write_audio_frame(frame)
+            except Exception:
+                if is_cue:
+                    if self._cue_binding is cue_marker:
+                        self._cue_failed = True
+                    if (cue_marker.cue_name == "follow_up"
+                            and self._playback._turn_taking is not None):
+                        self._playback._turn_taking.close_follow_up(
+                            "cue_failed", reply=(cue_marker.generation, cue_marker.epoch))
+                else:
+                    self._reply_failed = True
+                if not is_cue and current_reply():
+                    self._playback.cancel_cues()
+                if not is_cue:
+                    self._output_level("idle", 0.0)
+                raise
+            finally:
+                self._writing = False
+        if is_cue and (self._cue_binding is not cue_marker or not self._playback.cue_current(cue_marker)):
+            return written
         if written:
-            self._gaps_note(frame, idle_ns)
-            self._last_write_ns = time.monotonic_ns()
-            self._play_end = max(self._play_end, start) + len(frame.audio) / (2 * frame.sample_rate * frame.num_channels)
+            dur = len(frame.audio) / (2 * frame.sample_rate * frame.num_channels)
+            if use_side:
+                self._gaps_note(frame, side_idle_ns)
+                self._side_last_write_ns = time.monotonic_ns()
+                self._side_play_end = max(self._side_play_end, start) + dur
+            else:
+                self._gaps_note(frame, idle_ns)
+                self._last_write_ns = time.monotonic_ns()
+                self._play_end = max(self._play_end, start) + dur
         if not written:
             if is_cue:
                 self._cue_failed = True
+                if (cue_marker.cue_name == "follow_up"
+                        and self._playback._turn_taking is not None):
+                    self._playback._turn_taking.close_follow_up(
+                        "cue_failed", reply=(cue_marker.generation, cue_marker.epoch))
             else:
                 self._reply_failed = True
                 if current_reply():
@@ -798,21 +1212,24 @@ class SpeechTimingAudioOutput(LocalAudioOutputTransport):
                 marker = self._cue_binding
                 self._cue_wrote = True
                 emit("cue_started", name=marker.cue_name, generation=marker.generation, epoch=marker.epoch)
+                if marker.cue_name == "follow_up" and self._playback._turn_taking is not None:
+                    self._playback._turn_taking.open_follow_up((marker.generation, marker.epoch))
             return written
         if (written and not self._first_write and self._playback is not None
                 and not isinstance(frame, SentencePauseFrame)):
             self._first_write = True
             self._playback.record_timing("first_output_write", timing, since="first_pcm_ns")
-            if self._out_stream is not None:
-                # PortAudio's latency of this ALSA "pulse" stream: the written sample plays
-                # about this long after the write (PipeWire's quantum and the DAC are not in it).
+            if not use_side and self._out_stream is not None:
                 self._playback.record_timing("output_latency", timing,
                                              duration_ms=self._out_stream.get_output_latency() * 1000)
             self._playback.chunk_audible(binding)
         if written and isinstance(frame, TTSAudioRawFrame):
-            # The existing transport writes 40 ms PCM chunks at playback pace.
-            # RMS follows the spoken syllables without another capture stream,
-            # FFT, audio copy to the UI, or waiting for more synthesis.
+            if not isinstance(frame, SentencePauseFrame):
+                self._speech_end = self._side_play_end if use_side else self._play_end
+                part, self._echo_part = self._echo_part, None
+                if part is not None:
+                    self._playback.echo_audible(part.binding, part.text)
+                self._playback.echo_written(binding)
             samples = np.frombuffer(frame.audio, dtype="<i2").astype(np.float32)
             rms = float(np.sqrt(np.mean(samples * samples))) / 32768.0 if samples.size else 0.0
             self._output_level("speaking", min(1.0, 3.0 * rms ** 0.65))
@@ -824,8 +1241,36 @@ def _same_reply(a, b) -> bool:
             and all(a.get(key) == b.get(key) for key in ("generation", "epoch", "playback_id")))
 
 
+_EMIT_QUEUE: queue.SimpleQueue = queue.SimpleQueue()
+_EMIT_THREAD: threading.Thread | None = None
+_EMIT_LOCK = threading.Lock()
+
+
+def _emit_writer() -> None:
+    while (line := _EMIT_QUEUE.get()) is not None:
+        try:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+        except (OSError, ValueError):
+            return
+
+
+def _drain_emits() -> None:
+    thread = _EMIT_THREAD
+    if thread is not None and thread.is_alive():
+        _EMIT_QUEUE.put(None)
+        thread.join(2.0)
+
+
 def emit(kind: str, **payload: Any) -> None:
-    print(json.dumps({"type": kind, **payload}, ensure_ascii=False), flush=True)
+    global _EMIT_THREAD
+    if _EMIT_THREAD is None:
+        with _EMIT_LOCK:
+            if _EMIT_THREAD is None:
+                _EMIT_THREAD = threading.Thread(target=_emit_writer, name="speech-events", daemon=True)
+                _EMIT_THREAD.start()
+                atexit.register(_drain_emits)
+    _EMIT_QUEUE.put(json.dumps({"type": kind, **payload}, ensure_ascii=False) + "\n")
 
 
 def phrase_file_lines(path) -> list[str]:
@@ -842,10 +1287,37 @@ def phrase_file_lines(path) -> list[str]:
     return phrases
 
 
-def load_boost_phrases(path, wake_word: str) -> list[str]:
-    """The wake word plus a bounded, de-duplicated phrase file."""
-    phrases = [wake_word, wake_word.lower(), *phrase_file_lines(path)]
-    return list(dict.fromkeys(phrases))[:ASR_PHRASES_MAX]
+def _parse_desk_agents(raw_specs: list[str] | tuple[str, ...] | None) -> list[dict[str, Any]]:
+    """Parse --desk-agent JSON specs for secondary desk wake identities."""
+    agents: list[dict[str, Any]] = []
+    for raw in raw_specs or ():
+        try:
+            data = json.loads(raw) if isinstance(raw, str) else raw
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        name = str(data.get("name") or "").strip().lower()
+        wake_word = str(data.get("wake_word") or "").strip()
+        if not name or name == "executive" or not wake_word:
+            continue
+        aliases = tuple(str(a).strip() for a in (data.get("wake_aliases") or ()) if str(a).strip())
+        explicit_aliases = tuple(
+            str(a).strip() for a in (data.get("wake_explicit_aliases") or ()) if str(a).strip()
+        )
+        agents.append({
+            "name": name,
+            "wake_word": wake_word,
+            "wake_aliases": aliases,
+            "wake_explicit_aliases": explicit_aliases,
+        })
+    return agents
+
+
+def load_boost_phrases(path, wake_word: str, extra_phrases: tuple[str, ...] = ()) -> list[str]:
+    """The wake word plus optional desk-agent names and a bounded, de-duplicated phrase file."""
+    phrases = [wake_word, wake_word.lower(), *extra_phrases, *phrase_file_lines(path)]
+    return list(dict.fromkeys(p for p in phrases if p))[:ASR_PHRASES_MAX]
 
 
 def phrase_decoding(source, phrases: list[str], *, alpha: float = ASR_BOOST_ALPHA):
@@ -1156,16 +1628,16 @@ class UtteranceNeMoSTTService(NemoSTTService):
 class ObsidienceNeMoTurnTakingService(NeMoTurnTakingService):
     """Close recognized and empty VAD turns without leaving speech latched."""
 
+    _segment_start_only = True
+
     def __init__(self, *, timing: SpeechInputTiming | None = None,
                  playback: PlaybackCommands | None = None,
                  mode: str = "realtime", mode_revision: int = 0,
                  wake_word: str = "Computer", wake_aliases: tuple[str, ...] = (), wake_anchor: bool = False,
                  smart_turn: bool = False, semantic_turns: bool = False, event_sink=None,
                  wake_spotter=None,
-                 wake_explicit_aliases: tuple[str, ...] = (), **kwargs: Any) -> None:
-        # STT audio and VAD share its system-frame FIFO, but transcription
-        # frames use a separate downstream queue. Consume text inline so a
-        # VAD stop cannot overtake recognized words before finalization.
+                 wake_explicit_aliases: tuple[str, ...] = (),
+                 desk_agents: tuple[dict[str, Any], ...] = (), **kwargs: Any) -> None:
         super().__init__(enable_direct_mode=True, **kwargs)
         self._timing = timing
         self._emit = event_sink or emit
@@ -1174,6 +1646,8 @@ class ObsidienceNeMoTurnTakingService(NeMoTurnTakingService):
         self._semantic_turns = semantic_turns
         self._semantic_text = ""
         self._semantic_timing: dict | None = None
+        self._segment_readdress = False
+        self._semantic_readdressed = False
         self._candidate_revision = 0
         self._candidate_sequence = 0
         self._candidate_ready = False
@@ -1182,26 +1656,168 @@ class ObsidienceNeMoTurnTakingService(NeMoTurnTakingService):
         self.mode_revision = mode_revision
         self._wake_pattern, self._wake_explicit_pattern = wake_patterns(
             wake_word, wake_aliases, wake_anchor, wake_explicit_aliases)
+        self._desk_agents: list[tuple[str, re.Pattern, re.Pattern]] = [
+            (
+                agent["name"],
+                *wake_patterns(
+                    agent["wake_word"],
+                    agent.get("wake_aliases", ()),
+                    False,
+                    agent.get("wake_explicit_aliases", ()),
+                ),
+            )
+            for agent in desk_agents
+            if isinstance(agent, dict) and agent.get("name") and agent.get("wake_word")
+        ]
+        self._desk_agent_prefix_tails: dict[str, list[tuple[str, str]]] = {}
+        for agent in desk_agents:
+            if not (isinstance(agent, dict) and agent.get("name") and agent.get("wake_word")):
+                continue
+            canon = str(agent["wake_word"]).strip()
+            canon_low = canon.casefold()
+            pairs: list[tuple[str, str]] = []
+            for alias in (*(agent.get("wake_aliases") or ()), *(agent.get("wake_explicit_aliases") or ())):
+                al = str(alias).strip()
+                if al and len(al) < len(canon) and canon_low.startswith(al.casefold()):
+                    tail = canon[len(al):].strip()
+                    if tail:
+                        pairs.append((al.casefold(), tail))
+            if pairs:
+                self._desk_agent_prefix_tails[agent["name"]] = pairs
+        self._wake_tail_re: re.Pattern | None = None
+        self._wake_tail_until: float = 0.0
+        self._wake_target = "executive"
+        self._pending_wake_target = "executive"
         self._wake_prefix = ""
+        self._wake_prefix_truncated = False
         self._wake_address: int | None = 0
         self._wake_scanned = 0
         self._wake_pending = False
         self._wake_heard_at: float | None = None
         self._wake_confirm: asyncio.Task[None] | None = None
         self._wake_open = False
+        self._wake_opened_at = 0.0
+        self._semantic_segments = 0
         self._wake_timeout: asyncio.Task[None] | None = None
         self._mode_waiting_for_stop = False
         self._wake_cue_eligible = False
-        # The chosen opening cue rides one interruption; see push_frame.
         self._wake_cue_offered = False
         self._wake_cue_name = "ready"
         self._wake_spotter = wake_spotter
+        self._wake_spot_score: float | None = None
         self._wake_spotted = False
         self._segment_onset_at = 0.0
         self._completed_pushed = False
+        self._desktop_barge_in = False
+        self._desktop_onset_reply: tuple[int, int] | None = None
+        self._desktop_input_generation: int | None = None
+        self._desktop_interrupted_reply: dict = {}
+        self._follow_up_reply: tuple[int, int] | None = None
+        self._follow_up_until = 0.0
+        self._follow_up_wait_secs = float(WAKE_COMMAND_WAIT_SECS)
+        self._follow_up_question = ""
+        self._follow_up_target = "executive"
+        self._follow_up_open = False
+        self._follow_up_opened_at = 0.0
+        self._follow_up_mode_revision = mode_revision
+        self._follow_up_timeout: asyncio.Task[None] | None = None
+        self._desktop_echo_text = ""
+        self._desktop_echo_reference: tuple[str, ...] = ()
+        self._desktop_echo_binding: tuple[int, int] | None = None
+        self._desktop_echo_decided = False
+        self._desktop_echo_only = False
+        self._desktop_echo_command_at: int | None = None
+
+    def _reset_desktop_echo(self) -> None:
+        self._desktop_echo_text = ""
+        self._desktop_echo_reference = ()
+        self._desktop_echo_binding = None
+        self._desktop_echo_decided = False
+        self._desktop_echo_only = False
+        self._desktop_echo_command_at = None
+
+    def _defer_desktop_echo(self, text: str) -> str | None:
+        playback = self._playback
+        if (playback is None or self._desktop_echo_decided
+                or self._have_sent_user_started_speaking or self._semantic_text):
+            return text
+        binding = (playback.generation, playback.epoch)
+        if self._desktop_echo_binding is not None and self._desktop_echo_binding != binding:
+            self._reset_desktop_echo()
+        candidate = self._desktop_echo_text + text
+        if self._desktop_echo_text:
+            boundary = (self._desktop_echo_command_at if self._desktop_echo_command_at is not None
+                        else len(self._desktop_echo_text))
+            suffix = candidate[boundary:].lstrip(WAKE_STRIP)
+            addressed, _, _, _ = classify_wake(suffix, None, 0, self._wake_explicit_pattern,
+                                                 segment_start_only=True)
+            if self._stop_control(suffix, strip_address=False) or addressed in {"accept", "pending"}:
+                self._desktop_echo_decided = True
+                self._desktop_echo_only = False
+                self._desktop_echo_text = ""
+                return suffix
+        decision, _, _, _ = classify_wake(candidate, 0, 0, self._wake_explicit_pattern,
+                                           segment_start_only=True)
+        words = _echo_words(candidate)
+        references = playback.echo_references()
+        if self._desktop_echo_binding == binding and self._desktop_echo_reference:
+            references.append(self._desktop_echo_reference)
+        question = _echo_words(self._follow_up_question)
+        if (words and self._fresh_question_answer()
+                and not any(_echo_prefix(words, ref[:len(words)]) for ref in [*references, question])):
+            self._desktop_echo_decided = True
+            self._desktop_echo_only = False
+            self._desktop_echo_text = ""
+            return candidate
+        reference = next((ref for ref in references if _echo_prefix(words, ref)), None)
+        if reference is not None and decision not in {"accept", "pending"} and not self._stop_control(candidate):
+            self._desktop_echo_text = candidate
+            self._desktop_echo_reference = reference
+            self._desktop_echo_binding = binding
+            self._desktop_echo_command_at = None
+            self._desktop_echo_only = True
+            playback.end_barge_in("echo")
+            return None
+        if self._desktop_echo_text:
+            suffix_words = " ".join(_echo_words(suffix))
+            if suffix_words and any(control.startswith(suffix_words + " ") for control in STOP_CONTROLS):
+                self._desktop_echo_command_at = boundary
+                self._desktop_echo_text = candidate
+                self._desktop_echo_only = True
+                playback.end_barge_in("echo")
+                return None
+        self._desktop_echo_text = ""
+        self._desktop_echo_command_at = None
+        self._desktop_echo_decided = True
+        self._desktop_echo_only = False
+        return candidate
+
+    def _desktop_floor_open(self) -> bool:
+        playback = self._playback
+        return bool(playback is not None and (
+            playback._reply_active
+            or self._desktop_onset_reply == (playback.generation, playback.epoch)
+            or (self._follow_up_reply == (playback.generation, playback.epoch)
+                and time.monotonic() < self._follow_up_until)))
+
+    def waiting_for_wake(self) -> bool:
+        return (self.mode == "wake" and not self._wake_open and not self._wake_spotted
+                and not self._semantic_text and not self._desktop_floor_open())
+
+    def _stop_control(self, text: str, *, strip_address: bool = True) -> bool:
+        if self._playback is None:
+            return False
+        text = text.removesuffix(self.eou_string).removesuffix(self.eob_string)
+        if strip_address:
+            decision, end, _, _ = classify_wake(text, 0, 0, self._wake_explicit_pattern,
+                                                final=True, segment_start_only=True)
+            if decision == "accept":
+                text = text[end:]
+        words = " ".join(re.findall(r"[\w']+", text.casefold().replace("’", "'")))
+        words = re.sub(r"^(?:(?:uh huh|mm hmm|u+h+|u+m+|erm?|hm+|oh|hey|ok(?:ay)?|yeah) ){1,2}", "", words)
+        return words in STOP_CONTROLS
 
     def _invalidate_candidate(self) -> None:
-        """New capture invalidates a verdict without losing addressed text."""
         if not self._semantic_turns:
             return
         self._candidate_revision += 1
@@ -1215,11 +1831,12 @@ class ObsidienceNeMoTurnTakingService(NeMoTurnTakingService):
         self._candidate_ready = False
         self._semantic_text = ""
         self._semantic_timing = None
+        self._semantic_segments = 0
+        self._segment_readdress = False
+        self._semantic_readdressed = False
         self._candidate_sequence = 0
 
     async def _admit_speech(self, frame: SpeechAdmissionFrame) -> None:
-        # Check and clear before any await: an old model result cannot clear a
-        # newer capture or the next addressed utterance.
         accepted = (self._semantic_turns and self._candidate_ready
                     and frame.mode_revision == self.mode_revision
                     and frame.speech_sequence == self._candidate_sequence
@@ -1241,29 +1858,92 @@ class ObsidienceNeMoTurnTakingService(NeMoTurnTakingService):
         if confirm is not None and confirm is not asyncio.current_task():
             await self.cancel_task(confirm)
         self._wake_prefix = ""
+        self._wake_prefix_truncated = False
         self._wake_scanned = 0
         self._wake_pending = False
-        if segment_start or self._wake_heard_at is None:
+        self._wake_spot_score = None
+        if getattr(self, "_wake_pending_visual_target", None) is not None:
+            prev_visual = self._wake_pending_visual_target
+            self._wake_pending_visual_target = None
+            if not self._wake_open:
+                self._emit("wake_pending_cancelled", target=prev_visual, mode_revision=self.mode_revision)
+        if segment_start or (not self._segment_start_only and self._wake_heard_at is None):
             self._wake_address, self._wake_heard_at = 0, None
         else:
-            # Ongoing speech needs a later pause or an explicit greeting.
             self._wake_address = None
 
     def _classify_wake(self, *, final: bool = False) -> str | None:
-        """Return command text after an accepted address or auto trigger, else None."""
         decision, end, self._wake_scanned, rejected = classify_wake(
             self._wake_prefix, self._wake_address, self._wake_scanned,
             self._wake_explicit_pattern, final=final,
+            segment_start_only=self._segment_start_only,
         )
         for reason in rejected:
-            # Counts only: rejected speech never leaves the worker.
+            self._wake_spot_score = None
             self._emit("wake_rejected", reason=reason, mode_revision=self.mode_revision)
-        self._wake_pending = decision == "pending"
-        return self._wake_prefix[end:] if decision in ("accept", "auto") else None
+        if decision in ("accept", "auto"):
+            self._wake_target = "executive"
+            self._pending_wake_target = "executive"
+            self._wake_pending = False
+            return self._wake_prefix[end:]
+        if decision == "pending":
+            self._pending_wake_target = "executive"
+            self._wake_pending = True
+            return None
+        for target_name, _, target_explicit in self._desk_agents:
+            d2, end2, _, _ = classify_wake(
+                self._wake_prefix, self._wake_address, 0,
+                target_explicit, final=final,
+                segment_start_only=self._segment_start_only,
+            )
+            if d2 == "accept":
+                self._wake_target = target_name
+                self._pending_wake_target = target_name
+                self._wake_pending = False
+                self._wake_pending_visual_target = None
+                remainder = self._wake_prefix[end2:]
+                self._wake_tail_re = None
+                self._wake_tail_until = 0.0
+                if not remainder.strip(WAKE_STRIP):
+                    matched_head = self._wake_prefix[:end2].rstrip(WAKE_STRIP).casefold()
+                    for prefix_low, tail_str in self._desk_agent_prefix_tails.get(target_name, ()):
+                        if matched_head.endswith(prefix_low):
+                            self._wake_tail_re = re.compile(
+                                rf"^[\W_]*{re.escape(tail_str)}(?![A-Za-z])[\s,:;.!?—-]*",
+                                re.IGNORECASE,
+                            )
+                            self._wake_tail_until = time.monotonic() + 1.0
+                            break
+                return remainder
+            if d2 == "pending":
+                self._pending_wake_target = target_name
+                self._wake_pending = True
+                if (not final and target_name == "squancher"
+                        and getattr(self, "_wake_pending_visual_target", None) != target_name):
+                    self._wake_pending_visual_target = target_name
+                    self._emit("wake_pending", target=target_name, mode_revision=self.mode_revision)
+                return None
+        if getattr(self, "_wake_pending_visual_target", None) is not None:
+            prev_visual = self._wake_pending_visual_target
+            self._wake_pending_visual_target = None
+            self._emit("wake_pending_cancelled", target=prev_visual, mode_revision=self.mode_revision)
+        self._wake_pending = False
+        return None
 
     async def _confirm_wake(self) -> None:
         try:
-            await asyncio.sleep(WAKE_CONFIRM_SECS)
+            pending_target = getattr(self, "_pending_wake_target", None)
+            prefix_low = (self._wake_prefix or "").rstrip(WAKE_STRIP).casefold()
+            is_short_prefix = any(
+                prefix_low.endswith(p)
+                for p, _ in self._desk_agent_prefix_tails.get(pending_target or "", ())
+            )
+            confirm_wait = (
+                SQUANCHER_WAKE_CONFIRM_SECS
+                if pending_target == "squancher" and not is_short_prefix
+                else WAKE_CONFIRM_SECS
+            )
+            await asyncio.sleep(confirm_wait)
             self._wake_confirm = None
             if (self.mode == "wake" and not self._wake_open and self._wake_pending
                     and not self._mode_waiting_for_stop):
@@ -1271,8 +1951,6 @@ class ObsidienceNeMoTurnTakingService(NeMoTurnTakingService):
                 if text is not None:
                     opened = await self._open_wake(text)
                     if opened.strip():
-                        # Feed the recognized address into the ordinary buffer;
-                        # the VAD endpoint still owns final admission.
                         await self._handle_transcription(
                             InterimTranscriptionFrame(text=opened, user_id="", timestamp=""),
                             FrameDirection.DOWNSTREAM)
@@ -1280,23 +1958,34 @@ class ObsidienceNeMoTurnTakingService(NeMoTurnTakingService):
             if self._wake_confirm is asyncio.current_task():
                 self._wake_confirm = None
 
-    async def _open_wake(self, text: str, *, cue_name: str = "ready") -> str:
+    async def _open_wake(self, text: str, *, cue_name: str = "ready", quiet: bool = False,
+                         target: str | None = None) -> str:
+        if target is not None:
+            self._wake_target = target
+        elif quiet:
+            self._wake_target = "executive"
+        if not quiet and self._wake_target == "executive":
+            await self._confirm_wake_spot()
+        else:
+            self._wake_spot_score = None
         spotted, self._wake_spotted = self._wake_spotted, False
         text = text.lstrip(WAKE_STRIP)
         self._wake_cue_name = cue_name
         self._wake_open = True
+        self._wake_opened_at = time.monotonic()
+        self.close_follow_up("answered")
         await self._reset_wake_scan(segment_start=False)
         if self._timing is not None:
             self._timing.onset()
         self._emit("wake_detected", mode_revision=self.mode_revision,
-             speech_sequence=self._timing.sequence if self._timing else 0)
+             speech_sequence=self._timing.sequence if self._timing else 0,
+             target=self._wake_target)
         self._wake_timeout = self.create_task(self._expire_wake(), name="wake-command-window")
-        # NeMo's bot flag includes the output queue's idle delay plus its
-        # own stop grace. A completed reply's closing cue extends that tail.
-        # Snapshot the actual reply owner before interruption invalidates
-        # it, so immediate follow-ups chirp and true speech barge-in stays quiet.
-        if not spotted:  # A spot already chose the cue and interrupted.
-            self._wake_cue_eligible = self._wake_cue_choice()
+        if self._wake_target == "squancher":
+            self._wake_cue_eligible = False
+            self._wake_cue_offered = False
+        elif not spotted:
+            self._wake_cue_eligible = not quiet and self._wake_cue_choice()
             self._wake_cue_offered = False
         if not self._have_sent_user_started_speaking:
             await self._handle_user_interruption(UserStartedSpeakingFrame())
@@ -1306,52 +1995,46 @@ class ObsidienceNeMoTurnTakingService(NeMoTurnTakingService):
     def _wake_cue_choice(self) -> bool:
         reply_active = (self._playback._reply_active if self._playback is not None
                         else self._bot_speaking)
-        # Owner choice (2026-10-19): the wake word always chirps, also when the
-        # command follows in one breath; true speech barge-in during a reply stays quiet.
         return not reply_active
 
-    async def _spot_wake(self) -> None:
-        """The keyword spotter heard the name: chirp and interrupt now.
-
-        Only at a segment start (the ASR rule's address position, before other
-        recognized words). It opens no command window: ASR text still accepts
-        the address, and a segment that ends without one drops the spot.
-        """
+    def _spot_wake(self, score: float | None = None) -> None:
         if (self.mode != "wake" or self._wake_open or self._wake_spotted
-                or self._mode_waiting_for_stop or not self._vad_user_speaking
-                or time.monotonic() - self._segment_onset_at > WAKE_SPOT_ONSET_SECS
-                or self._wake_address != 0
-                or not _WAKE_LEAD.fullmatch(self._wake_pattern.sub("", self._wake_prefix))):
+                or self._mode_waiting_for_stop or not self._vad_user_speaking):
+            return
+        self._wake_spot_score = (
+            float(score) if score is not None
+            else getattr(self._wake_spotter, "score", 0.0)
+        )
+
+    async def _confirm_wake_spot(self) -> None:
+        score, self._wake_spot_score = self._wake_spot_score, None
+        if score is None or self._wake_spotted:
             return
         self._wake_spotted = True
         self._wake_cue_name = "ready"
         self._wake_cue_eligible = self._wake_cue_choice()
         self._wake_cue_offered = False
         self._emit("wake_spotted", mode_revision=self.mode_revision,
-                   score=round(self._wake_spotter.score, 3))
+                   score=round(score, 3))
         if not self._have_sent_user_started_speaking:
             await self._handle_user_interruption(UserStartedSpeakingFrame())
             self._have_sent_user_started_speaking = True
 
     async def _wake_delta(self, text: str) -> str | None:
-        """Track one unaddressed ASR delta; return command text once addressed."""
         now = time.monotonic()
         words = any(c.isalnum() for c in text)
         if self._wake_pending:
             confirm, self._wake_confirm = self._wake_confirm, None
             if confirm is not None:
                 await self.cancel_task(confirm)
-        if (words and self._wake_heard_at is not None
+        if (not self._segment_start_only and words and self._wake_heard_at is not None
                 and now - self._wake_heard_at >= WAKE_PAUSE_SECS):
-            # A pause confirms a trailing name and opens a possible address.
             if self._wake_pending:
                 command = self._classify_wake(final=True)
                 if command is not None:
                     return command + text
             address = len(self._wake_prefix)
             if self._wake_prefix[-1:].isalnum() and text[:1].isalnum():
-                # NeMo emits subword deltas. Preserve an eligible address
-                # when a recognition gap splits its name ("Bar" + "d play").
                 word = re.search(r"\w+$", self._wake_prefix)
                 if (word is not None and self._wake_address is not None
                         and _WAKE_LEAD.fullmatch(self._wake_prefix,
@@ -1362,8 +2045,12 @@ class ObsidienceNeMoTurnTakingService(NeMoTurnTakingService):
             self._wake_heard_at = now
         self._wake_prefix += text
         if len(self._wake_prefix) > 512:
+            self._wake_prefix_truncated = True
             dropped = len(self._wake_prefix) - 512
+            clipped_word = re.fullmatch(r"\w\w", self._wake_prefix[dropped - 1:dropped + 1])
             self._wake_prefix = self._wake_prefix[dropped:]
+            if self._segment_start_only and clipped_word:
+                self._wake_prefix = "_" + self._wake_prefix[1:]
             self._wake_scanned = max(0, self._wake_scanned - dropped)
             if self._wake_address is not None:
                 self._wake_address = (self._wake_address - dropped
@@ -1373,44 +2060,105 @@ class ObsidienceNeMoTurnTakingService(NeMoTurnTakingService):
             self._wake_confirm = self.create_task(self._confirm_wake(), name="wake-confirm")
         return command
 
+    def _readdressed_command(self, text: str, *, final: bool = False, update_target: bool = False) -> str | None:
+        if not self._segment_readdress or not self._semantic_text:
+            return None
+        text = text.removesuffix(self.eou_string).removesuffix(self.eob_string)
+        patterns: list[tuple[str, re.Pattern]] = [("executive", self._wake_explicit_pattern)]
+        patterns.extend((name, exp_pat) for name, _, exp_pat in self._desk_agents)
+        for target_name, pat in patterns:
+            match = pat.search(text)
+            if match is None or text[:match.start()].strip().rstrip(",").strip().casefold() not in {"", "hey", "hay"}:
+                continue
+            after = text[match.end():]
+            if after.lstrip().startswith(WAKE_QUOTES):
+                continue
+            decision, end, _, _ = classify_wake(text, 0, 0, pat,
+                                                final=final, segment_start_only=self._segment_start_only)
+            if end == match.end() and decision in {"accept", "pending"}:
+                if update_target:
+                    self._wake_target = target_name
+                return after.lstrip(WAKE_STRIP)
+        return None
+
+    def _segment_candidate_text(self, text: str) -> str:
+        if not self._semantic_turns:
+            return text
+        command = self._readdressed_command(text)
+        return self._semantic_text + " " + text if command is None else command
+
+    def _unadmitted_floor_text(self) -> str:
+        if (self.mode == "wake" and not self._wake_open and not self._wake_pending
+                and not self._desktop_echo_only and not self._mode_waiting_for_stop
+                and self._desktop_floor_open() and not self._wake_prefix_truncated):
+            return self._wake_prefix
+        return ""
+
     def turn_pending(self) -> bool:
-        """True while the current speech cannot end a turn: no words, a dangling
-        end, or only the wake-word address (Realtime keeps it in the text)."""
-        text = self._user_speaking_buffer
-        if self._semantic_turns:
-            text = self._semantic_text + " " + text
+        text = self._unadmitted_floor_text() or self._segment_candidate_text(self._user_speaking_buffer)
         address = self._wake_pattern.sub("", text)
-        # A bare "okay" or "hey" is not an address without the wake word.
-        return turn_text_pending(text) or (address != text and _WAKE_LEAD.fullmatch(address) is not None)
+        lead = _DESKTOP_WAKE_LEAD if self._segment_start_only else _WAKE_LEAD
+        return turn_text_pending(text) or (address != text and lead.fullmatch(address) is not None)
 
     def turn_short_reply(self) -> bool:
-        """True when the command text, without the wake-word address, is
-        exactly one complete short reply ("yes", "never mind")."""
-        text = self._user_speaking_buffer
-        if self._semantic_turns:
-            text = self._semantic_text + " " + text
+        floor = self._unadmitted_floor_text()
+        if floor:
+            if self._stop_control(floor) or turn_text_short_reply(floor):
+                return True
+            if len(floor.split()) >= 3 and self._desktop_natural_command(final=True) is None:
+                return True
+        text = self._segment_candidate_text(self._user_speaking_buffer)
         return turn_text_short_reply(self._wake_pattern.sub(" ", text))
 
     def _reply_playing(self) -> bool:
         return self._bot_speaking or bool(self._playback is not None and self._playback._reply_active)
 
     def is_backchannel(self, text: str) -> bool:
-        # Realtime only, and only over a reply: an addressed wake command and
-        # an answer to a finished reply stay ordinary speech.
         return self.mode == "realtime" and self._reply_playing() and super().is_backchannel(text)
 
     def _backchannel_prefix(self, text: str) -> bool:
         cleaned = self.clean_text(text)
-        return bool(cleaned) and any(phrase.startswith(cleaned) for phrase in self.backchannel_phrases_nopc)
+        if self._playback is None:
+            return bool(cleaned) and any(phrase.startswith(cleaned) for phrase in self.backchannel_phrases_nopc)
+        cleaned = cleaned.replace(" ", "")
+        return bool(cleaned) and any(phrase.replace(" ", "").startswith(cleaned)
+                                     for phrase in self.backchannel_phrases_nopc)
 
     async def _close_wake(self) -> None:
+        self.close_follow_up("reset")
         timeout, self._wake_timeout = self._wake_timeout, None
         if timeout is not None and timeout is not asyncio.current_task():
             await self.cancel_task(timeout)
         await self._reset_wake_scan(segment_start=not self._vad_user_speaking)
         self._wake_open = False
+        self._wake_opened_at = 0.0
+        self._wake_tail_re = None
+        self._wake_tail_until = 0.0
         self._wake_spotted = False
+        self._wake_target = "executive"
+        self._pending_wake_target = "executive"
+        self._desktop_barge_in = False
+        self._desktop_onset_reply = None
+        self._desktop_input_generation = None
+        self._desktop_interrupted_reply = {}
+        self._reset_desktop_echo()
         self._wake_cue_eligible = False
+        self._segment_readdress = self._semantic_readdressed = False
+
+    async def _abort_runaway_wake(self, reason: str) -> None:
+        self._clear_semantic()
+        await self._cancel_transcript_timeout()
+        self._user_speaking_buffer = ""
+        waiting = self._vad_user_speaking
+        had_started = self._have_sent_user_started_speaking
+        await self._close_wake()
+        self._mode_waiting_for_stop = waiting
+        if self._timing is not None:
+            self._timing.discard()
+        if had_started:
+            await self._handle_user_interruption(UserStoppedSpeakingFrame())
+            self._have_sent_user_started_speaking = False
+        self._emit("wake_idle", reason=reason, mode_revision=self.mode_revision)
 
     async def _expire_wake(self) -> None:
         try:
@@ -1425,44 +2173,182 @@ class ObsidienceNeMoTurnTakingService(NeMoTurnTakingService):
             if self._wake_timeout is asyncio.current_task():
                 self._wake_timeout = None
 
-    def follow_up(self, reply: tuple[int, int]) -> bool:
-        """A spoken question has finished playing: open the command window as
-        the name said alone would (owner, 2026-10-14). False in Realtime mode
-        or with a window already open; the closing cue then plays as before."""
-        if self.mode != "wake" or self._wake_open or self._mode_waiting_for_stop:
-            return False
-        self.create_task(self._open_follow_up(reply), name="wake-follow-up")
-        return True
-
-    async def _open_follow_up(self, reply: tuple[int, int]) -> None:
-        # Its own task, like _confirm_wake: the output's audio task reported
-        # the end and must never be the one an interruption cancels mid-open.
-        # A newer reply, cancellation, mode change or stop has moved the epoch.
+    def follow_up(self, reply: tuple[int, int], *, quiet: bool = False,
+                  target: str = "executive", question: str | None = None,
+                  wait_secs: float | None = None) -> bool:
         playback = self._playback
         if (self.mode != "wake" or self._wake_open or self._mode_waiting_for_stop
                 or playback is None or (playback.generation, playback.epoch) != reply):
+            return False
+        self.close_follow_up("superseded")
+        resolved_target = str(target or "executive").strip().lower() or "executive"
+        resolved_wait = (
+            float(wait_secs)
+            if wait_secs is not None and float(wait_secs) > 0.0
+            else (SQUANCHER_FOLLOW_UP_SECS if resolved_target == "squancher" else float(WAKE_COMMAND_WAIT_SECS))
+        )
+        self._follow_up_reply = reply
+        self._follow_up_wait_secs = resolved_wait
+        self._follow_up_until = time.monotonic() + resolved_wait
+        self._follow_up_target = resolved_target
+        if question is not None:
+            self._follow_up_question = str(question)
+        else:
+            self._follow_up_question = (
+                "" if (quiet and resolved_target == "executive") else playback._last_text
+            )
+        self._follow_up_mode_revision = self.mode_revision
+        return True
+
+    def close_follow_up(self, reason: str, *, reply: tuple[int, int] | None = None) -> None:
+        if reply is not None and self._follow_up_reply != reply:
             return
-        await self._open_wake("", cue_name="follow_up")
-        if self._have_sent_user_started_speaking and not self._vad_user_speaking:
-            # Nobody spoke: end the opening edge as the name's own VAD stop
-            # does, so the answer is the next utterance with its own timing.
-            await self._handle_user_interruption(UserStoppedSpeakingFrame())
-            self._have_sent_user_started_speaking = False
-            if self._timing is not None:
-                self._timing.discard()
+        reply, opened = self._follow_up_reply, self._follow_up_open
+        revision, target = self._follow_up_mode_revision, self._follow_up_target
+        self._follow_up_reply, self._follow_up_until = None, 0.0
+        self._follow_up_wait_secs = float(WAKE_COMMAND_WAIT_SECS)
+        self._follow_up_question, self._follow_up_open = "", False
+        self._follow_up_target = "executive"
+        self._follow_up_opened_at = 0.0
+        timeout, self._follow_up_timeout = self._follow_up_timeout, None
+        if timeout is not None and timeout is not asyncio.current_task():
+            timeout.cancel()
+        if opened and reply is not None:
+            self._emit("follow_up_closed", generation=reply[0], epoch=reply[1],
+                       mode_revision=revision, reason=reason, target=target)
+
+    def open_follow_up(self, reply: tuple[int, int], *, finished: bool = False) -> None:
+        playback = self._playback
+        if (self.mode != "wake" or self._wake_open or self._mode_waiting_for_stop
+                or not self._follow_up_question or self._follow_up_reply != reply
+                or self._follow_up_mode_revision != self.mode_revision
+                or playback is None or (playback.generation, playback.epoch) != reply):
+            return
+        if not self._follow_up_open:
+            self._follow_up_open = True
+            self._follow_up_opened_at = time.monotonic()
+            self._emit("follow_up_open", generation=reply[0], epoch=reply[1],
+                       mode_revision=self.mode_revision, playback_id=playback._playing,
+                       target=self._follow_up_target)
+        elif not finished:
+            return
+        self._follow_up_until = time.monotonic() + self._follow_up_wait_secs
+        timeout = self._follow_up_timeout
+        if timeout is not None:
+            timeout.cancel()
+        self._follow_up_timeout = self.create_task(
+            self._expire_follow_up(reply), name="question-answer-window")
+
+    def _question_answer_open(self) -> bool:
+        playback = self._playback
+        reply = self._follow_up_reply
+        if (not self._follow_up_open or reply is None or self.mode != "wake"
+                or self._follow_up_mode_revision != self.mode_revision
+                or playback is None or reply != (playback.generation, playback.epoch)):
+            return False
+        now = time.monotonic()
+        return now < self._follow_up_until or (
+            self._desktop_onset_reply == reply
+            and self._segment_onset_at <= self._follow_up_until
+            and now < self._follow_up_until + SMART_TURN_PENDING_SECS)
+
+    def _fresh_question_answer(self) -> bool:
+        return (self._question_answer_open() and self._vad_user_speaking
+                and self._desktop_onset_reply == self._follow_up_reply
+                and self._segment_onset_at >= self._follow_up_opened_at)
+
+    async def _expire_follow_up(self, reply: tuple[int, int]) -> None:
+        try:
+            await asyncio.sleep(max(0.0, self._follow_up_until - time.monotonic()))
+            if self._follow_up_reply != reply:
+                return
+            if self._vad_user_speaking and self._question_answer_open():
+                await asyncio.sleep(max(0.0, self._follow_up_until
+                                        + SMART_TURN_PENDING_SECS - time.monotonic()))
+            if self._follow_up_reply == reply:
+                self.close_follow_up("expired")
+        finally:
+            if self._follow_up_timeout is asyncio.current_task():
+                self._follow_up_timeout = None
+
+    def _desktop_natural_command(self, *, final: bool = False) -> str | None:
+        if self._playback is None or self._wake_prefix_truncated:
+            return None
+        text = self._wake_prefix.lstrip(WAKE_STRIP)
+        if not self._desktop_floor_open():
+            if final and re.fullmatch(r"open (?:wow|ow)[.!]?", " ".join(self._wake_prefix.casefold().split())):
+                return "open WoW"
+            return None
+        if self._stop_control(text):
+            return text if final else None
+        if self._question_answer_open():
+            opened_floor = self._follow_up_opened_at - (
+                EXTERNAL_FOLLOW_UP_ONSET_GRACE_SECS
+                if self._follow_up_target != "executive"
+                else 0.0
+            )
+            if ((not self._vad_user_speaking or self._segment_onset_at >= opened_floor)
+                    and any(character.isalnum() for character in text)):
+                return text
+        normalized = _turn_words(text)
+        normalized = re.sub(r"^(?:(?:uh|um|erm|er|hmm|hm) ){1,2}", "", normalized)
+        words = normalized.split()
+        if not final and text[-1:].isalnum():
+            words = words[:-1]
+        directed = " ".join(words)
+        if len(words) >= (2 if final else 3) and _DIRECTED_REQUEST.match(directed):
+            return text
+        if not final:
+            return None
+        if normalized in {"why not", "how so", "what time", "what happened", "what next"}:
+            return text
+        return None
 
     async def _handle_transcription(self, frame, direction) -> None:
-        # STT stays resident. Unaddressed words never enter NeMo's command
-        # buffer, interruption frames, UI events or the conversation owner.
         if self._mode_waiting_for_stop:
             return
+        text = self._defer_desktop_echo(frame.text)
+        if text is None:
+            return
+        frame.text = text
+        if self._playback is not None and self._desktop_input_generation is None:
+            self._desktop_input_generation = self._playback.generation
+            self._desktop_interrupted_reply = self._playback.interrupted_reply()
         if self.mode == "wake" and not self._wake_open:
             command = await self._wake_delta(frame.text)
+            natural_command = (
+                self._desktop_natural_command()
+                if command is None and not self._wake_pending else None
+            )
+            natural = natural_command is not None
+            if natural:
+                command = natural_command
+                if (not self._question_answer_open()
+                        and (self._desktop_barge_in or self._playback._reply_active)
+                        and self._backchannel_prefix(command)):
+                    return
+                if not any(character.isalnum() for character in command):
+                    return
             if command is None:
                 return
-            frame.text = await self._open_wake(command)
-        if self._wake_open and not self._user_speaking_buffer.strip():
-            # NeMo may return punctuation after the name in a later delta.
+            follow_up_target = self._follow_up_target if self._question_answer_open() else None
+            frame.text = (await self._open_wake(command, quiet=True, target=follow_up_target) if natural
+                          else await self._open_wake(command))
+        if (self._wake_open and not self._user_speaking_buffer.strip()
+                and not (self._segment_readdress and frame.text.lstrip().startswith(WAKE_QUOTES))):
+            if self._wake_tail_re is not None:
+                if time.monotonic() <= self._wake_tail_until:
+                    stripped_tail = self._wake_tail_re.sub("", frame.text, count=1)
+                    if stripped_tail != frame.text:
+                        frame.text = stripped_tail
+                        self._wake_tail_re = None
+                        self._wake_tail_until = 0.0
+                    elif any(ch.isalnum() for ch in frame.text):
+                        self._wake_tail_re = None
+                        self._wake_tail_until = 0.0
+                else:
+                    self._wake_tail_re = None
+                    self._wake_tail_until = 0.0
             frame.text = frame.text.lstrip(WAKE_STRIP)
         if self._wake_open and any(character.isalnum() for character in frame.text):
             timeout, self._wake_timeout = self._wake_timeout, None
@@ -1473,6 +2359,29 @@ class ObsidienceNeMoTurnTakingService(NeMoTurnTakingService):
             await super()._handle_transcription(frame, direction)
 
     async def _handle_completed_text(self, completed_text, direction, is_final=True):
+        if is_final and self._stop_control(completed_text):
+            self._completed_pushed = True
+            self._emit("conversation_interrupt", action="stop",
+                       generation=(self._desktop_input_generation
+                                   if self._desktop_input_generation is not None
+                                   else self._playback.generation),
+                       mode_revision=self.mode_revision,
+                       speech_sequence=self._timing.sequence if self._timing else 0,
+                       **self._desktop_interrupted_reply)
+            self._clear_semantic()
+            self._desktop_barge_in = False
+            await self._close_wake()
+            return
+        if is_final:
+            command = self._readdressed_command(completed_text, final=True, update_target=True)
+            if command is not None:
+                self._clear_semantic()
+                self._semantic_readdressed = True
+                completed_text = command
+                if not command:
+                    self._completed_pushed = True
+                    if self._wake_timeout is None:
+                        self._wake_timeout = self.create_task(self._expire_wake(), name="wake-command-window")
         if not any(character.isalnum() for character in completed_text):
             return
         self._completed_pushed = True
@@ -1484,6 +2393,8 @@ class ObsidienceNeMoTurnTakingService(NeMoTurnTakingService):
         if isinstance(frame, (UserStartedSpeakingFrame, UserStoppedSpeakingFrame,
                               StartInterruptionFrame, TranscriptionFrame)):
             frame.metadata["obsidience_mode_revision"] = self.mode_revision
+            if self._wake_target != "executive":
+                frame.metadata["obsidience_wake_target"] = self._wake_target
         if (self._timing is not None and self._timing.sequence > 0
                 and isinstance(frame, (UserStartedSpeakingFrame, UserStoppedSpeakingFrame, StartInterruptionFrame))):
             frame.metadata["obsidience_speech_sequence"] = self._timing.sequence
@@ -1495,6 +2406,19 @@ class ObsidienceNeMoTurnTakingService(NeMoTurnTakingService):
                 and isinstance(frame, TranscriptionFrame) and frame.text.strip()
                 and not (frame.text.startswith("(") and frame.text.endswith(")"))):
             text = " ".join((self._semantic_text + " " + frame.text).split())
+            self._semantic_segments += 1
+            wake_expired = (
+                self.mode == "wake" and self._wake_open
+                and (
+                    len(text) > SEMANTIC_TEXT_MAX_CHARS
+                    or self._semantic_segments > SEMANTIC_MAX_SEGMENTS
+                    or (self._wake_opened_at > 0.0
+                        and time.monotonic() - self._wake_opened_at > WAKE_WINDOW_MAX_SECS)
+                )
+            )
+            if wake_expired:
+                await self._abort_runaway_wake("runaway_limit")
+                return
             if len(text) > SEMANTIC_TEXT_MAX_CHARS:
                 self._clear_semantic()
                 await self._close_wake()
@@ -1503,23 +2427,18 @@ class ObsidienceNeMoTurnTakingService(NeMoTurnTakingService):
             self._semantic_text = text
             timing = frame.metadata.get("obsidience_speech_timing")
             if timing is not None:
-                # Keep the latest segment that actually supplied words.
-                # A noise-only refresh must not replace its endpoint evidence.
                 self._semantic_timing = timing
             self._candidate_revision += 1
             self._candidate_sequence = self._timing.sequence if self._timing else 0
             self._candidate_ready = True
-            # The address chirped once; later segments remain in its window
-            # without presenting another opening cue.
             self._wake_cue_eligible = False
             frame.text = self._semantic_text
             frame.metadata["obsidience_candidate_revision"] = self._candidate_revision
             frame.metadata["obsidience_speech_sequence"] = self._candidate_sequence
+            if self._semantic_readdressed:
+                frame.metadata["obsidience_readdressed"] = True
+                self._semantic_readdressed = False
         if isinstance(frame, StartInterruptionFrame):
-            # Only the window's first interruption presents its opening cue. A
-            # later segment in the same window (the answer after a follow-up
-            # chirp, a command after "Computer" and a pause) starts with its own
-            # interruption and must not chirp again (owner, 2026-10-19: double beep).
             frame.metadata["obsidience_wake_ready"] = self._wake_cue_eligible and not self._wake_cue_offered
             self._wake_cue_offered |= self._wake_cue_eligible
         await super().push_frame(frame, direction)
@@ -1529,10 +2448,21 @@ class ObsidienceNeMoTurnTakingService(NeMoTurnTakingService):
         frame: VADUserStartedSpeakingFrame,
         direction: FrameDirection,
     ) -> None:
-        """Keep VAD provisional until recognized speech confirms interruption."""
-
         self._vad_user_speaking = True
-        self._segment_onset_at = time.monotonic()
+        self._reset_desktop_echo()
+        self._desktop_barge_in = bool(self._playback is not None and self._playback._reply_active)
+        playback = self._playback
+        reply = (playback.generation, playback.epoch) if playback is not None else None
+        onset_ns = frame.metadata.get("obsidience_onset_ns") if self._follow_up_question else None
+        self._segment_onset_at = (onset_ns / 1e9 if type(onset_ns) is int and onset_ns > 0
+                                  else time.monotonic())
+        self._desktop_onset_reply = (reply if self._desktop_barge_in or (
+            reply is not None and self._follow_up_reply == reply
+            and self._segment_onset_at < self._follow_up_until) else None)
+        self._desktop_input_generation = (self._playback.generation if self._playback is not None else None)
+        self._desktop_interrupted_reply = (self._playback.interrupted_reply() if self._playback is not None else {})
+        if not self._user_speaking_buffer.strip():
+            self._segment_readdress = self.mode == "wake" and self._wake_open and bool(self._semantic_text)
         self._invalidate_candidate()
         if self._timing is not None:
             self._timing.onset(frame.metadata.get("obsidience_onset_ns"))
@@ -1548,13 +2478,8 @@ class ObsidienceNeMoTurnTakingService(NeMoTurnTakingService):
         try:
             await asyncio.sleep(TRANSCRIPT_IDLE_SECS)
             if self._smart_turn and self.turn_pending():
-                # The same bound as a VAD pause that ends on a dangling word.
                 await asyncio.sleep(SMART_TURN_PENDING_SECS - TRANSCRIPT_IDLE_SECS)
             if self._user_speaking_buffer.strip() and not self._vad_user_speaking:
-                # A gap in recognized words is not silence while VAD still
-                # hears speech. Keep the fallback for late, unvoiced ASR only.
-                # The endpoint has won. Disarm it before the first await so a
-                # real VAD edge cannot cancel NeMo halfway through finalizing.
                 self._transcript_timeout = None
                 await self.push_frame(
                     VADUserStoppedSpeakingFrame(), direction=FrameDirection.UPSTREAM,
@@ -1568,27 +2493,35 @@ class ObsidienceNeMoTurnTakingService(NeMoTurnTakingService):
             if self._transcript_timeout is asyncio.current_task():
                 self._transcript_timeout = None
 
-    def _early_final(self, frame: SpeechEarlyFinalFrame) -> None:
-        """Offer the words a final would carry now; no turn state changes."""
+    async def _early_final(self, frame: SpeechEarlyFinalFrame) -> None:
         if self._mode_waiting_for_stop:
             return
+        if self._wake_open and self._wake_target != "executive":
+            return
+        if self._playback is not None and self._desktop_echo_only:
+            return
         if self.mode == "wake" and not self._wake_open:
-            # As the VAD stop does: silence after a trailing name addresses it.
             heard = self._wake_prefix + frame.text
             decision, end, _, _ = classify_wake(heard, self._wake_address, self._wake_scanned,
-                                                self._wake_pattern, final=True)
+                                                self._wake_pattern, final=True,
+                                                segment_start_only=self._segment_start_only)
             if decision != "accept":
                 return
+            await self._confirm_wake_spot()
             command = heard[end:]
         else:
             command = self._user_speaking_buffer + frame.text
             if (self.mode == "realtime" and not self._have_sent_user_started_speaking
                     and self._reply_playing() and self._backchannel_prefix(" ".join(command.split()))):
-                return  # As partials: an acknowledgement over a reply is not a turn.
-        command = command.lstrip(WAKE_STRIP)
-        if not any(character.isalnum() for character in command):
+                return
+        text = self._readdressed_command(command, final=True)
+        if text is None:
+            command = command.lstrip(WAKE_STRIP)
+            if not any(character.isalnum() for character in command):
+                return
+            text = self._semantic_text + " " + command if self._semantic_turns else command
+        if not any(character.isalnum() for character in text) or self._stop_control(text):
             return
-        text = (self._semantic_text + " " + command) if self._semantic_turns else command
         self._emit("speech_early_final", text=" ".join(text.split())[:SEMANTIC_TEXT_MAX_CHARS],
                    speech_sequence=self._timing.sequence if self._timing else 0,
                    candidate_revision=self._candidate_revision, mode_revision=self.mode_revision,
@@ -1597,14 +2530,15 @@ class ObsidienceNeMoTurnTakingService(NeMoTurnTakingService):
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         if (isinstance(frame, InputAudioRawFrame) and self._wake_spotter is not None
                 and self.mode == "wake" and self._wake_spotter.process(frame.audio)):
-            await self._spot_wake()
+            self._spot_wake()
         if isinstance(frame, SpeechAdmissionFrame):
             await self._admit_speech(frame)
             return
         if isinstance(frame, SpeechEarlyFinalFrame):
-            self._early_final(frame)
+            await self._early_final(frame)
             return
         if isinstance(frame, SpeechResetFrame):
+            self.close_follow_up("reset")
             if not self._semantic_turns:
                 return
             self._clear_semantic()
@@ -1636,16 +2570,10 @@ class ObsidienceNeMoTurnTakingService(NeMoTurnTakingService):
                              and not self._user_speaking_buffer.strip()
                              and not self._mode_waiting_for_stop)
         if refresh_candidate and self._timing is not None:
-            # A noise-only VAD edge invalidated the old verdict. Re-offer the
-            # held words with its new identity only after capture stops, while
-            # keeping the actual spoken text's timestamps.
             self._timing.discard()
         if (isinstance(frame, VADUserStoppedSpeakingFrame) and self._smart_turn
                 and frame.metadata.get("obsidience_asr_tail_frames", 0) > 0
                 and any(c.isalnum() for c in self._user_speaking_buffer) and self.turn_pending()):
-            # The decoded ASR tail ended mid-phrase ("turn the"). NeMo has reset,
-            # but the turn stays open: later words join this text, or the
-            # transcript fallback ends it at the same pending bound.
             self._vad_user_speaking = False
             await self._cancel_transcript_timeout()
             await self.push_frame(frame, direction)
@@ -1654,17 +2582,41 @@ class ObsidienceNeMoTurnTakingService(NeMoTurnTakingService):
             )
             return
         if isinstance(frame, VADUserStoppedSpeakingFrame):
-            if (self.mode == "wake" and not self._wake_open
-                    and self._wake_pending):
-                # Silence after a trailing name confirms the explicit address.
+            if self._desktop_echo_only and self._fresh_question_answer():
+                held = self._desktop_echo_text
+                words = _echo_words(held)
+                references = self._playback.echo_references() + [self._desktop_echo_reference]
+                if (words and words != _echo_words(self._playback._last_text)
+                        and all(words != ref for ref in references)):
+                    self._desktop_echo_decided = True
+                    self._desktop_echo_only = False
+                    self._desktop_echo_text = ""
+                    await self._handle_transcription(
+                        InterimTranscriptionFrame(held, "", time_now_iso8601()), direction)
+            if (self.mode == "wake" and not self._wake_open and not self._wake_pending
+                    and not self._desktop_echo_only and not self._mode_waiting_for_stop):
+                command = self._desktop_natural_command(final=True)
+                if command is not None:
+                    follow_up_target = self._follow_up_target if self._question_answer_open() else None
+                    opened = await self._open_wake(command, quiet=True, target=follow_up_target)
+                    await self._handle_transcription(
+                        InterimTranscriptionFrame(opened, "", time_now_iso8601()), direction)
+            if self._desktop_echo_command_at is not None:
+                suffix = self._desktop_echo_text[self._desktop_echo_command_at:].lstrip(WAKE_STRIP)
+                self._desktop_echo_decided = True
+                self._desktop_echo_only = False
+                self._desktop_echo_command_at = None
+                self._desktop_echo_text = ""
+                if suffix:
+                    await self._handle_transcription(
+                        InterimTranscriptionFrame(suffix, "", time_now_iso8601()), direction)
+            if self.mode == "wake" and not self._wake_open and self._wake_pending:
                 command = self._classify_wake(final=True)
                 if command is not None:
                     opened = await self._open_wake(command)
                     if opened.strip():
                         await self._handle_completed_text(opened, direction)
             if self._wake_spotted and not self._wake_open:
-                # ASR never accepted the spotted name; the empty stop below
-                # ends the provisional speech edge.
                 self._wake_spotted = False
                 self._wake_cue_eligible = False
                 self._emit("wake_spot_dropped", mode_revision=self.mode_revision)
@@ -1693,6 +2645,15 @@ class ObsidienceNeMoTurnTakingService(NeMoTurnTakingService):
         self._completed_pushed = False
 
         await super().process_frame(frame, direction)
+        if isinstance(frame, VADUserStoppedSpeakingFrame):
+            self._segment_readdress = False
+            self._desktop_barge_in = False
+            self._desktop_onset_reply = None
+            if self._follow_up_open and time.monotonic() >= self._follow_up_until:
+                self.close_follow_up("expired")
+            self._desktop_input_generation = None
+            self._desktop_interrupted_reply = {}
+            self._reset_desktop_echo()
 
         if refresh_candidate and self._semantic_text and not self._vad_user_speaking:
             self._candidate_revision += 1
@@ -1702,6 +2663,7 @@ class ObsidienceNeMoTurnTakingService(NeMoTurnTakingService):
                  speech_sequence=self._candidate_sequence,
                  candidate_revision=self._candidate_revision, mode_revision=self.mode_revision,
                  refreshed=True,
+                 **({"target": self._wake_target} if self._wake_target != "executive" else {}),
                  **({"speech_timing": {**self._semantic_timing,
                        "speech_sequence": self._candidate_sequence}}
                     if self._semantic_timing else {}))
@@ -1710,8 +2672,6 @@ class ObsidienceNeMoTurnTakingService(NeMoTurnTakingService):
             await self._handle_user_interruption(UserStoppedSpeakingFrame())
             self._have_sent_user_started_speaking = False
         if had_words and not self._user_speaking_buffer.strip() and not self._completed_pushed:
-            # NeMo dropped a backchannel over the reply. It clears its started
-            # flag without a stop edge, which would latch user speech.
             if self._timing is not None:
                 self._timing.discard()
             if had_sent and not self._have_sent_user_started_speaking:
@@ -1724,19 +2684,23 @@ class ObsidienceNeMoTurnTakingService(NeMoTurnTakingService):
             return
         if (not self._have_sent_user_started_speaking and self._reply_playing()
                 and self.mode == "realtime" and self._backchannel_prefix(transcript)):
-            # A short acknowledgement must not interrupt the reply. NeMo drops
-            # it at the VAD stop; any further word makes it ordinary speech.
             return
         if self._timing is not None:
             self._timing.partial()
         if not self._have_sent_user_started_speaking:
             await self._handle_user_interruption(UserStartedSpeakingFrame())
             self._have_sent_user_started_speaking = True
-        partial = (" ".join((self._semantic_text + " " + transcript).split())
-                   if self._semantic_turns else transcript)
-        self._emit("transcript_partial", text=partial,
-             mode_revision=self.mode_revision,
-             **({"speech_sequence": self._timing.sequence} if self._timing else {}))
+        partial = " ".join(self._segment_candidate_text(transcript).split())
+        if (self.mode == "wake" and self._wake_open
+                and (len(partial) > SEMANTIC_TEXT_MAX_CHARS
+                     or (self._wake_opened_at > 0.0
+                         and time.monotonic() - self._wake_opened_at > WAKE_WINDOW_MAX_SECS))):
+            await self._abort_runaway_wake("runaway_limit")
+            return
+        if partial:
+            self._emit("transcript_partial", text=partial,
+                 mode_revision=self.mode_revision,
+                 **({"speech_sequence": self._timing.sequence} if self._timing else {}))
         await self._cancel_transcript_timeout()
         self._transcript_timeout = self.create_task(
             self._close_unvoiced_transcript(direction),
@@ -1744,8 +2708,56 @@ class ObsidienceNeMoTurnTakingService(NeMoTurnTakingService):
         )
 
 
+@dataclass
+class RenderedSpeechFrame(Frame):
+    """One native Pocket text chunk, ordered immediately before its PCM."""
+
+    text: str
+    binding: dict | None
+
+
 class SentencePauseFrame(TTSAudioRawFrame):
     """Silence between two sentences of one reply; discarded like its reply's audio."""
+
+
+_TTS_CLAUSE_START = re.compile(
+    r"^(?:and|but|or|because|although|while|when|which|that|who|"
+    r"(?:can|could|may|might|will|would|should|must) also)\b", re.IGNORECASE,
+)
+
+
+def _desktop_tts_parts(model: TTSModel, text: str) -> list[str]:
+    """Split only desktop prompts that Pocket's punctuation splitter cannot fit."""
+    tokenizer = model.flow_lm.conditioner.tokenizer
+    options = (model.pad_with_spaces_for_short_inputs, model.remove_semicolons,
+               model.append_terminal_punctuation, model.capitalize_first_letter,
+               model.replace_characters)
+
+    def fits(part: str) -> bool:
+        prepared, _ = prepare_text_prompt(part, *options)
+        return len(tokenizer.encode(prepared.strip())) <= MAX_TOKEN_PER_CHUNK
+
+    if fits(text) or all(fits(part) for part in split_into_best_sentences(
+        tokenizer, text, MAX_TOKEN_PER_CHUNK, *options,
+    )):
+        return [text]
+
+    words = text.split()
+    parts = []
+    start = 0
+    while start < len(words):
+        end = start + 1
+        while end < len(words) and fits(" ".join(words[start:end + 1])):
+            end += 1
+        if end < len(words):
+            for boundary in range(end, start + (end - start) // 2, -1):
+                if (words[boundary - 1].endswith((",", ";", ":", ".", "!", "?", "…", "—"))
+                        or _TTS_CLAUSE_START.match(" ".join(words[boundary:boundary + 2]))):
+                    end = boundary
+                    break
+        parts.append(" ".join(words[start:end]))
+        start = end
+    return parts
 
 
 # Pocket may hold a vowel or drone instead of reaching EOS. Stop a chunk
@@ -1917,13 +2929,14 @@ class PocketTTSService(TTSService):
         self._playback = playback
         self._timing = None
         self._output_binding = None
+        self._chunk_voice = voice
         # The previous chunk's reply identity and whether it ended a sentence.
         self._previous_chunk: tuple | None = None
         config = root / "english.yaml"
         self._voices_root = root / "voices"
-        voice_path = root / "voices" / f"{voice}.safetensors"
-        if not config.is_file() or not voice_path.is_file():
-            raise FileNotFoundError("Pocket TTS config or selected voice is missing")
+        voice_path = voice_state_path(root, voice)
+        if not config.is_file():
+            raise FileNotFoundError("Pocket TTS config is missing")
         # Small streaming batches start sooner without a 16-thread CPU pool.
         # Four threads also preserve the GPU ASR's measured batch latency.
         torch.set_num_threads(max(1, min(4, (os.cpu_count() or 8) // 2)))
@@ -1932,13 +2945,44 @@ class PocketTTSService(TTSService):
         self._model = TTSModel.load_model(
             config=config,
             temp=0.3,
-            sampler_decode_steps=5 if voice == "starfleet" else 1,
+            sampler_decode_steps=1,
             # Pocket's dynamic int8 for the FlowLM transformer's attention and FFN.
             quantize=CONFIG.extras.get("realtime_tts_quantize", False) is True,
         )
         self._model.to("cpu")
-        self._voice_state = self._model.get_state_for_audio_prompt(str(voice_path))
+        state = self._model.get_state_for_audio_prompt(voice_path)
+        if not state:
+            raise ValueError("Pocket voice state is empty")
+        self._startup_voice = voice
+        self._desktop_voices = {voice: state}
         self._synthesis_lock = _PrioritySynthesisLock()
+
+    async def load_desktop_voice(self, voice: str) -> None:
+        """Load a local voice while leaving selection and active synthesis alone."""
+        path = voice_state_path(self._voices_root.parent, voice)
+        if voice in self._desktop_voices:
+            return
+        # Loading a safetensors path only reads CPU tensors. Pocket's shared
+        # model state and synthesis settings are untouched by this import.
+        state = await asyncio.to_thread(self._model.get_state_for_audio_prompt, path)
+        reference = self._desktop_voices[self._startup_voice]
+        if not state or state.keys() != reference.keys():
+            raise ValueError("Incompatible Pocket voice state")
+        for name, tensors in reference.items():
+            candidate = state[name]
+            if candidate.keys() != tensors.keys():
+                raise ValueError("Incompatible Pocket voice state")
+            for key, tensor in tensors.items():
+                value = candidate[key]
+                # Reference duration changes the cache's sequence dimension.
+                shape = value.shape[:2] + value.shape[3:] if key == "cache" else value.shape
+                expected = tensor.shape[:2] + tensor.shape[3:] if key == "cache" else tensor.shape
+                if value.ndim != tensor.ndim or value.dtype != tensor.dtype or shape != expected:
+                    raise ValueError("Incompatible Pocket voice state")
+        self._desktop_voices[voice] = state
+
+    def has_desktop_voice(self, voice: object) -> bool:
+        return isinstance(voice, str) and voice in self._desktop_voices
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         if isinstance(frame, TTSSpeakFrame):
@@ -1946,13 +2990,17 @@ class PocketTTSService(TTSService):
                 return  # A superseded chunk queued behind synthesis is never voiced.
             self._timing = frame.metadata.get("obsidience_timing")
             self._output_binding = frame.metadata.get("obsidience_output")
+            self._chunk_voice = frame.metadata.get("obsidience_voice") or self._startup_voice
         await super().process_frame(frame, direction)
 
     async def run_tts(self, text: str) -> AsyncGenerator[Frame, None]:
-        clean = " ".join(text.split())[:4_000]
+        clean = " ".join(text.split())
         if not clean:
             return
 
+        voice = self._chunk_voice
+        voice_state = self._desktop_voices[voice]
+        gain = HAL_TTS_GAIN if voice.casefold() == "hal" else TTS_GAIN
         timing = self._timing
         output_binding = dict(self._output_binding) if isinstance(self._output_binding, dict) else None
         if timing is not None:
@@ -1968,7 +3016,7 @@ class PocketTTSService(TTSService):
         pcm_bytes = 0
 
         loop = asyncio.get_running_loop()
-        queue: asyncio.Queue[bytes | BaseException | None] = asyncio.Queue(maxsize=8)
+        queue: asyncio.Queue[bytes | tuple[str, dict | None] | BaseException | None] = asyncio.Queue(maxsize=8)
         cancelled = threading.Event()
         halt = threading.Event()
         truncated = threading.Event()
@@ -1994,16 +3042,48 @@ class PocketTTSService(TTSService):
             try:
                 if not self._synthesis_lock.acquire(priority=True, cancel=cancelled):
                     return
+                decode_steps = self._model.sampler_decode_steps
+                orig_temp = getattr(self._model, "temp", 0.3)
                 try:
                     if cancelled.is_set():
                         return
                     # Stop cooperatively and drain the generator so Pocket joins
                     # its decoder before another consumer acquires this model.
-                    stream = self._model.generate_audio_stream(self._voice_state, clean, stop=halt)
-                    for samples in _bounded_tts_samples(stream, clean, halt, note_cut):
-                        if not cancelled.is_set():
-                            put(_speech_pcm(samples))
+                    vc = voice.casefold()
+                    self._model.sampler_decode_steps = 5 if vc == "starfleet" else (2 if vc == "squancher" else 1)
+                    if vc == "squancher" and hasattr(self._model, "temp"):
+                        self._model.temp = 0.45
+                    for part in _desktop_tts_parts(self._model, clean):
+                        # The native generator splits these same chunks and
+                        # copies voice state for each. Expose that boundary so
+                        # queued future sentences cannot suppress owner speech.
+                        native_parts = split_into_best_sentences(
+                            self._model.flow_lm.conditioner.tokenizer, part, MAX_TOKEN_PER_CHUNK,
+                            self._model.pad_with_spaces_for_short_inputs,
+                            remove_semicolons=self._model.remove_semicolons,
+                            append_terminal_punctuation=self._model.append_terminal_punctuation,
+                            capitalize_first_letter=self._model.capitalize_first_letter,
+                            replace_characters=self._model.replace_characters,
+                        )
+                        for rendered in native_parts:
+                            if cancelled.is_set() or halt.is_set():
+                                break
+                            if not put((rendered, output_binding)):
+                                break
+                            stream = self._model.generate_audio_stream(voice_state, rendered, stop=halt)
+                            produced = False
+                            for samples in _bounded_tts_samples(stream, rendered, halt, note_cut):
+                                produced = True
+                                if not cancelled.is_set():
+                                    put(_speech_pcm(samples, gain=gain))
+                            if not produced and not halt.is_set():
+                                raise RuntimeError("Pocket TTS generated no speech for a text part")
+                        if cancelled.is_set() or halt.is_set():
+                            break
                 finally:
+                    self._model.sampler_decode_steps = decode_steps
+                    if hasattr(self._model, "temp"):
+                        self._model.temp = orig_temp
                     self._synthesis_lock.release()
                 if truncated.is_set() and not cancelled.is_set():
                     # A cut is a delivery failure, never a fully spoken reply or
@@ -2026,11 +3106,17 @@ class PocketTTSService(TTSService):
             if pause:
                 # Queued behind the previous sentence's audio while this one
                 # synthesizes; interruption discards it with the reply.
-                yield SentencePauseFrame(_SENTENCE_PAUSE_PCM, TTS_SAMPLE_RATE, 1)
+                pause_frame = SentencePauseFrame(_SENTENCE_PAUSE_PCM, TTS_SAMPLE_RATE, 1)
+                if output_binding is not None:
+                    pause_frame.metadata["obsidience_output"] = output_binding
+                yield pause_frame
             while True:
                 item = await queue.get()
                 if item is None:
                     break
+                if isinstance(item, tuple):
+                    yield RenderedSpeechFrame(*item)
+                    continue
                 if isinstance(item, BaseException):
                     # Exception text can contain owner text or private paths.
                     # Preserve only this synthesis's exact playback identity.
@@ -2043,7 +3129,10 @@ class PocketTTSService(TTSService):
                     first_pcm = False
                     self._playback.record_timing("first_pcm", timing, since="tts_started_ns")
                 pcm_bytes += len(item)
-                yield TTSAudioRawFrame(item, TTS_SAMPLE_RATE, 1)
+                audio_frame = TTSAudioRawFrame(item, TTS_SAMPLE_RATE, 1)
+                if output_binding is not None:
+                    audio_frame.metadata["obsidience_output"] = output_binding
+                yield audio_frame
         finally:
             cancelled.set()
             halt.set()
@@ -2051,10 +3140,978 @@ class PocketTTSService(TTSService):
             # including repeated cancellation while waiting for its join.
             await _join_tts_worker(worker)
         if pcm_bytes % CHUNK_BYTES:
-            yield TTSAudioRawFrame(b"\0" * (-pcm_bytes % CHUNK_BYTES), TTS_SAMPLE_RATE, 1)
+            pad_frame = TTSAudioRawFrame(b"\0" * (-pcm_bytes % CHUNK_BYTES), TTS_SAMPLE_RATE, 1)
+            if output_binding is not None:
+                pad_frame.metadata["obsidience_output"] = output_binding
+            yield pad_frame
         yield TTSStoppedFrame()
         if output_binding is not None:
             yield ReplyFinished(output_binding, successful and pcm_bytes > 0)
+
+
+WOW_TTS_DEFAULT_PORT = 8766
+WOW_TTS_MAX_BODY_BYTES = 16_384
+WOW_TTS_MAX_HEADER_BYTES = 8_192
+WOW_TTS_MAX_TEXT_CHARS = 1_200
+WOW_TTS_CACHE_MAX_ENTRIES = 24
+WOW_TTS_CACHE_TTL_SECS = 45.0
+WOW_TTS_PREWARM_MAX_SEGMENTS = 6
+WOW_TTS_PREWARM_MAX_SEGMENT_CHARS = 1_200
+WOW_TTS_ALLOWED_SAMPLE_RATES = frozenset({16_000, 22_050, 24_000, 32_000, 44_100, 48_000})
+WOW_TTS_STREAM_CHUNK_BYTES = 32_768
+WOW_TTS_PREBUFFER_SECS = 5.0  # 240,000 bytes @ 24 kHz mono (~150 ms warm ONNX synth)
+
+
+def _resolve_wow_sample_rate(raw: object, default: int = TTS_SAMPLE_RATE) -> int:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        sr = int(raw)
+        if sr in WOW_TTS_ALLOWED_SAMPLE_RATES:
+            return sr
+    elif isinstance(raw, str) and raw.strip().isdigit():
+        sr = int(raw.strip())
+        if sr in WOW_TTS_ALLOWED_SAMPLE_RATES:
+            return sr
+    return default
+
+
+def _resolve_wow_tts_port(port: int | None = None) -> int:
+    if port is not None:
+        return int(port)
+    raw = os.environ.get("OBSIDIENCE_WOW_TTS_PORT", "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+            if 0 <= parsed <= 65535:
+                return parsed
+        except ValueError:
+            pass
+    return WOW_TTS_DEFAULT_PORT
+
+
+class _PcmCacheEntry:
+    """In-flight or completed PCM synthesis buffer shared across readers."""
+
+    def __init__(self, key: tuple[str, str, int], *, from_prewarm: bool = False) -> None:
+        self.key = key
+        self.from_prewarm = from_prewarm
+        self.chunks: list[bytes] = []
+        self.done = False
+        self.error: str | None = None
+        self.created_at = time.monotonic()
+        self.readers = 0
+        self.cancelled = threading.Event()
+        self.halt = threading.Event()
+        self._waiters: set[asyncio.Event] = set()
+
+    def _notify(self) -> None:
+        for waiter in list(self._waiters):
+            waiter.set()
+
+    def append_chunk(self, chunk: bytes) -> None:
+        self.chunks.append(chunk)
+        self._notify()
+
+    def finish(self, error: str | None = None) -> None:
+        self.error = error
+        self.done = True
+        self._notify()
+
+    async def wait_for_update(
+        self,
+        seen_chunks: int,
+        disconnected: asyncio.Event | None = None,
+    ) -> bool:
+        """Wait until new PCM arrives, synthesis finishes, or client disconnects."""
+        if len(self.chunks) > seen_chunks or self.done:
+            return True
+        if disconnected is not None and disconnected.is_set():
+            return False
+        waiter = asyncio.Event()
+        self._waiters.add(waiter)
+        try:
+            if len(self.chunks) > seen_chunks or self.done:
+                return True
+            if disconnected is None:
+                await waiter.wait()
+                return True
+            if disconnected.is_set():
+                return False
+            wait_task = asyncio.create_task(waiter.wait())
+            disc_task = asyncio.create_task(disconnected.wait())
+            done, pending = await asyncio.wait(
+                {wait_task, disc_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for pending_task in pending:
+                pending_task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            return not (disc_task in done or disconnected.is_set())
+        finally:
+            self._waiters.discard(waiter)
+
+
+class LoopbackTTSHttpServer:
+    """Loopback HTTP/1.0 streaming Spoken Players ONNX TTS server for in-WoW SAPI playback."""
+
+    def __init__(self, *, port: int | None = None) -> None:
+        self._requested_port = _resolve_wow_tts_port(port)
+        self._server: asyncio.AbstractServer | None = None
+        self._clients: set[asyncio.Task[Any]] = set()
+        self._preload_task: asyncio.Task[Any] | None = None
+        self._pcm_cache: dict[tuple[str, str, int], _PcmCacheEntry] = {}
+        self._prewarm_pending: dict[tuple[str, int], tuple[object, list[str], int]] = {}
+        self._prewarm_wakeup = asyncio.Event()
+        self._prewarm_task: asyncio.Task[Any] | None = None
+        self._active_prewarm_entry: _PcmCacheEntry | None = None
+        self._last_pcm_sample_rate: int = TTS_SAMPLE_RATE
+        self._closing = False
+        self.spatial_engine: Any = None
+        self._spoken_onnx: Any = None
+        try:
+            from .spoken_onnx import SpokenOnnxTTS
+
+            spoken = SpokenOnnxTTS()
+            if spoken.available:
+                self._spoken_onnx = spoken
+                logger.info(
+                    "wow-tts Spoken Players ONNX backend ready ({} voices)",
+                    len(spoken.status().get("supported_voices") or ()),
+                )
+        except Exception as exc:
+            logger.warning("wow-tts Spoken Players ONNX unavailable: {}", type(exc).__name__)
+
+    def _uses_spoken_onnx(self, voice: str | None) -> bool:
+        return bool(self._spoken_onnx is not None and self._spoken_onnx.supports(voice))
+
+    @property
+    def port(self) -> int | None:
+        if self._server is None or not self._server.sockets:
+            return None
+        return int(self._server.sockets[0].getsockname()[1])
+
+    async def start(self) -> bool:
+        try:
+            self._closing = False
+            self._server = await asyncio.start_server(
+                self._handle_client,
+                host="127.0.0.1",
+                port=self._requested_port,
+                reuse_address=True,
+                limit=65_536,
+            )
+            if self._preload_task is None or self._preload_task.done():
+                self._preload_task = asyncio.create_task(
+                    self._preload_wow_voices(),
+                    name="wow-tts-voice-preload",
+                )
+            return True
+        except OSError as exc:
+            logger.warning(
+                "wow-tts loopback HTTP server failed to bind 127.0.0.1:{}: {}",
+                self._requested_port, exc,
+            )
+            self._server = None
+            return False
+
+    async def close(self) -> None:
+        self._closing = True
+        self._prewarm_pending.clear()
+        server, self._server = self._server, None
+        if server is not None:
+            server.close()
+
+        preload_task, self._preload_task = self._preload_task, None
+        if preload_task is not None:
+            preload_task.cancel()
+
+        active_prewarm = self._active_prewarm_entry
+        if active_prewarm is not None:
+            active_prewarm.cancelled.set()
+            active_prewarm.halt.set()
+
+        prewarm_task, self._prewarm_task = self._prewarm_task, None
+        if prewarm_task is not None:
+            prewarm_task.cancel()
+
+        clients = list(self._clients)
+        for task in clients:
+            task.cancel()
+
+        tasks = [t for t in (preload_task, prewarm_task, *clients) if t is not None]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        self._pcm_cache.clear()
+        if server is not None:
+            await server.wait_closed()
+
+    async def stop(self) -> None:
+        await self.close()
+
+    async def _preload_wow_voices(self) -> None:
+        if self._spoken_onnx is not None and not self._closing:
+            try:
+                await asyncio.to_thread(self._spoken_onnx.preload, "wow_orc_male")
+            except Exception as exc:
+                logger.warning("wow-tts ONNX preload failed: {}", type(exc).__name__)
+
+    def _prune_pcm_cache(self, now: float | None = None) -> None:
+        if now is None:
+            now = time.monotonic()
+        expired = [
+            key for key, entry in self._pcm_cache.items()
+            if entry.done and (now - entry.created_at) >= WOW_TTS_CACHE_TTL_SECS
+        ]
+        for key in expired:
+            self._pcm_cache.pop(key, None)
+        while len(self._pcm_cache) > WOW_TTS_CACHE_MAX_ENTRIES:
+            victim = next((key for key, entry in self._pcm_cache.items() if entry.done), None)
+            if victim is None:
+                break
+            self._pcm_cache.pop(victim, None)
+
+    def _get_cache_entry(self, key: tuple[str, str, int]) -> _PcmCacheEntry | None:
+        self._prune_pcm_cache()
+        entry = self._pcm_cache.get(key)
+        if entry is None:
+            return None
+        if entry.done and entry.error is not None:
+            self._pcm_cache.pop(key, None)
+            return None
+        return entry
+
+    def _put_cache_entry(self, entry: _PcmCacheEntry) -> None:
+        self._pcm_cache.pop(entry.key, None)
+        self._pcm_cache[entry.key] = entry
+        self._prune_pcm_cache()
+
+    def _available_voices(self) -> list[str]:
+        if self._spoken_onnx is None:
+            return []
+        return sorted(self._spoken_onnx.status().get("supported_voices") or ())
+
+    def _predict_voice_key(self, requested: object) -> str | None:
+        if self._spoken_onnx is None:
+            return None
+        raw = requested.strip() if isinstance(requested, str) else ""
+        if raw and self._uses_spoken_onnx(raw):
+            return raw.casefold()
+        return self._spoken_onnx.default_voice()
+
+    async def _resolve_voice(self, requested: object) -> str | None:
+        return self._predict_voice_key(requested)
+
+    def _enqueue_prewarm(
+        self,
+        requested_voice: object,
+        segments: list[str],
+        *,
+        sample_rate: int | None = None,
+    ) -> int:
+        voice_key = self._predict_voice_key(requested_voice)
+        if not voice_key:
+            return 0
+        sr = _resolve_wow_sample_rate(sample_rate, default=self._last_pcm_sample_rate)
+        requested_set = set(segments)
+        to_queue = [
+            seg for seg in segments
+            if self._get_cache_entry((voice_key, seg, sr)) is None
+        ]
+        pending_key = (voice_key, sr)
+
+        # Replace any older unstarted prewarm queue for this voice/rate without
+        # disturbing an active POST /pcm stream.
+        if to_queue:
+            self._prewarm_pending[pending_key] = (requested_voice, to_queue, sr)
+        else:
+            self._prewarm_pending.pop(pending_key, None)
+
+        active = self._active_prewarm_entry
+        if (
+            active is not None
+            and active.key[0] == voice_key
+            and active.key[2] == sr
+            and active.readers == 0
+            and active.key[1] not in requested_set
+        ):
+            if self._pcm_cache.get(active.key) is active:
+                self._pcm_cache.pop(active.key, None)
+            active.cancelled.set()
+            active.halt.set()
+
+        if to_queue and not self._closing:
+            if self._prewarm_task is None or self._prewarm_task.done():
+                self._prewarm_task = asyncio.create_task(
+                    self._prewarm_loop(),
+                    name="wow-tts-prewarm",
+                )
+            self._prewarm_wakeup.set()
+        return len(to_queue)
+
+    def _pop_next_prewarm_item(self) -> tuple[object, str, int] | None:
+        while self._prewarm_pending:
+            pending_key, (requested_voice, segments, sr) = next(iter(self._prewarm_pending.items()))
+            if not segments:
+                self._prewarm_pending.pop(pending_key, None)
+                continue
+            text = segments.pop(0)
+            if not segments:
+                self._prewarm_pending.pop(pending_key, None)
+            return requested_voice, text, sr
+        return None
+
+    async def _prewarm_loop(self) -> None:
+        try:
+            while not self._closing:
+                next_item = self._pop_next_prewarm_item()
+                if next_item is None:
+                    self._prewarm_wakeup.clear()
+                    if not self._prewarm_pending:
+                        await self._prewarm_wakeup.wait()
+                    continue
+                requested_voice, text, sr = next_item
+                voice = await self._resolve_voice(requested_voice)
+                if not voice:
+                    continue
+                key = (voice, text, sr)
+                if self._get_cache_entry(key) is not None:
+                    continue
+                entry = _PcmCacheEntry(key, from_prewarm=True)
+                self._put_cache_entry(entry)
+                self._active_prewarm_entry = entry
+                try:
+                    await self._synthesize_into_entry(entry)
+                finally:
+                    if self._active_prewarm_entry is entry:
+                        self._active_prewarm_entry = None
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("wow-tts prewarm loop error: {}", type(exc).__name__)
+
+    async def _synthesize_into_entry(self, entry: _PcmCacheEntry) -> None:
+        voice, clean, sample_rate = entry.key
+        loop = asyncio.get_running_loop()
+        cancelled = entry.cancelled
+        halt = entry.halt
+        error_box: list[str] = []
+
+        def synthesize() -> None:
+            try:
+                if self._spoken_onnx is None or not self._spoken_onnx.supports(voice):
+                    error_box.append("spoken_onnx_unavailable")
+                    return
+                for pcm in self._spoken_onnx.iter_pcm_chunks(
+                    voice, clean, cancelled=cancelled, sample_rate=sample_rate
+                ):
+                    if cancelled.is_set() or halt.is_set():
+                        break
+                    with contextlib.suppress(RuntimeError):
+                        loop.call_soon_threadsafe(entry.append_chunk, pcm)
+            except BaseException as exc:
+                if not cancelled.is_set():
+                    error_box.append(type(exc).__name__)
+
+        worker = threading.Thread(target=synthesize, name="wow-onnx-prewarm", daemon=False)
+        worker.start()
+        try:
+            await _join_tts_worker(worker)
+        except asyncio.CancelledError:
+            cancelled.set()
+            halt.set()
+            await _join_tts_worker(worker)
+            if self._pcm_cache.get(entry.key) is entry:
+                self._pcm_cache.pop(entry.key, None)
+            entry.finish("cancelled")
+            raise
+
+        if cancelled.is_set() or error_box or not entry.chunks:
+            if self._pcm_cache.get(entry.key) is entry:
+                self._pcm_cache.pop(entry.key, None)
+            reason = (
+                error_box[0] if error_box
+                else "cancelled" if cancelled.is_set()
+                else "empty"
+            )
+            if error_box:
+                logger.warning("wow-tts prewarm synthesis failed: {}", reason)
+            entry.finish(reason)
+            return
+
+        entry.created_at = time.monotonic()
+        entry.finish(None)
+
+    @staticmethod
+    async def _send_json(writer: asyncio.StreamWriter, status: str, payload: dict[str, Any]) -> None:
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        writer.write(
+            f"HTTP/1.0 {status}\r\n"
+            "Content-Type: application/json\r\n"
+            "Connection: close\r\n"
+            "\r\n".encode("ascii") + body
+        )
+        await writer.drain()
+
+    async def _read_json_payload(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        headers: dict[str, str],
+    ) -> dict[str, Any] | None:
+        raw_length = headers.get("content-length")
+        if raw_length is None:
+            await self._send_json(writer, "400 Bad Request", {"error": "missing_content_length"})
+            return None
+        try:
+            content_length = int(raw_length)
+        except ValueError:
+            await self._send_json(writer, "400 Bad Request", {"error": "invalid_content_length"})
+            return None
+        if content_length < 0:
+            await self._send_json(writer, "400 Bad Request", {"error": "invalid_content_length"})
+            return None
+        if content_length > WOW_TTS_MAX_BODY_BYTES:
+            await self._send_json(writer, "413 Payload Too Large", {"error": "body_too_large"})
+            return None
+
+        try:
+            raw_body = (
+                await asyncio.wait_for(reader.readexactly(content_length), timeout=5.0)
+                if content_length else b""
+            )
+        except (TimeoutError, asyncio.IncompleteReadError, OSError):
+            await self._send_json(writer, "400 Bad Request", {"error": "incomplete_body"})
+            return None
+
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            await self._send_json(writer, "400 Bad Request", {"error": "invalid_json"})
+            return None
+        if not isinstance(payload, dict):
+            await self._send_json(writer, "400 Bad Request", {"error": "invalid_payload"})
+            return None
+        return payload
+
+    async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        task = asyncio.current_task()
+        if task is not None:
+            self._clients.add(task)
+        try:
+            sock = writer.get_extra_info("socket")
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+            try:
+                raw_request = await asyncio.wait_for(reader.readline(), timeout=5.0)
+            except (TimeoutError, asyncio.LimitOverrunError, OSError):
+                return
+            if not raw_request:
+                return
+            header_bytes = len(raw_request)
+            try:
+                request_line = raw_request.decode("ascii").strip()
+            except UnicodeDecodeError:
+                await self._send_json(writer, "400 Bad Request", {"error": "invalid_request_line"})
+                return
+            parts = request_line.split()
+            if len(parts) != 3 or parts[2] not in {"HTTP/1.0", "HTTP/1.1"}:
+                await self._send_json(writer, "400 Bad Request", {"error": "invalid_request_line"})
+                return
+            method, target = parts[0].upper(), parts[1].split("?", 1)[0]
+
+            headers: dict[str, str] = {}
+            for _ in range(64):
+                try:
+                    raw_line = await asyncio.wait_for(reader.readline(), timeout=5.0)
+                except (TimeoutError, asyncio.LimitOverrunError, OSError):
+                    return
+                if not raw_line or raw_line in {b"\r\n", b"\n"}:
+                    break
+                header_bytes += len(raw_line)
+                if header_bytes > WOW_TTS_MAX_HEADER_BYTES:
+                    await self._send_json(writer, "431 Request Header Fields Too Large", {"error": "headers_too_large"})
+                    return
+                try:
+                    line = raw_line.decode("latin-1").strip()
+                except UnicodeDecodeError:
+                    await self._send_json(writer, "400 Bad Request", {"error": "invalid_header"})
+                    return
+                if ":" in line:
+                    key, value = line.split(":", 1)
+                    headers[key.strip().lower()] = value.strip()
+
+            if target == "/health":
+                if method != "GET":
+                    await self._send_json(writer, "405 Method Not Allowed", {"error": "method_not_allowed"})
+                    return
+                self._prune_pcm_cache()
+                await self._send_json(writer, "200 OK", {
+                    "ok": True,
+                    "backend": "spoken_onnx",
+                    "sample_rate": TTS_SAMPLE_RATE,
+                    "voices": self._available_voices(),
+                    "cache_entries": len(self._pcm_cache),
+                    "spoken_onnx": self._spoken_onnx.status() if self._spoken_onnx is not None else None,
+                    "spatial": self.spatial_engine.status() if self.spatial_engine is not None else None,
+                })
+                return
+
+            if target == "/prewarm":
+                if method != "POST":
+                    await self._send_json(writer, "405 Method Not Allowed", {"error": "method_not_allowed"})
+                    return
+                payload = await self._read_json_payload(reader, writer, headers)
+                if payload is None:
+                    return
+                segments: list[str] = []
+                if "segments" in payload:
+                    raw_segments = payload.get("segments")
+                    if not isinstance(raw_segments, list):
+                        await self._send_json(writer, "400 Bad Request", {"error": "invalid_segments"})
+                        return
+                    seen: set[str] = set()
+                    for item in raw_segments:
+                        if not isinstance(item, str):
+                            continue
+                        clean_seg = " ".join(item.split()).strip()
+                        if (
+                            not clean_seg
+                            or len(clean_seg) > WOW_TTS_PREWARM_MAX_SEGMENT_CHARS
+                            or clean_seg in seen
+                        ):
+                            continue
+                        seen.add(clean_seg)
+                        segments.append(clean_seg)
+                        if len(segments) >= WOW_TTS_PREWARM_MAX_SEGMENTS:
+                            break
+                elif "text" in payload:
+                    raw_text = payload.get("text")
+                    if not isinstance(raw_text, str):
+                        await self._send_json(writer, "400 Bad Request", {"error": "invalid_text"})
+                        return
+                    clean_seg = " ".join(raw_text.split()).strip()
+                    if clean_seg and len(clean_seg) <= WOW_TTS_PREWARM_MAX_SEGMENT_CHARS:
+                        segments.append(clean_seg)
+                else:
+                    await self._send_json(writer, "400 Bad Request", {"error": "missing_segments"})
+                    return
+
+                queued = self._enqueue_prewarm(
+                    payload.get("voice"),
+                    segments,
+                    sample_rate=payload.get("sample_rate"),
+                )
+                await self._send_json(writer, "200 OK", {"ok": True, "queued": queued})
+                return
+
+            if target != "/pcm":
+                await self._send_json(writer, "404 Not Found", {"error": "not_found"})
+                return
+            if method != "POST":
+                await self._send_json(writer, "405 Method Not Allowed", {"error": "method_not_allowed"})
+                return
+
+            payload = await self._read_json_payload(reader, writer, headers)
+            if payload is None:
+                return
+
+            raw_text = payload.get("text")
+            if not isinstance(raw_text, str):
+                await self._send_json(writer, "400 Bad Request", {"error": "missing_text"})
+                return
+            clean = " ".join(raw_text.split())[:WOW_TTS_MAX_TEXT_CHARS].strip()
+            if not clean:
+                await self._send_json(writer, "400 Bad Request", {"error": "empty_text"})
+                return
+
+            voice = await self._resolve_voice(payload.get("voice"))
+            if not voice:
+                await self._send_json(writer, "503 Service Unavailable", {"error": "spoken_onnx_unavailable"})
+                return
+            sample_rate = _resolve_wow_sample_rate(payload.get("sample_rate"), default=TTS_SAMPLE_RATE)
+            self._last_pcm_sample_rate = sample_rate
+            pcm_hdr = (
+                "HTTP/1.0 200 OK\r\n"
+                "Content-Type: application/octet-stream\r\n"
+                f"X-Sample-Rate: {sample_rate}\r\n"
+                "Connection: close\r\n"
+                "\r\n"
+            ).encode("ascii")
+            cache_key = (voice, clean, sample_rate)
+            entry = self._get_cache_entry(cache_key)
+            if entry is not None and entry.done and entry.error is None:
+                writer.write(pcm_hdr)
+                pending_buf = bytearray()
+                for chunk in entry.chunks:
+                    pending_buf.extend(chunk)
+                    if len(pending_buf) >= WOW_TTS_STREAM_CHUNK_BYTES:
+                        await self._flush_pending_pcm(writer, pending_buf, flush_all=False)
+                if pending_buf:
+                    await self._flush_pending_pcm(writer, pending_buf, flush_all=True)
+                elif not entry.chunks:
+                    await writer.drain()
+                return
+
+            if entry is not None and not entry.done:
+                await self._stream_from_entry(
+                    reader, writer, entry, pcm_hdr=pcm_hdr, sample_rate=sample_rate
+                )
+                return
+
+            # Drop this utterance from any unstarted prewarm queue to avoid duplicate work,
+            # and cancel any stale-rate unattached in-flight prewarm for the same text.
+            pending_key = (voice, sample_rate)
+            pending = self._prewarm_pending.get(pending_key)
+            if pending is not None and clean in pending[1]:
+                pending[1][:] = [seg for seg in pending[1] if seg != clean]
+                if not pending[1]:
+                    self._prewarm_pending.pop(pending_key, None)
+            for (c_voice, c_text, c_rate), c_entry in list(self._pcm_cache.items()):
+                if c_voice == voice and c_text == clean and c_rate != sample_rate and not c_entry.done and c_entry.readers == 0:
+                    c_entry.cancelled.set()
+
+            await self._stream_pcm(
+                reader, writer, voice, clean, sample_rate=sample_rate, pcm_hdr=pcm_hdr
+            )
+        except (ConnectionResetError, BrokenPipeError, OSError):
+            pass
+        finally:
+            try:
+                if not writer.is_closing():
+                    writer.close()
+                with contextlib.suppress(OSError, ConnectionError):
+                    await writer.wait_closed()
+            finally:
+                if task is not None:
+                    self._clients.discard(task)
+
+    @staticmethod
+    def _prebuffer_target_bytes(sample_rate: int) -> int:
+        # Pre-buffer up to 5.0 s of mono s16le audio (240,000 B @ 24 kHz) or EOF before
+        # sending HTTP/1.0 200 OK so short/medium lines land in one smooth burst and long
+        # utterances start with a 5 s runway.
+        return max(WOW_TTS_STREAM_CHUNK_BYTES, int(sample_rate * 2 * WOW_TTS_PREBUFFER_SECS))
+
+    @staticmethod
+    async def _flush_pending_pcm(
+        writer: asyncio.StreamWriter,
+        pending: bytearray,
+        *,
+        flush_all: bool = False,
+        chunk_size: int = WOW_TTS_STREAM_CHUNK_BYTES,
+    ) -> None:
+        while len(pending) >= chunk_size or (flush_all and pending):
+            if writer.is_closing():
+                return
+            take = min(len(pending), chunk_size)
+            writer.write(bytes(pending[:take]))
+            del pending[:take]
+            await writer.drain()
+
+    async def _stream_from_entry(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        entry: _PcmCacheEntry,
+        *,
+        pcm_hdr: bytes = b"",
+        sample_rate: int = TTS_SAMPLE_RATE,
+    ) -> None:
+        disconnected = asyncio.Event()
+        prebuf_target = self._prebuffer_target_bytes(sample_rate)
+        headers_sent = not bool(pcm_hdr)
+        pending = bytearray()
+
+        def _on_writer_closed(fut: asyncio.Future[Any]) -> None:
+            if not fut.cancelled():
+                with contextlib.suppress(BaseException):
+                    fut.exception()
+                disconnected.set()
+
+        async def _watch_peer_eof() -> None:
+            try:
+                while not disconnected.is_set():
+                    data = await reader.read(1)
+                    if not data:
+                        break
+            except asyncio.CancelledError:
+                return
+            except (ConnectionError, OSError):
+                pass
+            disconnected.set()
+
+        close_watcher = asyncio.create_task(writer.wait_closed())
+        close_watcher.add_done_callback(_on_writer_closed)
+        eof_watcher = asyncio.create_task(_watch_peer_eof())
+        entry.readers += 1
+        idx = 0
+        try:
+            while not disconnected.is_set():
+                while idx < len(entry.chunks):
+                    pending.extend(entry.chunks[idx])
+                    idx += 1
+
+                if not headers_sent:
+                    if entry.done and entry.error is not None and not pending:
+                        logger.warning("wow-tts prewarm stream failed: {}", entry.error)
+                        if not writer.is_closing() and not disconnected.is_set():
+                            await self._send_json(
+                                writer, "503 Service Unavailable", {"error": "tts_synthesis_failed"}
+                            )
+                        return
+                    if len(pending) >= prebuf_target or entry.done:
+                        if writer.is_closing() or disconnected.is_set():
+                            return
+                        writer.write(pcm_hdr)
+                        headers_sent = True
+                        if pending:
+                            await self._flush_pending_pcm(writer, pending, flush_all=entry.done)
+                        else:
+                            await writer.drain()
+                elif pending:
+                    await self._flush_pending_pcm(writer, pending, flush_all=entry.done)
+
+                if idx < len(entry.chunks):
+                    continue
+                if entry.done:
+                    if pending and not writer.is_closing() and not disconnected.is_set():
+                        await self._flush_pending_pcm(writer, pending, flush_all=True)
+                    if entry.error is not None:
+                        logger.warning("wow-tts prewarm stream failed: {}", entry.error)
+                    break
+                if not await entry.wait_for_update(idx, disconnected):
+                    break
+        except (ConnectionResetError, BrokenPipeError, OSError):
+            pass
+        finally:
+            entry.readers -= 1
+            for watcher in (eof_watcher, close_watcher):
+                if not watcher.done():
+                    watcher.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await watcher
+
+    async def _stream_pcm(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        voice: str,
+        clean: str,
+        *,
+        sample_rate: int = TTS_SAMPLE_RATE,
+        pcm_hdr: bytes = b"",
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        pcm_queue: asyncio.Queue[bytes | BaseException | None] = asyncio.Queue(maxsize=16)
+        cancelled = threading.Event()
+        halt = threading.Event()
+        disconnected = asyncio.Event()
+        collected: list[bytes] = []
+        pending = bytearray()
+        prebuf_target = self._prebuffer_target_bytes(sample_rate)
+        headers_sent = not bool(pcm_hdr)
+        clean_finish = False
+
+        def _on_writer_closed(fut: asyncio.Future[Any]) -> None:
+            if not fut.cancelled():
+                with contextlib.suppress(BaseException):
+                    fut.exception()
+                cancelled.set()
+                halt.set()
+                disconnected.set()
+
+        async def _watch_peer_eof() -> None:
+            try:
+                while not disconnected.is_set():
+                    data = await reader.read(1)
+                    if not data:
+                        break
+            except asyncio.CancelledError:
+                return
+            except (ConnectionError, OSError):
+                pass
+            cancelled.set()
+            halt.set()
+            disconnected.set()
+
+        def put(item: bytes | BaseException | None) -> bool:
+            future = asyncio.run_coroutine_threadsafe(pcm_queue.put(item), loop)
+            while not cancelled.is_set():
+                try:
+                    future.result(timeout=0.05)
+                    return True
+                except TimeoutError:
+                    continue
+            future.cancel()
+            return False
+
+        def synthesize() -> None:
+            try:
+                if self._spoken_onnx is None or not self._spoken_onnx.supports(voice):
+                    if not cancelled.is_set():
+                        put(RuntimeError("Spoken Players ONNX TTS unavailable"))
+                    return
+                for pcm in self._spoken_onnx.iter_pcm_chunks(
+                    voice, clean, cancelled=cancelled, sample_rate=sample_rate
+                ):
+                    if cancelled.is_set() or halt.is_set():
+                        break
+                    if not put(pcm):
+                        halt.set()
+                        break
+            except BaseException:
+                if not cancelled.is_set():
+                    put(RuntimeError("Spoken Players ONNX loopback speech delivery failed"))
+            finally:
+                if not cancelled.is_set():
+                    put(None)
+
+        close_watcher = asyncio.create_task(writer.wait_closed())
+        close_watcher.add_done_callback(_on_writer_closed)
+        eof_watcher = asyncio.create_task(_watch_peer_eof())
+        worker = threading.Thread(target=synthesize, name="wow-onnx-tts", daemon=False)
+        worker.start()
+        try:
+            while not disconnected.is_set():
+                if not pcm_queue.empty():
+                    item = pcm_queue.get_nowait()
+                else:
+                    get_task = asyncio.create_task(pcm_queue.get())
+                    disc_task = asyncio.create_task(disconnected.wait())
+                    done, pending_tasks = await asyncio.wait(
+                        {get_task, disc_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for pending_task in pending_tasks:
+                        pending_task.cancel()
+                    if pending_tasks:
+                        await asyncio.gather(*pending_tasks, return_exceptions=True)
+                    if disc_task in done or disconnected.is_set():
+                        break
+                    item = get_task.result()
+                if item is None:
+                    if not disconnected.is_set() and not writer.is_closing():
+                        if not headers_sent:
+                            writer.write(pcm_hdr)
+                            headers_sent = True
+                            if pending:
+                                await self._flush_pending_pcm(writer, pending, flush_all=True)
+                            else:
+                                await writer.drain()
+                        elif pending:
+                            await self._flush_pending_pcm(writer, pending, flush_all=True)
+                    clean_finish = not disconnected.is_set() and not writer.is_closing()
+                    break
+                if isinstance(item, BaseException):
+                    logger.warning("wow-tts synthesis failed: {}", type(item).__name__)
+                    if not headers_sent and not disconnected.is_set() and not writer.is_closing():
+                        await self._send_json(
+                            writer, "503 Service Unavailable", {"error": "tts_synthesis_failed"}
+                        )
+                        headers_sent = True
+                    break
+                if writer.is_closing() or disconnected.is_set():
+                    cancelled.set()
+                    halt.set()
+                    break
+                collected.append(item)
+                pending.extend(item)
+                if not headers_sent:
+                    if len(pending) >= prebuf_target:
+                        writer.write(pcm_hdr)
+                        headers_sent = True
+                        await self._flush_pending_pcm(writer, pending, flush_all=False)
+                elif len(pending) >= WOW_TTS_STREAM_CHUNK_BYTES:
+                    await self._flush_pending_pcm(writer, pending, flush_all=False)
+        except (ConnectionResetError, BrokenPipeError, OSError):
+            cancelled.set()
+            halt.set()
+        finally:
+            cancelled.set()
+            halt.set()
+            await _join_tts_worker(worker)
+            for watcher in (eof_watcher, close_watcher):
+                if not watcher.done():
+                    watcher.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await watcher
+
+        if clean_finish and collected and not self._closing:
+            key = (voice, clean, sample_rate)
+            existing = self._pcm_cache.get(key)
+            if existing is None or existing.done:
+                cached = _PcmCacheEntry(key, from_prewarm=False)
+                cached.chunks = collected
+                cached.done = True
+                cached.created_at = time.monotonic()
+                self._put_cache_entry(cached)
+
+    async def synthesize_spatial_pcm(
+        self,
+        requested_voice: object,
+        text: str,
+        on_chunk: Any,
+        cancelled: threading.Event,
+        halt: threading.Event,
+        *,
+        sample_rate: int = 48_000,
+    ) -> bool:
+        """Synthesize mono s16le PCM off the render thread for 3D spatial playback."""
+        clean = " ".join(text.split())[:WOW_TTS_MAX_TEXT_CHARS].strip()
+        if not clean or cancelled.is_set() or self._closing:
+            return False
+
+        voice = await self._resolve_voice(requested_voice)
+        if not voice or cancelled.is_set() or self._closing:
+            return False
+
+        sr = _resolve_wow_sample_rate(sample_rate, default=48_000)
+        cached = self._get_cache_entry((voice, clean, sr))
+        if cached is not None and cached.done and cached.error is None and cached.chunks:
+            for chunk in cached.chunks:
+                if cancelled.is_set():
+                    return False
+                on_chunk(chunk)
+            return True
+
+        produced = False
+        error_box: list[str] = []
+
+        def synthesize() -> None:
+            nonlocal produced
+            try:
+                if self._spoken_onnx is None or not self._spoken_onnx.supports(voice):
+                    error_box.append("spoken_onnx_unavailable")
+                    return
+                for pcm in self._spoken_onnx.iter_pcm_chunks(
+                    voice, clean, cancelled=cancelled, sample_rate=sr, flush_marker=True
+                ):
+                    if cancelled.is_set() or halt.is_set():
+                        break
+                    on_chunk(pcm)
+                    if pcm:
+                        produced = True
+            except BaseException as exc:
+                if not cancelled.is_set():
+                    error_box.append(type(exc).__name__)
+
+        worker = threading.Thread(target=synthesize, name="wow-onnx-spatial", daemon=False)
+        worker.start()
+        try:
+            await _join_tts_worker(worker)
+        except asyncio.CancelledError:
+            cancelled.set()
+            halt.set()
+            await _join_tts_worker(worker)
+            raise
+
+        if error_box:
+            logger.warning("wow-spatial synthesis failed: {}", error_box[0])
+            return False
+        return produced and not cancelled.is_set()
 
 
 # Barge-in (owner decision 2026-10-19), Realtime mode: a Silero onset over a
@@ -2083,11 +4140,14 @@ class PlaybackCommands:
     def __init__(self) -> None:
         self.generation = -1
         self.epoch = 0
-        # FIFO of (generation, epoch, text, timing, playback_id, outcome, open).
-        self._queued: list[tuple[int, int, str, dict | None, str, str | None, bool]] = []
+        # FIFO of (generation, epoch, text, timing, playback_id, outcome, open, voice, is_progress).
+        self._queued: list[tuple[int, int, str, dict | None, str, str | None, bool, object, bool]] = []
         # The open reply accepting appends, its unfinished chunks, a final
         # outcome waiting for the last chunk, and any unsuccessful chunk.
         self._reply: tuple[int, int, str] | None = None
+        self._reply_voice = None
+        self._reply_target = "executive"
+        self._reply_open_follow_up = False
         self._chunks = 0
         self._closing: str | None = None
         self._chunk_failed = False
@@ -2105,6 +4165,8 @@ class PlaybackCommands:
         # audible output; owner barge-in reports them before invalidation.
         self._playing: str | None = None
         self._audible = 0
+        # Only chunks whose PCM reached output, never queued/future reply text.
+        self._echo_chunks: list[dict] = []
         # Barge-in: enabled by run(); the owner-speech episode over a reply and
         # the gain last written, so every change ramps within one chunk.
         self.barge_in = False
@@ -2126,7 +4188,8 @@ class PlaybackCommands:
             barge["quiet"] = None  # Speech resumed within the window: the same barge-in.
             return
         turn = self._turn_taking
-        if self.barge_in and turn is not None and turn.mode == "realtime" and turn._reply_playing():
+        if (self.barge_in and turn is not None and turn.mode == "realtime" and turn._reply_playing()
+                and not turn._desktop_echo_only):
             self._barge = {"onset": now, "quiet": None, "paused": False, "ducked": False}
 
     def end_barge_in(self, outcome: str, at: float | None = None) -> None:
@@ -2175,11 +4238,19 @@ class PlaybackCommands:
     def cancel_cues(self) -> None:
         self._ready_cue_binding = None
         self._pending_ready_cue_binding = None
+        if self._turn_taking is not None:
+            self._turn_taking.close_follow_up("cancelled")
 
     def cue_current(self, marker) -> bool:
         turn = self._turn_taking
         if marker.cue_name in OPENING_CUES and self._ready_cue_binding == (marker.generation, marker.epoch):
             return True
+        if marker.cue_name == "follow_up" and turn is not None:
+            return (bool(turn._follow_up_question) and turn._follow_up_target == "executive"
+                    and not self._reply_active
+                    and turn._follow_up_reply == (marker.generation, marker.epoch)
+                    and (marker.generation, marker.epoch) == (self.generation, self.epoch)
+                    and time.monotonic() < turn._follow_up_until)
         # Harness's natural-speech cancellation may arrive before the queued
         # marker. It must not delay this local acknowledgement. Command text
         # still suppresses an unstarted cue; explicit cancellation clears both
@@ -2218,6 +4289,8 @@ class PlaybackCommands:
             return False
         if generation is None or self._controller_ready.is_set():
             self._startup_pending = False
+        if self._turn_taking is not None:
+            self._turn_taking.close_follow_up("cancelled")
         if not preserve_ready:
             self.cancel_cues()
         self._reply_active = False
@@ -2225,8 +4298,13 @@ class PlaybackCommands:
         self.epoch += 1
         self._queued = []
         self._reply, self._chunks, self._closing = None, 0, None
+        self._reply_target = "executive"
+        self._reply_open_follow_up = False
         self._playing, self._audible = None, 0
+        self._echo_chunks.clear()
         self._barge, self._duck = None, 1.0  # The audio it governed is discarded.
+        if self._output is not None and hasattr(self._output, "abort_side_sink"):
+            self._output.abort_side_sink()
         if generation is not None:
             self._controller_ready.set()
         return True
@@ -2266,10 +4344,15 @@ class PlaybackCommands:
 
     def speak(self, task: PipelineTask, command: dict) -> None:
         generation = command.get("generation")
-        text = " ".join(str(command.get("text", "")).split())[:4_000]
+        text = " ".join(str(command.get("text", "")).split())
         if type(generation) is not int or generation < self.generation or not text:
             return
+        if self._turn_taking is not None:
+            self._turn_taking.close_follow_up("superseded")
+        if self._output is not None and hasattr(self._output, "abort_side_sink"):
+            self._output.abort_side_sink()
         self._reply_active = True
+        self._echo_chunks.clear()
         self._startup_pending = False
         self._controller_ready.set()
         self.generation = generation
@@ -2279,19 +4362,24 @@ class PlaybackCommands:
         playback_id = command.get("playback_id", "startup")
         opened = command.get("open") is True and isinstance(playback_id, str)
         self._reply = (generation, self.epoch, playback_id) if opened else None
+        self._reply_voice = command.get("tts_voice")
+        self._reply_target = str(command.get("target") or "executive").strip().lower() or "executive"
+        self._reply_open_follow_up = bool(command.get("open_follow_up"))
         self._playing = playback_id if isinstance(playback_id, str) else None
         self._audible = 0
         self._chunks, self._closing, self._chunk_failed = 1, None, False
         self._last_text = text
+        is_progress = bool(command.get("acknowledgement"))
         self._queued = [(generation, self.epoch, text, timing, playback_id,
-                         None if opened else command.get("outcome"), opened)]
+                         None if opened else command.get("outcome"), opened, self._reply_voice, is_progress)]
         self._start_preparing(task)
 
     async def speak_append(self, task: PipelineTask, command: dict) -> None:
         """Queue one more chunk of the open reply, or report why it is ignored."""
         generation, playback_id = command.get("generation"), command.get("playback_id")
-        text = " ".join(str(command.get("text", "")).split())[:4_000]
+        text = " ".join(str(command.get("text", "")).split())
         opened = command.get("open") is True
+        is_progress = bool(command.get("acknowledgement"))
         if self._reply is None or self._reply != (generation, self.epoch, playback_id):
             emit("speak_append_ignored",
                  generation=generation if type(generation) is int else None,
@@ -2302,15 +4390,24 @@ class PlaybackCommands:
             return
         if not opened:
             self._reply = None  # The final chunk closes the reply.
+        if not is_progress and self._queued:
+            # Drop any unstarted progress milestone once real reply audio or close arrives.
+            kept = [item for item in self._queued if not item[8]]
+            dropped = len(self._queued) - len(kept)
+            if dropped:
+                self._queued = kept
+                self._chunks = max(0, self._chunks - dropped)
         outcome = None if opened else command.get("outcome")
         if text:
             self._reply_active = True
             self._chunks += 1
-            self._last_text = text
+            if not is_progress:
+                self._last_text = text
             # Only the first words after a spoken acknowledgement carry timing.
             timing = self._timing_context(command)
             self.record_timing("speech_received", timing)
-            self._queued.append((generation, self.epoch, text, timing, playback_id, outcome, opened))
+            self._queued.append((generation, self.epoch, text, timing, playback_id, outcome, opened,
+                                 self._reply_voice, is_progress))
             self._start_preparing(task)
         elif not opened:
             # Nothing left to say: the outcome cue follows the last chunk.
@@ -2332,22 +4429,61 @@ class PlaybackCommands:
     async def close_reply(self, name: str | None, generation: int) -> None:
         """Close the current reply, all of whose audio has been written.
 
-        A completed reply that ends in a question opens the wake-mode command
-        window instead of its closing cue; a distinct follow-up chirp follows.
+        A completed question arms a bounded answer expectation and chirps without
+        a speech/cancellation edge. Other replies leave a quiet directed follow-up.
         """
         turn = self._turn_taking
+        if self._reply_target == "wow_chat":
+            return
+        if self._reply_target == "squancher":
+            if (name == "complete" and turn is not None and generation == self.generation
+                    and (_QUESTION_END.search(self._last_text) or self._reply_open_follow_up)
+                    and turn.follow_up((self.generation, self.epoch), quiet=True, target="squancher")):
+                turn.open_follow_up((self.generation, self.epoch), finished=True)
+            return
         if (name == "complete" and turn is not None and generation == self.generation
                 and _QUESTION_END.search(self._last_text)
                 and turn.follow_up((self.generation, self.epoch))):
+            if not self._cue_assets.get("follow_up"):
+                # Missing local cue assets already fail open and stay silent.
+                turn.open_follow_up((self.generation, self.epoch), finished=True)
+                return
+            await self.queue_cue("follow_up", generation)
             return
+        if (name == "complete" and turn is not None and generation == self.generation):
+            turn.follow_up((self.generation, self.epoch), quiet=True)
         if name:
             await self.queue_cue(name, generation)
 
     def chunk_audible(self, binding) -> None:
-        """Count one chunk of the current reply whose first PCM was written."""
-        if (isinstance(binding, dict)
+        """Count one real reply chunk of the current reply whose first PCM was written."""
+        if (isinstance(binding, dict) and not binding.get("acknowledgement")
                 and (binding.get("generation"), binding.get("epoch")) == (self.generation, self.epoch)):
             self._audible += 1
+
+    def echo_audible(self, binding, text: str) -> None:
+        if (isinstance(binding, dict)
+                and (binding.get("generation"), binding.get("epoch")) == (self.generation, self.epoch)):
+            words = _echo_words(text)
+            if words:
+                self._echo_chunks.append({"binding": (self.generation, self.epoch),
+                                          "words": words, "written": time.monotonic()})
+                self._echo_chunks = self._echo_chunks[-2:]
+
+    def echo_written(self, binding) -> None:
+        if (self._echo_chunks and isinstance(binding, dict)
+                and self._echo_chunks[-1]["binding"] == (binding.get("generation"), binding.get("epoch"))
+                == (self.generation, self.epoch)):
+            self._echo_chunks[-1]["written"] = time.monotonic()
+
+    def echo_references(self) -> list[tuple[str, ...]]:
+        now = time.monotonic()
+        chunks = [chunk["words"] for chunk in self._echo_chunks
+                  if chunk["binding"] == (self.generation, self.epoch)
+                  and now - chunk["written"] <= PLAYBACK_ECHO_TAIL_SECS]
+        # Two actually started adjacent chunks also cover ASR delayed across a
+        # sentence boundary; queued appends are absent from this reference.
+        return [tuple(word for chunk in chunks for word in chunk)] if chunks else []
 
     def interrupted_reply(self) -> dict:
         """The unfinished reply that owner speech is cutting off, if any.
@@ -2396,7 +4532,7 @@ class PlaybackCommands:
     async def _prepare(self, task: PipelineTask) -> None:
         try:
             while self._queued:
-                generation, epoch, text, timing, playback_id, outcome, opened = self._queued.pop(0)
+                generation, epoch, text, timing, playback_id, outcome, opened, voice, is_progress = self._queued.pop(0)
                 # Capture already uses the resident AEC feed, including while
                 # waiting for a wake word or hearing other speaker playback.
                 if (generation, epoch) != (self.generation, self.epoch):
@@ -2405,9 +4541,11 @@ class PlaybackCommands:
                 frame = TTSSpeakFrame(text)
                 frame.metadata["obsidience_playback"] = (generation, epoch)
                 frame.metadata["obsidience_timing"] = timing
+                frame.metadata["obsidience_voice"] = voice
                 frame.metadata["obsidience_output"] = {
                     "generation": generation, "epoch": epoch, "playback_id": playback_id,
-                    "outcome": outcome, "open": opened,
+                    "outcome": outcome, "open": opened, "acknowledgement": is_progress,
+                    "target": self._reply_target,
                 }
                 await task.queue_frame(frame)
         except Exception as exc:
@@ -2442,6 +4580,9 @@ class ObsidienceTaskBridge(FrameProcessor):
         revision = frame.metadata.get("obsidience_mode_revision")
         if type(revision) is int:
             correlation["mode_revision"] = revision
+        wake_target = frame.metadata.get("obsidience_wake_target")
+        if isinstance(wake_target, str) and wake_target and wake_target != "executive":
+            correlation["target"] = wake_target
         if isinstance(frame, TranscriptionFrame):
             text = " ".join(frame.text.split())
             if text and not (text.startswith("(") and text.endswith(")")):
@@ -2450,6 +4591,7 @@ class ObsidienceTaskBridge(FrameProcessor):
                 emit("speech_candidate" if type(candidate) is int else "transcript_final",
                      text=text, **correlation,
                      **({"candidate_revision": candidate} if type(candidate) is int else {}),
+                     **({"readdressed": True} if frame.metadata.get("obsidience_readdressed") is True else {}),
                      **({"speech_timing": timing} if timing else {}))
         elif isinstance(frame, StartInterruptionFrame):
             if not frame.metadata.get("obsidience_playback_cancel"):
@@ -2486,10 +4628,91 @@ async def command_loop(
             kind = command.get("type")
             if kind == "cue":
                 await playback.cue(task, command)
+            elif kind == "open_follow_up":
+                turn = playback._turn_taking
+                target = str(command.get("target") or "squancher").strip().lower() or "squancher"
+                gen = command.get("generation")
+                if (turn is not None
+                        and turn.mode == "wake"
+                        and not turn._wake_open
+                        and not turn._mode_waiting_for_stop
+                        and not playback._reply_active
+                        and not playback._chunks
+                        and playback._reply is None):
+                    if type(gen) is int:
+                        if gen < playback.generation:
+                            continue
+                        playback.generation = gen
+                    elif playback.generation < 0:
+                        playback.generation = 0
+                    playback._playing = None
+                    reply = (playback.generation, playback.epoch)
+                    raw_wait = command.get("wait_secs")
+                    wait_secs = float(raw_wait) if isinstance(raw_wait, (int, float)) and raw_wait > 0 else None
+                    if turn.follow_up(
+                        reply,
+                        quiet=True,
+                        target=target,
+                        question="squancher_panel",
+                        wait_secs=wait_secs,
+                    ):
+                        turn.open_follow_up(reply, finished=True)
+            elif kind == "close_listening":
+                turn = playback._turn_taking
+                target = str(command.get("target") or "").strip().lower()
+                reason = str(command.get("reason") or "cancelled").strip().lower() or "cancelled"
+                if turn is not None and turn.mode == "wake":
+                    if turn._follow_up_reply is not None and (not target or turn._follow_up_target == target):
+                        turn.close_follow_up(reason)
+                    if turn._wake_open and (not target or turn._wake_target == target):
+                        await turn._close_wake()
+                        if turn._have_sent_user_started_speaking and not turn._vad_user_speaking:
+                            await turn._handle_user_interruption(UserStoppedSpeakingFrame())
+                            turn._have_sent_user_started_speaking = False
+                        turn._emit("wake_idle", mode_revision=turn.mode_revision, reason=reason)
+                    elif (
+                        turn._wake_pending
+                        and (not target or getattr(turn, "_pending_wake_target", None) == target)
+                    ):
+                        pending_target = getattr(turn, "_pending_wake_target", target or "executive")
+                        await turn._close_wake()
+                        turn._emit(
+                            "wake_pending_cancelled",
+                            mode_revision=turn.mode_revision,
+                            target=pending_target,
+                            reason=reason,
+                        )
             elif kind == "speak":
+                if tts is not None and "tts_voice" in command:
+                    requested_voice = command["tts_voice"]
+                    if not tts.has_desktop_voice(requested_voice):
+                        if isinstance(requested_voice, str):
+                            try:
+                                await tts.load_desktop_voice(requested_voice)
+                            except Exception as exc:
+                                logger.warning(
+                                    "desktop voice lazy-load failed for {!r}: {}",
+                                    requested_voice, type(exc).__name__,
+                                )
+                                command.pop("tts_voice", None)
+                        else:
+                            command.pop("tts_voice", None)
                 playback.speak(task, command)
             elif kind == "speak_append":
                 await playback.speak_append(task, command)
+            elif kind == "desktop_voice_load" and tts is not None:
+                request_id, voice = command.get("request_id"), command.get("voice")
+                if not isinstance(request_id, str) or re.fullmatch(r"[0-9a-f]{32}", request_id) is None:
+                    continue
+                if not isinstance(voice, str):
+                    continue
+                loaded = False
+                try:
+                    await tts.load_desktop_voice(voice)
+                    loaded = True
+                except Exception as exc:
+                    logger.warning("desktop voice load failed: {}", type(exc).__name__)
+                emit("desktop_voice_loaded", request_id=request_id, voice=voice, loaded=loaded)
             elif kind == "cancel":
                 if not playback.invalidate(
                     command.get("generation"), preserve_ready=command.get("stop_playback", True) is False,
@@ -2512,7 +4735,7 @@ async def command_loop(
                 await playback.close()
                 await task.queue_frame(EndFrame())
                 return
-            if kind == "mode" and command.get("mode") in {"wake", "realtime"}:
+            elif kind == "mode" and command.get("mode") in {"wake", "realtime"}:
                 revision = command.get("mode_revision")
                 if type(revision) is int and revision >= 0:
                     playback.cancel_cues()
@@ -2530,10 +4753,16 @@ def create_stt(args: argparse.Namespace):
     if dtype not in ASR_DTYPES:
         raise ValueError("realtime_asr_dtype must be one of: " + ", ".join(ASR_DTYPES))
     phrases = CONFIG.extras.get("realtime_asr_phrases", str(ASR_PHRASES))
+    extra_phrases: list[str] = []
+    for agent in _parse_desk_agents(getattr(args, "desk_agent", ())):
+        for term in (agent["wake_word"], *agent.get("wake_aliases", ())):
+            extra_phrases.extend((term, term.lower()))
     return UtteranceNeMoSTTService(
         silence_gate=CONFIG.extras.get("realtime_asr_silence_gate", True) is not False,
         asr_dtype=dtype,
-        boost_phrases=None if phrases is False else load_boost_phrases(phrases, args.wake_word),
+        boost_phrases=None if phrases is False else load_boost_phrases(
+            phrases, args.wake_word, tuple(extra_phrases)
+        ),
         early_final=CONFIG.extras.get("realtime_asr_early_final", False) is True,
         model=args.asr_model,
         device="cuda:0",
@@ -2568,7 +4797,8 @@ async def run(args: argparse.Namespace) -> None:
     input_timing = SpeechInputTiming()
     from obsidience.harness.config import CONFIG
 
-    playback.barge_in = CONFIG.extras.get("realtime_barge_in_ducking", True) is not False
+    # Provisional VAD must not pump reply volume; recognized speech still interrupts.
+    playback.barge_in = CONFIG.extras.get("realtime_barge_in_ducking", False) is True
     short_replies = CONFIG.extras.get("realtime_short_replies", True) is not False
     # Read at each Silero pause, after the pipeline (and turn_taking) exists.
     model = str(CONFIG.extras.get("realtime_smart_turn_model", SMART_TURN_MODEL))
@@ -2576,6 +4806,7 @@ async def run(args: argparse.Namespace) -> None:
                                          lambda: short_replies and turn_taking.turn_short_reply(),
                                          model_path=None if model == "bundled" else model)
                      if CONFIG.extras.get("realtime_smart_turn", True) is not False else None)
+    desk_agents = tuple(_parse_desk_agents(getattr(args, "desk_agent", ())))
     wake_spotter = None
     if CONFIG.extras.get("realtime_wake_spotter", True) is not False:
         try:
@@ -2617,6 +4848,7 @@ async def run(args: argparse.Namespace) -> None:
         mode=args.mode,
         mode_revision=args.mode_revision,
         wake_word=args.wake_word,
+        desk_agents=desk_agents,
         smart_turn=turn_analyzer is not None,
         semantic_turns=CONFIG.extras.get("realtime_semantic_turns", False) is True,
         wake_spotter=wake_spotter,
@@ -2686,9 +4918,20 @@ async def run(args: argparse.Namespace) -> None:
             tts="pocket-tts-3.3.0+9aa7a7f-cpu",
             voice=args.voice,
             cues=sorted(playback._cue_assets),
+            desk_agents=[agent["name"] for agent in desk_agents],
         )
         await playback.startup(task, args.startup_confirmation)
 
+    from .spatial_wow import WowSpatialAudioEngine
+
+    wow_tts_server = LoopbackTTSHttpServer()
+    wow_spatial_engine = WowSpatialAudioEngine(
+        tts_server=wow_tts_server,
+        sink_resolver=_resolve_wow_audio_sink,
+    )
+    wow_tts_server.spatial_engine = wow_spatial_engine
+    await wow_tts_server.start()
+    await wow_spatial_engine.start()
 
     commands = asyncio.create_task(
         command_loop(task, playback, tts=tts), name="speech-commands",
@@ -2696,6 +4939,8 @@ async def run(args: argparse.Namespace) -> None:
     try:
         await PipelineRunner(handle_sigint=True, handle_sigterm=True).run(task)
     finally:
+        await wow_spatial_engine.close()
+        await wow_tts_server.close()
         commands.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await commands
@@ -2705,10 +4950,12 @@ def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser()
     result.add_argument("--asr-model", required=True)
     result.add_argument("--pocket-root", required=True)
-    result.add_argument("--voice", choices=("starfleet", "hal", "ultron"), required=True)
+    result.add_argument("--voice", required=True)
     result.add_argument("--input-channel", choices=("mono", "left"), default="mono")
     result.add_argument("--startup-confirmation", default="Realtime active.")
     result.add_argument("--wake-word", default="Computer")
+    result.add_argument("--desk-agent", action="append", default=[],
+                        help="Secondary desk wake agent JSON spec (repeatable)")
     result.add_argument("--mode", choices=("wake", "realtime"), default="realtime")
     result.add_argument("--mode-revision", type=int, default=0)
     return result

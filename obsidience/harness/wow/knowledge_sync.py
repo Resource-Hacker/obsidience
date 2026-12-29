@@ -361,6 +361,17 @@ def sync_wow_knowledge(*, sync_index: bool = True, path: Path | None = None) -> 
         for char_key, snap in sorted(chars.items()):
             if not isinstance(snap, dict):
                 continue
+            stats = snap.get("stats") if isinstance(snap.get("stats"), dict) else {}
+            stats_summary = snap.get("statsSummary") if isinstance(snap.get("statsSummary"), dict) else {}
+            raw_health = stats.get("healthMax") if "healthMax" in stats else stats_summary.get("healthMax")
+            if not (isinstance(raw_health, (int, float)) and not isinstance(raw_health, bool) and raw_health > 0):
+                log.info(
+                    "Skipping WoW Knowledge sync for %s: incomplete/logout teardown snapshot (healthMax=%r)",
+                    char_key,
+                    raw_health,
+                )
+                skipped += 1
+                continue
             ident = snap.get("identity") if isinstance(snap.get("identity"), dict) else {}
             name = str(ident.get("name") or char_key)
             realm = str(ident.get("realm") or "Forever")

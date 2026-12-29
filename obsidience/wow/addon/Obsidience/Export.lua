@@ -1183,6 +1183,38 @@ function addon:ExportSnapshot(reason)
   local inCombat = _G.InCombatLockdown and _G.InCombatLockdown() or false
   local isExplicit = (reason == "reload" or reason == "logout" or reason == "command" or reason == "slash")
 
+  -- During PLAYER_LOGOUT teardown, WoW unit/inventory/quest APIs may already
+  -- return zeroes or empty tables; never clobber an existing valid character
+  -- snapshot (or create a torn-down zeroed entry) in SavedVariables.
+  if reason == "logout" then
+    local hpMax = publicNum(query(_G.UnitHealthMax, "player")) or 0
+    local level = publicNum(identity.level) or 0
+    if hpMax <= 0 or level <= 0 then
+      local prevHpMax = type(existing) == "table" and type(existing.stats) == "table"
+        and (publicNum(existing.stats.healthMax) or 0) or 0
+      local prevLevel = type(existing) == "table" and type(existing.identity) == "table"
+        and (publicNum(existing.identity.level) or 0) or 0
+      if prevHpMax > 0 or prevLevel > 0 then
+        db.schemaVersion = SCHEMA_VERSION
+        db.lastCharacter = charKey
+        if not publicNum(db.lastExportedAt) or db.lastExportedAt <= 0 then
+          db.lastExportedAt = (type(existing.identity) == "table" and publicNum(existing.identity.exportedAt)) or now
+        end
+        lastExportMono = publicNum(query(_G.GetTime)) or lastExportMono
+        return {
+          charKey = charKey,
+          exportedAt = (type(existing.identity) == "table" and publicNum(existing.identity.exportedAt)) or db.lastExportedAt or now,
+          exportedIso = (type(existing.identity) == "table" and nonEmptyStr(existing.identity.exportedIso)) or iso,
+          gearCount = type(existing.gear) == "table" and #existing.gear or 0,
+          questCount = type(existing.quests) == "table" and #existing.quests or 0,
+          bagItems = (type(existing.bags) == "table" and type(existing.bags.items) == "table") and #existing.bags.items or 0,
+          spellCount = type(existing.spells) == "table" and #existing.spells or 0,
+        }
+      end
+      return nil
+    end
+  end
+
   -- During combat, never run heavy scans for background events; keep light
   -- identity/location fresh and defer full scan until PLAYER_REGEN_ENABLED.
   if inCombat and not isExplicit and type(existing) == "table" then

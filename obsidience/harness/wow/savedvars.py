@@ -384,6 +384,8 @@ def summarize_character(char_key: str, snap: dict[str, Any]) -> dict[str, Any]:
     bags = snap.get("bags") if isinstance(snap.get("bags"), dict) else {}
     gear = snap.get("gear") if isinstance(snap.get("gear"), list) else []
 
+    health_max = stats.get("healthMax")
+    healthy = isinstance(health_max, (int, float)) and not isinstance(health_max, bool) and health_max > 0
     talent_summary = {
         "unspentPoints": talents.get("unspentPoints", 0),
         "tabs": [
@@ -398,7 +400,7 @@ def summarize_character(char_key: str, snap: dict[str, Any]) -> dict[str, Any]:
         "location": loc,
         "currency": currency,
         "statsSummary": {
-            "healthMax": stats.get("healthMax"),
+            "healthMax": health_max,
             "powerName": stats.get("powerName"),
             "powerMax": stats.get("powerMax"),
             "attributes": stats.get("attributes"),
@@ -420,6 +422,7 @@ def summarize_character(char_key: str, snap: dict[str, Any]) -> dict[str, Any]:
         "pet": pet if pet.get("exists") else {"exists": False},
         "equippedCount": len(gear),
         "activeQuestCount": len(quests),
+        **({"quests": quests} if healthy else {}),
         "bagsSummary": {
             "freeSlots": bags.get("freeSlots"),
             "totalSlots": bags.get("totalSlots"),

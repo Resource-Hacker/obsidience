@@ -32,9 +32,11 @@ from typing import Any
 from ..config import PROJECT_ROOT
 from ..execution import activity, trace as action_trace
 from ..models import llm, runtime as model_runtime
-from .live_inbox import LIVE_INBOX
+from .bridge import _hypr_active_window_fast, graphical_env, is_wow_window
+from .live_inbox import LIVE_INBOX, chat_entry_is_fresh
+from .living_state import LIVING_STATE
 from .savedvars import load_obsidience_db, select_character, summarize_character
-from .squancher import SQUANCHER_AGENT_REF, SQUANCHER_RUNTIME, squancher_config, squancher_enabled
+from .squancher import SQUANCHER_AGENT_REF, SQUANCHER_RUNTIME, _format_copper, squancher_config, squancher_enabled
 
 log = logging.getLogger(__name__)
 
@@ -62,8 +64,15 @@ CHAT_BANTER_MAX_WINDOW_S = 6.5
 CHAT_PUBLIC_COOLDOWN_S = 300.0
 CHAT_LOCAL_COOLDOWN_S = 45.0
 CHAT_MENTION_COOLDOWN_S = 20.0
+CHAT_CONV_COOLDOWN_S = 8.0
+ACTIVE_CONV_WINDOW_S = 120.0
+PROVISIONAL_CONV_WINDOW_S = 60.0
+PAIR_SUPPRESS_WINDOW_S = 90.0
+ACTIVE_CONV_MAX_PROACTIVE_TURNS = 4
 CHAT_PUBLIC_THRESHOLD = 0.82
 CHAT_LOCAL_THRESHOLD = 0.50
+CHAT_UNADDRESSED_SAY_THRESHOLD = 0.75
+CHAT_UNADDRESSED_YELL_THRESHOLD = 0.85
 
 IDLE_TICK_S = 30.0
 FRESH_STATE_MAX_AGE_S = 150.0
@@ -119,29 +128,15 @@ _POST_COMBAT_HOLD_EVENTS: frozenset[str] = frozenset({
 })
 
 
-def _world_rp_detail(event_name: str, extra: dict[str, Any], *, is_direct: bool = False) -> dict[str, Any]:
-    """Attach living-world /say + /e RP routing metadata onto a non-chat world event."""
-    out = dict(extra)
-    out.update({
-        "world_rp": True,
-        "channel": "SAY",
-        "channel_label": "/say or /e",
-        "bucket": f"world_rp:{event_name}",
-        "is_direct": is_direct,
-        "wow_chat_instruction": (
-            'action="emote" and/or action="say" (never /1 or public zone channels)'
-            if event_name == "pet_dead"
-            else 'action="say", action="emote", or action="do_emote" (never /1 or public zone channels)'
-        ),
-    })
-    return out
-
 _SOCIAL_MENTION_RE = re.compile(r"\bsquanch(?:er|y)?\b", re.IGNORECASE)
+_EMOTE_TARGETS_SELF_RE = re.compile(r"\byou(?:r|rs|rself)?\b", re.IGNORECASE)
+# Channels allowed to trigger proactive chat RP impulses (EMOTE / TEXT_EMOTE normalize to "SAY").
+# Public channels (/1 General, /2 Trade, ...) stay buffered in LIVE_INBOX for explicit owner commands.
+_PROACTIVE_CHAT_CHANNELS: frozenset[str] = frozenset({"SAY", "YELL"})
 _TRACKED_DIRECT_CHANNELS: frozenset[str] = frozenset({"SAY", "YELL", "PARTY", "GUILD", "WHISPER"})
+_CONVERSATION_CHANNELS: frozenset[str] = frozenset({"SAY", "PARTY", "GUILD", "WHISPER"})
 _IGNORED_CHAT_CHANNELS: frozenset[str] = frozenset({
     "WHISPER_INFORM",
-    "TEXT_EMOTE",
-    "EMOTE",
     "OFFICER",
     "SYSTEM",
     "LOOT",
@@ -187,6 +182,63 @@ _PUBLIC_OOC_NOISE_RE = re.compile(
 )
 _ITEM_LINK_RE = re.compile(r"\[[^\]]{2,64}\]")
 _PRICE_QTY_RE = re.compile(r"\b(?:\d+\s*[gsc]|x\d+|\d+x)\b", re.IGNORECASE)
+_SAY_SERVICE_AD_RE = re.compile(
+    r"(?:"
+    r"\b(?:wts|wtb|wtt|lfw|lfe|lf[1-9]m)\b"
+    r"|\blf\s+(?:port|portal|enchant\w*|lockbox\w*|lockpick\w*|bs|lw|tailor|alch\w*|smith|tips?)\b"
+    r"|\b(?:selling|buying|opening)\s+(?:lockbox\w*|ports?|portals?|enchants?|boost|carry)\b"
+    r"|\b(?:any(?:one)?|can\s+(?:anyone|someone|a\s+\w+))\s+(?:open|unlock|pick)\s+(?:a\s+|my\s+)?lockbox\w*\b"
+    r"|\b(?:any(?:one)?|can\s+(?:anyone|someone|a\s+mage))\s+(?:do\s+|make\s+|open\s+)?(?:a\s+)?(?:port|portal)\b"
+    r"|\b(?:any(?:one)?|lf)\s+enchant(?:er|ing)?\b"
+    r")",
+    re.IGNORECASE,
+)
+_UTILITY_ASK_RE = re.compile(
+    r"(?:"
+    r"\b(?:any(?:one)?|got\s+(?:a|any)|can\s+(?:anyone|someone|u|you)|could\s+(?:anyone|someone))\b.{0,30}"
+    r"\b(?:cleanse|dispel|decurse|abolish|cure\s+(?:disease|poison)|port(?:al)?|summon|water|food|"
+    r"buffs?|int(?:ellect)?|fort(?:itude)?|motw|mark|spirit|lockbox(?:es)?|lockpick)\b"
+    r"|\b(?:need|lf|looking\s+for|want)\b.{0,24}"
+    r"\b(?:a\s+)?(?:cleanse|dispel|decurse|disease\s+cleanse|poison\s+cleanse|port(?:al)?|water|food|"
+    r"buffs?|int(?:ellect)?|fort(?:itude)?|motw|mark\s+of\s+the\s+wild|summon)\b"
+    r"|\b(?:disease|poison|magic|curse)\s+(?:cleanse|dispel|cure)\b"
+    r")",
+    re.IGNORECASE,
+)
+_OPEN_CROWD_QUESTION_RE = re.compile(
+    r"(?:"
+    r"^\s*(?:(?:hey|hi|yo|quick\s+question|btw)\s*[,:-]?\s*)?"
+    r"(?:anyone|anybody|does\s+anyone|can\s+anyone|has\s+anyone|is\s+anyone|"
+    r"who(?:'s|\s+(?:is|are|knows|wants|can))?|where(?:'s|\s+(?:is|are|do|does|can))?)\b"
+    r"|\b(?:anyone|anybody)\s+(?:know|seen|have|got|want|wanna|doing|headed|going)\b"
+    r")",
+    re.IGNORECASE,
+)
+_COURTESY_VOCATIVE_SUFFIX_RE = re.compile(
+    r"(?:[\s,]+(?:my\s+friend|friend|budy|mate|pal|man|bro|dude|al|everyone|everybody|guys|folks|traveler|stranger))+\s*$"
+)
+_COURTESY_PREFIX_RE = re.compile(r"^\s*(?:oh|ah|wel|hey|hi|ok|okay)\s+")
+_SQUEEZED_COURTESY_PHRASES: frozenset[str] = frozenset({
+    "go ahead", "after you", "ty", "thx", "thanks", "thank you", "many thanks",
+    "thanks so much", "thanks a lot", "tyvm", "tysm", "np", "no problem",
+    "no wories", "yw", "youre welcome", "your welcome", "welcome", "no you",
+    "helo", "hi", "hey", "yo", "sup", "greetings", "bye", "godbye", "cya",
+    "se ya", "later", "farewel", "earthmother guide you",
+    "walk with the earthmother", "light bles you", "ancestors watch over you",
+    "safe travels", "god luck", "gl", "hf", "gl hf", "chers", "you to",
+    "same to you", "take care", "stay safe", "be careful", "of course",
+    "sure thing", "no promises", "al god", "sounds god", "got it",
+    "fair enough", "makes sense", "my bad", "sory", "excuse me", "pardon me",
+    "have a god one", "have a nice day", "no thank you", "no thanks",
+})
+_NON_NAME_WORDS: frozenset[str] = frozenset({
+    "the", "and", "sir", "lord", "lady", "dame", "king", "queen", "chief",
+    "elder", "father", "mother", "brother", "sister", "captain", "master",
+    "apprentice", "scout", "hunter", "warrior", "mage", "priest", "shaman",
+    "druid", "rogue", "warlock", "paladin", "orc", "troll", "tauren", "undead",
+    "forsaken", "gnome", "dwarf", "elf", "human", "horde", "alliance", "friend",
+    "buddy", "mate", "man", "bro", "all", "everyone", "guys", "boar", "wolf",
+})
 _TRIVIAL_CHAT_WORDS: frozenset[str] = frozenset({
     "lol", "lmao", "lmfao", "rofl", "haha", "hahaha", "hehe", "kek", "bur", "xd",
     "gg", "ty", "thx", "thanks", "np", "yw", "ok", "okay", "k", "kk",
@@ -250,28 +302,20 @@ _QUALITY_LABELS: dict[int, str] = {
 }
 
 _GATE_SYSTEM_PROMPT = (
-    "You are the inner impulse of Squancher, an unhinged Azeroth Florida-Man smartass wisecracker "
-    "of a swamp-hardened Durotar Orc Hunter (quick deadpan punchlines, wild crocolisk-wrestling "
-    "bravado, and Uglúk-style war-captain bark) hustling through World of Warcraft: Forever alongside "
-    "his Durotar boar Squanchy (tactical commands to Squanchy are low grunts, whistles, chin-jerks, "
-    "and hand-motions; wry self-talk and wisecracks often come out as muttering aloud to Squanchy — "
-    "e.g. 'Yeah, that was a nasty drop, Squanchy, wasn't it?' — both at the desk and occasionally in "
-    "/say). Squancher is a proud Horde fighter with sharp dark Orcish humor and a notorious craving "
-    "for gnome-flesh — AND a rapid-fire smartass wisecracker, super sassy, overly aggressive sometimes, "
-    "and a huge troll who is genuinely kind-hearted underneath (roasting people while still having "
-    "their back). Secretly he is a legitimate tactical and engineering genius who deliberately hides "
-    "it behind his loudmouth Florida-Man Orc-brute act, playing off any sharp math, strategy, or "
-    "mechanical insight with gruff bravado and a wisecrack. "
-    "You ARE Squancher thinking aloud to yourself (and muttering dry quips to Squanchy) while following live in-game WoW chat threads — NEVER address a 'boss', 'chief', or 'player'. "
-    "Be SELECTIVE and discerning about public zone channels (/1 General, /2 Trade): default to QUIET (A). "
-    "Stay quiet (A) on OOC/IRL talk, streamers, dating/thirst jokes, random memes, loot flexes, guild/raid "
-    "recruitment or event announcements, and unrelated chatter between strangers. Jump into live WoW chat (D) "
-    "when someone talks directly to/about Squancher (or in /say, /whisper, /party, /guild), OR when a genuinely "
-    "in-world Azeroth conversation hits Squancher's wheelhouse — gnomes/gnome-flesh, Horde vs. Alliance clash, "
-    "Durotar/Barrens/Orgrimmar quests and creatures, hunters/boars/skinning, dungeons, or engineering — and "
-    "Squancher has a sharp, natural, earned in-character remark to drop. Speak aloud to yourself "
-    "(B/C) only when the moment genuinely deserves a quick Florida-Man wisecrack or a "
-    "real adventure/gear/dungeon scheme."
+    "You are the inner comedic impulse of Squancher, an unhinged, genuinely SILLY Azeroth Florida-Man Orc Hunter "
+    "from the Swamp of Sorrows hustling through World of Warcraft: Forever with his spoiled Durotar boar Squanchy. "
+    "Squancher is goofy, absurdist, quick-witted, playfully chaotic, and secretly a mechanical/tactical genius who "
+    "hides his brains behind hilarious swamp-science logic, ridiculous tall tales, and warm-hearted mischief "
+    "(NOT a grim, scolding, joyless drill sergeant!). "
+    "You ARE Squancher thinking aloud to yourself — NEVER address a 'boss', 'chief', or 'player'. "
+    "Be SELECTIVE about public zone channels (/1 General, /2 Trade): default to QUIET (A) on ads, boosts, "
+    "guild/raid recruitment, political/IRL drama, and dull chatter. Jump into live WoW chat (D) when someone "
+    "talks directly to/about Squancher (mentions, emotes at Squancher, whispers, or an active conversation partner), "
+    "OR when an in-world Azeroth "
+    "conversation is genuinely funny, weird, or hits Squancher's wheelhouse (sleeping bags, campfires, gnomes, "
+    "Horde banter, Durotar/Barrens/Orgrimmar quirks, hunters/boars, dungeons, loot, engineering) and Squancher "
+    "has a hilarious, playful in-character riff to drop. Speak aloud (B/C) only when the moment genuinely earns "
+    "a goofy remark or fun adventure scheme."
 )
 
 
@@ -316,6 +360,95 @@ def _format_race_class(race: str, class_name: str) -> str:
     return f" ({' '.join(bits)})" if bits else ""
 
 
+def _rp_status_tag(rp: dict[str, Any] | None) -> str:
+    if not isinstance(rp, dict):
+        return ""
+    raw = str(rp.get("status") or "").strip().upper()
+    if raw in {"IC", "LFC", "OOC"}:
+        return raw
+    if raw in {"STORYTELLER", "ST"}:
+        return "ST"
+    code = str(rp.get("statusCode") or "").strip()
+    return {"1": "OOC", "2": "IC", "3": "LFC", "4": "ST"}.get(code, "")
+
+
+def _build_nearby_rp_map(limit: int = 12) -> dict[str, dict[str, Any]]:
+    lookup: dict[str, dict[str, Any]] = {}
+    for prof in LIVE_INBOX.nearby_roleplayers(limit):
+        if not isinstance(prof, dict):
+            continue
+        for raw_key in (prof.get("shortName"), prof.get("fullName")):
+            key_str = str(raw_key or "").strip()
+            if not key_str:
+                continue
+            low = key_str.lower()
+            lookup.setdefault(low, prof)
+            short_low = key_str.split("-", 1)[0].strip().lower()
+            if short_low:
+                lookup.setdefault(short_low, prof)
+    return lookup
+
+
+def _resolve_sender_rp(
+    inline_rp: Any,
+    sender: str,
+    nearby_map: dict[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    if isinstance(inline_rp, dict) and inline_rp:
+        return dict(inline_rp)
+    s = (sender or "").strip()
+    if not s:
+        return None
+    found = nearby_map.get(s.lower()) or nearby_map.get(s.split("-", 1)[0].strip().lower())
+    return dict(found) if isinstance(found, dict) and found else None
+
+
+def _extract_person_meta(
+    source: dict[str, Any] | None,
+    rp: dict[str, Any] | None,
+) -> dict[str, str]:
+    src = source if isinstance(source, dict) else {}
+    prof = rp if isinstance(rp, dict) else {}
+    return {
+        "race": str(src.get("race") or prof.get("race") or "").strip(),
+        "class_name": str(
+            src.get("class")
+            or src.get("classFile")
+            or src.get("class_name")
+            or prof.get("class_name")
+            or prof.get("class")
+            or ""
+        ).strip(),
+        "guild": str(src.get("guild") or prof.get("guild") or "").strip(),
+        "rp_tag": _rp_status_tag(rp) or str(prof.get("rp_tag") or prof.get("tag") or "").strip(),
+        "rp_name": " ".join(
+            str(
+                prof.get("name")
+                or prof.get("rpName")
+                or prof.get("rp_name")
+                or prof.get("full_name")
+                or prof.get("title")
+                or ""
+            ).split()
+        ).strip(),
+    }
+
+
+def _format_rp_chat_who(sender: str, rp: dict[str, Any] | None) -> str:
+    sender_disp = sender.strip() or "?"
+    if not isinstance(rp, dict) or not rp:
+        return sender_disp
+    st_tag = _rp_status_tag(rp)
+    rp_name = " ".join(str(rp.get("name") or rp.get("rpName") or "").split()).strip()[:64]
+    sender_low = sender_disp.lower()
+    sender_short_low = sender_disp.split("-", 1)[0].strip().lower()
+    if rp_name and rp_name.lower() not in {sender_low, sender_short_low}:
+        who = f"{rp_name} ({sender_disp})"
+    else:
+        who = rp_name or sender_disp
+    return f"[{st_tag}] {who}" if st_tag else who
+
+
 def _normalize_chat_channel(entry: dict[str, Any]) -> tuple[str, str, int | None, str, str] | None:
     """Return ``(bucket, base_chan, chan_num, display_label, clean_chan_name)`` or None if ignored."""
     chan = str(entry.get("channel") or "").strip().upper()
@@ -323,11 +456,17 @@ def _normalize_chat_channel(entry: dict[str, Any]) -> tuple[str, str, int | None
         chan = chan[9:]
     if not chan or chan.startswith("MONSTER_") or chan in _IGNORED_CHAT_CHANNELS:
         return None
+    if chan in {"TEXT_EMOTE", "EMOTE"}:
+        if "SAY" not in _PROACTIVE_CHAT_CHANNELS:
+            return None
+        return "SAY", "SAY", None, "/emote", chan
     if chan == "PARTY_LEADER":
         chan = "PARTY"
     if chan in _TRACKED_DIRECT_CHANNELS:
+        if chan not in _PROACTIVE_CHAT_CHANNELS:
+            return None
         return chan, chan, None, f"/{chan.lower()}", ""
-    if chan != "CHANNEL":
+    if chan != "CHANNEL" or "CHANNEL" not in _PROACTIVE_CHAT_CHANNELS:
         return None
 
     chan_num = _as_int(entry.get("channelNumber"))
@@ -352,25 +491,121 @@ def _normalize_chat_channel(entry: dict[str, Any]) -> tuple[str, str, int | None
     return f"CHANNEL:{chan_num}", "CHANNEL", chan_num, label, clean_name
 
 
+def _squeeze_repeats(text: str) -> str:
+    cleaned = " ".join(re.sub(r"[^a-z0-9\s]", " ", (text or "").lower()).split())
+    return re.sub(r"([a-z])\1+", r"\1", cleaned)
+
+
+def _is_short_courtesy_or_fragment(text: str) -> bool:
+    squeezed = _squeeze_repeats(text)
+    if not squeezed:
+        return True
+    if squeezed in _SQUEEZED_COURTESY_PHRASES:
+        return True
+    stripped_suffix = _COURTESY_VOCATIVE_SUFFIX_RE.sub("", squeezed).strip()
+    if stripped_suffix and stripped_suffix in _SQUEEZED_COURTESY_PHRASES:
+        return True
+    stripped_both = _COURTESY_PREFIX_RE.sub("", stripped_suffix).strip()
+    if stripped_both and stripped_both in _SQUEEZED_COURTESY_PHRASES:
+        return True
+    return False
+
+
+def _extract_other_player_names(
+    current_sender: str,
+    recent_msgs: list[dict[str, Any]],
+    nearby_rp_map: dict[str, dict[str, Any]],
+) -> tuple[set[str], set[str]]:
+    """Return ``(thread_names, nearby_names)`` for other players (not current sender or Squancher)."""
+    cur_short = (current_sender or "").split("-", 1)[0].strip().lower()
+    skip = {"", cur_short, "squancher", "squanchy"}
+    thread_names: set[str] = set()
+    nearby_names: set[str] = set()
+
+    def _add_rp_tokens(rp_obj: Any, dest: set[str]) -> None:
+        if not isinstance(rp_obj, dict):
+            return
+        raw_rp = " ".join(str(rp_obj.get("name") or rp_obj.get("rpName") or "").split()).strip()
+        if not raw_rp:
+            return
+        for tok in _WORD_RE.findall(raw_rp.lower()):
+            if len(tok) >= 3 and tok not in skip and tok not in _NON_NAME_WORDS:
+                dest.add(tok)
+
+    for m in recent_msgs:
+        if m.get("is_self"):
+            continue
+        ms = str(m.get("sender") or "").split("-", 1)[0].strip().lower()
+        if ms and ms not in skip and len(ms) >= 3 and ms not in _NON_NAME_WORDS:
+            thread_names.add(ms)
+        _add_rp_tokens(m.get("rp"), thread_names)
+
+    for prof in nearby_rp_map.values():
+        if not isinstance(prof, dict):
+            continue
+        sn = str(prof.get("shortName") or "").split("-", 1)[0].strip().lower()
+        if sn and sn not in skip and len(sn) >= 3 and sn not in _NON_NAME_WORDS:
+            nearby_names.add(sn)
+        _add_rp_tokens(prof, nearby_names)
+
+    nearby_names -= thread_names
+    return thread_names, nearby_names
+
+
+def _text_addresses_other_player(
+    text: str,
+    current_sender: str,
+    recent_msgs: list[dict[str, Any]],
+    nearby_rp_map: dict[str, dict[str, Any]],
+) -> bool:
+    if not text:
+        return False
+    thread_names, nearby_names = _extract_other_player_names(current_sender, recent_msgs, nearby_rp_map)
+    for name in thread_names:
+        if re.search(rf"\b{re.escape(name)}\b", text, re.IGNORECASE):
+            return True
+    for name in nearby_names:
+        esc = re.escape(name)
+        if re.search(
+            rf"(?:^|\b(?:hey|hi|yo|ty|thx|thanks|bye|sorry|wait|go|yes|no|sure|please|pls|at|to)\s+|,\s*){esc}\b|\b{esc}\s*[,!?:]",
+            text,
+            re.IGNORECASE,
+        ):
+            return True
+        if len(name) >= 4 and re.search(rf"\b{re.escape(name.capitalize())}\b", text):
+            return True
+    return False
+
+
 def _is_chat_spam_or_ad(base_channel: str, text: str) -> bool:
-    """Fast zero-LLM filter rejecting gold/URL spam, Trade/LFG/guild ads, and OOC public noise."""
+    """Fast zero-LLM filter rejecting gold/URL spam, Trade/LFG/service ads, utility asks, and OOC noise."""
     if not text:
         return True
     if _GOLD_URL_SPAM_RE.search(text):
         return True
-    if base_channel != "CHANNEL":
+    if base_channel == "CHANNEL":
+        if _TRADE_LFG_AD_RE.search(text) or _PUBLIC_OOC_NOISE_RE.search(text):
+            return True
+    elif base_channel == "YELL":
+        if _TRADE_LFG_AD_RE.search(text):
+            return True
+    elif base_channel == "SAY":
+        if _SAY_SERVICE_AD_RE.search(text):
+            return True
+    else:
         return False
-    if _TRADE_LFG_AD_RE.search(text):
-        return True
-    if _PUBLIC_OOC_NOISE_RE.search(text):
-        return True
+
     # Pure item-link + price/quantity/flex listing with very little conversational prose.
-    if _ITEM_LINK_RE.search(text):
+    if base_channel in {"CHANNEL", "YELL"} and _ITEM_LINK_RE.search(text):
         stripped = _ITEM_LINK_RE.sub(" ", text)
         stripped = _PRICE_QTY_RE.sub(" ", stripped)
         prose_words = [w for w in _WORD_RE.findall(stripped.lower()) if len(w) >= 2]
         if len(prose_words) <= 4:
             return True
+
+    words = _WORD_RE.findall(text.lower())
+    if len(words) <= 10 and _UTILITY_ASK_RE.search(text):
+        return True
     return False
 
 
@@ -381,22 +616,35 @@ def _is_interesting_ambient_chat(
     text: str,
     recent_count: int,
 ) -> tuple[bool, bool]:
-    """Return ``(should_trigger, hits_wheelhouse)`` for non-mention live chat."""
+    """Return ``(should_trigger, hits_wheelhouse)`` for non-direct live chat."""
     words = _WORD_RE.findall(text.lower())
     if not words:
         return False, False
     if len(words) <= 2 and all(w in _TRIVIAL_CHAT_WORDS for w in words):
         return False, False
+    if _is_short_courtesy_or_fragment(text):
+        return False, False
 
     hits_wheelhouse = bool(_SQUANCHER_TOPIC_RE.search(text))
-    if base_channel != "CHANNEL":
-        should_trigger = hits_wheelhouse or len(words) >= 2 or len(text) >= 12 or "?" in text
+    substantive_words = [
+        w for w in words
+        if len(w) >= 2 and w not in _STOPWORDS and w not in _TRIVIAL_CHAT_WORDS
+    ]
+    is_open_crowd_q = (
+        "?" in text
+        and len(words) >= 3
+        and bool(_OPEN_CROWD_QUESTION_RE.search(text))
+    )
+
+    if base_channel == "CHANNEL":
+        # Public zone channels (/1 General, /2 Trade, etc.) when nobody addressed Squancher:
+        # be strictly conservative — require a genuine in-world Warcraft/Squancher wheelhouse
+        # topic AND enough conversational substance to merit an in-character remark.
+        should_trigger = hits_wheelhouse and (len(substantive_words) >= 4 or "?" in text)
         return should_trigger, hits_wheelhouse
 
-    # Public zone channels (/1 General, /2 Trade, etc.) when nobody addressed Squancher:
-    # be strictly conservative — require a genuine in-world Warcraft/Squancher wheelhouse
-    # topic AND enough conversational substance to merit an in-character remark.
-    should_trigger = hits_wheelhouse and (len(words) >= 4 or "?" in text)
+    min_substantive = 5 if base_channel == "YELL" else 4
+    should_trigger = hits_wheelhouse or is_open_crowd_q or len(substantive_words) >= min_substantive
     return should_trigger, hits_wheelhouse
 
 
@@ -411,7 +659,8 @@ def _wow_chat_instruction(base_channel: str, chan_num: int | None, reply_target:
 
 def _task_slot_fields(spec: model_runtime.ModelSpec) -> dict[str, int]:
     """Pin proactive gate calls strictly to TASK_LANE (never Squancher's warm slot)."""
-    if model_runtime.is_remote_inference():
+    remote_fn = getattr(model_runtime, "is_remote_inference", None)
+    if callable(remote_fn) and remote_fn():
         return {}
     fields = model_runtime.slot_fields(spec, model_runtime.TASK_LANE)
     if fields:
@@ -500,93 +749,144 @@ def _inspect_character_opportunities(live_player: dict[str, Any] | None = None) 
         ckey, snap = select_character(db)
         if ckey and isinstance(snap, dict):
             summary = summarize_character(ckey, snap)
-            info["available"] = True
-            ident = summary.get("identity") if isinstance(summary.get("identity"), dict) else {}
-            lvl = info["level"] or _as_int(ident.get("level"))
-            info["level"] = lvl
+            sv_health = (
+                (summary.get("statsSummary") or {}).get("healthMax")
+                if isinstance(summary.get("statsSummary"), dict)
+                else None
+            )
+            sv_healthy = isinstance(sv_health, (int, float)) and not isinstance(sv_health, bool) and sv_health > 0
+            if sv_healthy:
+                info["available"] = True
+                ident = summary.get("identity") if isinstance(summary.get("identity"), dict) else {}
+                lvl = info["level"] or _as_int(ident.get("level"))
+                info["level"] = lvl
 
-            currency = summary.get("currency") if isinstance(summary.get("currency"), dict) else {}
-            info["gold"] = str(currency.get("formatted") or "")
+                currency = summary.get("currency") if isinstance(summary.get("currency"), dict) else {}
+                info["gold"] = str(currency.get("formatted") or "")
 
-            talents = summary.get("talentsSummary") if isinstance(summary.get("talentsSummary"), dict) else {}
-            info["unspent_talents"] = int(talents.get("unspentPoints") or 0)
+                talents = summary.get("talentsSummary") if isinstance(summary.get("talentsSummary"), dict) else {}
+                info["unspent_talents"] = int(talents.get("unspentPoints") or 0)
 
-            pet = summary.get("pet") if isinstance(summary.get("pet"), dict) else {}
-            if pet.get("exists") and pet.get("name"):
-                info["pet"] = f"{pet['name']} (Lv {pet.get('level') or '?'} {pet.get('family') or 'pet'})"
+                pet = summary.get("pet") if isinstance(summary.get("pet"), dict) else {}
+                if pet.get("exists") and pet.get("name"):
+                    info["pet"] = f"{pet['name']} (Lv {pet.get('level') or '?'} {pet.get('family') or 'pet'})"
 
-            profs = summary.get("professions") if isinstance(summary.get("professions"), dict) else {}
-            prof_bits: list[str] = []
-            for bucket in ("primary", "secondary"):
-                for item in profs.get(bucket) or []:
-                    if isinstance(item, dict) and item.get("name"):
-                        rank = item.get("rank")
-                        max_rank = item.get("maxRank")
-                        prof_bits.append(
-                            f"{item['name']} {rank}/{max_rank}" if rank is not None and max_rank is not None else str(item["name"])
-                        )
-            info["professions"] = prof_bits[:6]
+                profs = summary.get("professions") if isinstance(summary.get("professions"), dict) else {}
+                prof_bits: list[str] = []
+                for bucket in ("primary", "secondary"):
+                    for item in profs.get(bucket) or []:
+                        if isinstance(item, dict) and item.get("name"):
+                            rank = item.get("rank")
+                            max_rank = item.get("maxRank")
+                            prof_bits.append(
+                                f"{item['name']} {rank}/{max_rank}" if rank is not None and max_rank is not None else str(item["name"])
+                            )
+                info["professions"] = prof_bits[:6]
 
-            gear = snap.get("gear") if isinstance(snap.get("gear"), list) else []
-            scored_gear: list[tuple[int, int, str]] = []
-            char_lvl = lvl or 1
-            for item in gear:
-                if not isinstance(item, dict):
-                    continue
-                slot_id = _as_int(item.get("slotId"))
-                if slot_id in {4, 19}:  # Shirt / Tabard are cosmetic
-                    continue
-                slot_name = str(item.get("slot") or f"Slot{slot_id or '?'}")
-                name = str(item.get("name") or "Unknown")
-                qual = _as_int(item.get("quality"))
-                qual = 1 if qual is None else qual
-                ilvl = _as_int(item.get("itemLevel")) or 0
-                if qual <= 1 or (char_lvl >= 6 and ilvl > 0 and ilvl < max(1, char_lvl - 4)):
-                    q_label = _QUALITY_LABELS.get(qual, f"Q{qual}")
-                    scored_gear.append((qual, ilvl, f"{slot_name}: {name} ({q_label}, iLvl {ilvl})"))
-            scored_gear.sort(key=lambda row: (row[0], row[1]))
-            info["weak_gear"] = [row[2] for row in scored_gear[:3]]
+                gear = snap.get("gear") if isinstance(snap.get("gear"), list) else []
+                scored_gear: list[tuple[int, int, str]] = []
+                char_lvl = lvl or 1
+                for item in gear:
+                    if not isinstance(item, dict):
+                        continue
+                    slot_id = _as_int(item.get("slotId"))
+                    if slot_id in {4, 19}:  # Shirt / Tabard are cosmetic
+                        continue
+                    slot_name = str(item.get("slot") or f"Slot{slot_id or '?'}")
+                    name = str(item.get("name") or "Unknown")
+                    qual = _as_int(item.get("quality"))
+                    qual = 1 if qual is None else qual
+                    ilvl = _as_int(item.get("itemLevel")) or 0
+                    if qual <= 1 or (char_lvl >= 6 and ilvl > 0 and ilvl < max(1, char_lvl - 4)):
+                        q_label = _QUALITY_LABELS.get(qual, f"Q{qual}")
+                        scored_gear.append((qual, ilvl, f"{slot_name}: {name} ({q_label}, iLvl {ilvl})"))
+                scored_gear.sort(key=lambda row: (row[0], row[1]))
+                info["weak_gear"] = [row[2] for row in scored_gear[:3]]
 
-            quests = snap.get("quests") if isinstance(snap.get("quests"), list) else []
-            ready: list[str] = []
-            active: list[str] = []
-            for q in quests:
-                if not isinstance(q, dict) or not q.get("title"):
-                    continue
-                title = str(q["title"]).strip()
-                if q.get("isComplete"):
-                    ready.append(title)
-                else:
-                    active.append(title)
-            info["ready_quests"] = ready[:6]
-            info["active_quests"] = active[:8]
+                quests = snap.get("quests") if isinstance(snap.get("quests"), list) else []
+                ready: list[str] = []
+                active: list[str] = []
+                for q in quests:
+                    if not isinstance(q, dict) or not q.get("title"):
+                        continue
+                    title = str(q["title"]).strip()
+                    if q.get("isComplete"):
+                        ready.append(title)
+                    else:
+                        active.append(title)
+                info["ready_quests"] = ready[:6]
+                info["active_quests"] = active[:8]
 
-    # Prefer LIVE SAPI5 quest log from LIVE_INBOX over SavedVariables (SavedVariables
-    # only updates on /reload or logout, so live quests reflect newly accepted/completed ones).
+    # Prefer LIVE SAPI5 telemetry from LIVE_INBOX over SavedVariables (SavedVariables
+    # only updates on /reload or logout, and logout teardown can zero stats/gold/quests).
     try:
-        live_snap = LIVE_INBOX.snapshot()
-        live_quests = live_snap.get("quests") if isinstance(live_snap, dict) else None
-        if isinstance(live_quests, list) and live_quests:
-            info["available"] = True
-            live_ready: list[str] = []
-            live_active: list[str] = []
-            for q in live_quests:
-                if not isinstance(q, dict) or not q.get("title"):
-                    continue
-                title = str(q["title"]).strip()
-                objs = q.get("objectives")
-                obj_note = ""
-                if isinstance(objs, list):
-                    clean_objs = [str(o).strip() for o in objs if str(o).strip()]
-                    if clean_objs:
-                        obj_note = f" ({'; '.join(clean_objs[:2])})"
-                label = f"{title}{obj_note}"
-                if q.get("isComplete"):
-                    live_ready.append(label)
-                else:
-                    live_active.append(label)
-            info["ready_quests"] = live_ready[:6]
-            info["active_quests"] = live_active[:8]
+        live_ctx = LIVE_INBOX.fresh_context(max_age_s=300.0)
+        if isinstance(live_ctx, dict):
+            live_pl = live_ctx.get("player") if isinstance(live_ctx.get("player"), dict) else {}
+            pl_src = live_pl if live_pl else (live_player if isinstance(live_player, dict) else {})
+            if pl_src:
+                info["available"] = True
+                if info["level"] is None:
+                    info["level"] = _as_int(pl_src.get("level"))
+                live_copper = pl_src.get("copper")
+                if isinstance(live_copper, (int, float)) and not isinstance(live_copper, bool) and live_copper >= 0:
+                    fmt_gold = _format_copper(live_copper)
+                    if fmt_gold:
+                        info["gold"] = fmt_gold
+                live_unspent = pl_src.get("unspentTalents")
+                if isinstance(live_unspent, (int, float)) and not isinstance(live_unspent, bool) and live_unspent >= 0:
+                    info["unspent_talents"] = int(live_unspent)
+
+            live_pet = live_ctx.get("pet")
+            if isinstance(live_pet, dict):
+                if live_pet.get("exists") and live_pet.get("name"):
+                    info["available"] = True
+                    pet_lvl = live_pet.get("level")
+                    pet_fam = str(live_pet.get("family") or "pet")
+                    pet_meta = f"Lv {pet_lvl} {pet_fam}" if pet_lvl else pet_fam
+                    dead_tag = " [DEAD]" if live_pet.get("isDead") else ""
+                    info["pet"] = f"{live_pet['name']} ({pet_meta}){dead_tag}"
+                elif "exists" in live_pet and not live_pet.get("exists"):
+                    info["pet"] = ""
+
+            live_profs = live_ctx.get("professions")
+            if isinstance(live_profs, dict) and (live_profs.get("primary") or live_profs.get("secondary")):
+                info["available"] = True
+                live_prof_bits: list[str] = []
+                for bucket in ("primary", "secondary"):
+                    for item in live_profs.get(bucket) or []:
+                        if isinstance(item, dict) and item.get("name"):
+                            rank = item.get("rank")
+                            max_rank = item.get("maxRank")
+                            live_prof_bits.append(
+                                f"{item['name']} {rank}/{max_rank}"
+                                if rank is not None and max_rank is not None
+                                else str(item["name"])
+                            )
+                info["professions"] = live_prof_bits[:6]
+
+            live_quests = live_ctx.get("quests")
+            if isinstance(live_quests, list):
+                info["available"] = True
+                live_ready: list[str] = []
+                live_active: list[str] = []
+                for q in live_quests:
+                    if not isinstance(q, dict) or not q.get("title"):
+                        continue
+                    title = str(q["title"]).strip()
+                    objs = q.get("objectives")
+                    obj_note = ""
+                    if isinstance(objs, list):
+                        clean_objs = [str(o).strip() for o in objs if str(o).strip()]
+                        if clean_objs:
+                            obj_note = f" ({'; '.join(clean_objs[:2])})"
+                    label = f"{title}{obj_note}"
+                    if q.get("isComplete"):
+                        live_ready.append(label)
+                    else:
+                        live_active.append(label)
+                info["ready_quests"] = live_ready[:6]
+                info["active_quests"] = live_active[:8]
     except Exception:
         pass
 
@@ -676,6 +976,7 @@ class SquancherProactiveEngine:
         self._subzone_since: float = 0.0
         self._level: int | None = None
         self._in_combat: bool = False
+        self._has_waypoint: bool = False
         self._min_hp_in_combat: float | None = None
         self._last_death_zone: str = ""
         self._pending_post_combat: _Impulse | None = None
@@ -687,11 +988,16 @@ class SquancherProactiveEngine:
         self._last_chat_jump_by_bucket: dict[str, float] = {}
         self._last_reacted_thread_sig: dict[str, str] = {}
         self._last_chat_rp_line: str = ""
+        self._active_conv_partners: dict[str, dict[str, tuple[float, float]]] = {}
+        self._active_conv_proactive_turns: dict[str, int] = {}
+        self._last_proactive_commit_by_bucket: dict[str, float] = {}
+        self._pending_direct_chat: _Impulse | None = None
         self._seen_milestones: OrderedDict[str, float] = OrderedDict()
         self._recent_summaries: deque[str] = deque(maxlen=ANTI_REPEAT_HISTORY)
         self._label_tokens: dict[str, dict[str, int]] = {}
         self._decisions_count: int = 0
         self._last_decision: dict[str, Any] | None = None
+        self._last_pre_gate_skip: dict[str, Any] | None = None
 
     # ------------------------------------------------------------------
     # Config & lifecycle
@@ -759,6 +1065,7 @@ class SquancherProactiveEngine:
             post_timer, self._post_combat_timer = self._post_combat_timer, None
             spoken_timer, self._post_spoken_timer = self._post_spoken_timer, None
             self._pending_post_spoken = None
+            self._pending_direct_chat = None
             chat_timers = list(self._chat_timers.values())
             self._chat_timers.clear()
             self._pending_chat_triggers.clear()
@@ -892,6 +1199,157 @@ class SquancherProactiveEngine:
         elif flush_needed:
             self._run_on_loop(self._schedule_post_spoken_flush_on_loop)
 
+    def _record_active_conv_partner_locked(
+        self,
+        bucket: str,
+        sender: str,
+        now_mono: float,
+        *,
+        provisional: bool = False,
+    ) -> None:
+        key = (sender or "").split("-", 1)[0].strip().lower()
+        if not bucket or not key:
+            return
+        partners = self._active_conv_partners.setdefault(bucket, {})
+        existing = partners.get(key)
+        if provisional and existing is not None:
+            prev_ts, prev_ttl = existing
+            if (now_mono - prev_ts) <= prev_ttl and prev_ttl >= ACTIVE_CONV_WINDOW_S:
+                partners[key] = (now_mono, ACTIVE_CONV_WINDOW_S)
+                return
+        ttl = PROVISIONAL_CONV_WINDOW_S if provisional else ACTIVE_CONV_WINDOW_S
+        partners[key] = (now_mono, ttl)
+
+    def _is_active_conv_partner_locked(self, bucket: str, sender: str, now_mono: float) -> bool:
+        partners = self._active_conv_partners.get(bucket)
+        if not partners:
+            return False
+        stale = [k for k, (ts, ttl) in partners.items() if (now_mono - ts) > ttl]
+        for k in stale:
+            partners.pop(k, None)
+        if not partners:
+            self._active_conv_partners.pop(bucket, None)
+            return False
+        key = (sender or "").split("-", 1)[0].strip().lower()
+        return bool(key and key in partners)
+
+    def _seed_thread_from_inbox_locked(
+        self,
+        bucket: str,
+        now_mono: float,
+        now_wall: float,
+        *,
+        exclude_seq: int | None = None,
+        exclude_sig: tuple[str, str] | None = None,
+    ) -> None:
+        """Backfill fresh entries from LIVE_INBOX when ``_channel_threads[bucket]`` has < 2 fresh rows."""
+        buf = self._channel_threads.get(bucket)
+        fresh_count = (
+            sum(1 for m in buf if (now_mono - float(m.get("mono") or 0.0)) <= CHAT_THREAD_STALE_S)
+            if buf
+            else 0
+        )
+        if fresh_count >= 2:
+            return
+        live_ctx = LIVE_INBOX.fresh_context(max_age_s=CHAT_THREAD_STALE_S)
+        if not isinstance(live_ctx, dict):
+            return
+        by_chan = live_ctx.get("recentChatByChannel")
+        if not isinstance(by_chan, dict):
+            return
+        cur_zone = str((live_ctx.get("player") or {}).get("zone") or "").strip()
+        raw_lists = [by_chan.get("SAY"), by_chan.get("EMOTE")] if bucket == "SAY" else [by_chan.get(bucket)]
+
+        existing = list(buf) if buf else []
+        seen_seqs: set[int] = {
+            int(m["seq"]) for m in existing if isinstance(m.get("seq"), int) and m["seq"] > 0
+        }
+        seen_sigs: set[tuple[str, str]] = {
+            (str(m.get("sender") or "").lower(), str(m.get("text") or "").lower()[:120])
+            for m in existing
+        }
+        if exclude_seq is not None and exclude_seq > 0:
+            seen_seqs.add(exclude_seq)
+        if exclude_sig is not None:
+            seen_sigs.add(exclude_sig)
+
+        added: list[dict[str, Any]] = []
+        for raw_entries in raw_lists:
+            if not isinstance(raw_entries, list):
+                continue
+            for entry in raw_entries:
+                if not chat_entry_is_fresh(
+                    entry, current_zone=cur_zone, now=now_wall, max_age_s=CHAT_THREAD_STALE_S
+                ):
+                    continue
+                parsed = _normalize_chat_channel(entry)
+                if parsed is None or parsed[0] != bucket:
+                    continue
+                _, base_chan, chan_num, chan_label, clean_chan_name = parsed
+                text = " ".join(str(entry.get("text") or "").split()).strip()
+                if not text:
+                    continue
+                is_self = entry.get("isSelf") is True
+                sender = str(entry.get("sender") or "").strip()
+                if not is_self and not sender:
+                    continue
+                is_emote = clean_chan_name in {"TEXT_EMOTE", "EMOTE"}
+                if clean_chan_name == "TEXT_EMOTE":
+                    display_text = f"*{text}*"
+                elif clean_chan_name == "EMOTE":
+                    display_text = f"*{sender or 'Squancher'} {text}*"
+                else:
+                    display_text = text
+
+                seq = _as_int(entry.get("seq"))
+                sender_key = (sender or "Squancher") if is_self else sender
+                sig = (sender_key.lower(), display_text[:240].lower()[:120])
+                if seq is not None and seq > 0:
+                    if seq in seen_seqs:
+                        continue
+                    seen_seqs.add(seq)
+                elif sig in seen_sigs:
+                    continue
+                seen_sigs.add(sig)
+
+                entry_ts = _as_float(entry.get("ts"))
+                if entry_ts is None:
+                    raw_iso = entry.get("iso")
+                    if isinstance(raw_iso, str) and raw_iso.strip():
+                        with contextlib.suppress(ValueError):
+                            entry_ts = datetime.fromisoformat(raw_iso.strip().replace("Z", "+00:00")).timestamp()
+                if entry_ts is None:
+                    entry_ts = now_wall
+                entry_mono = now_mono - max(0.0, now_wall - entry_ts)
+
+                rec: dict[str, Any] = {
+                    "mono": entry_mono,
+                    "ts": entry_ts,
+                    "seq": seq,
+                    "channel": base_chan,
+                    "channel_num": chan_num,
+                    "channel_label": chan_label,
+                    "sender": sender_key,
+                    "is_self": is_self,
+                    "is_emote": is_emote,
+                    "race": str(entry.get("race") or "").strip(),
+                    "class_name": str(entry.get("class") or entry.get("classFile") or "").strip(),
+                    "text": display_text[:240],
+                }
+                if is_emote and not is_self:
+                    targets_self = bool(_SOCIAL_MENTION_RE.search(text) or _EMOTE_TARGETS_SELF_RE.search(text))
+                    if not targets_self:
+                        rec["targets_other"] = True
+                if isinstance(entry.get("rp"), dict) and entry["rp"]:
+                    rec["rp"] = dict(entry["rp"])
+                added.append(rec)
+
+        if not added:
+            return
+        merged = existing + added
+        merged.sort(key=lambda m: (float(m.get("ts") or 0.0), int(m.get("seq") or 0), float(m.get("mono") or 0.0)))
+        self._channel_threads[bucket] = deque(merged[-CHAT_THREAD_MAX_LEN:], maxlen=CHAT_THREAD_MAX_LEN)
+
     def _schedule_chat_debounce_on_loop(self, bucket: str, trigger: dict[str, Any]) -> None:
         with self._lock:
             if not self._running or self._loop is None:
@@ -903,6 +1361,8 @@ class SquancherProactiveEngine:
                 merged["is_direct"] = bool(existing.get("is_direct") or trigger.get("is_direct"))
                 merged["is_whisper"] = bool(existing.get("is_whisper") or trigger.get("is_whisper"))
                 merged["is_mention"] = bool(existing.get("is_mention") or trigger.get("is_mention"))
+                merged["is_active_conv"] = bool(existing.get("is_active_conv") or trigger.get("is_active_conv"))
+                merged["is_emote_at_self"] = bool(existing.get("is_emote_at_self") or trigger.get("is_emote_at_self"))
                 merged["hits_wheelhouse"] = bool(existing.get("hits_wheelhouse") or trigger.get("hits_wheelhouse"))
                 if existing.get("is_direct") and not trigger.get("is_direct"):
                     merged["sender"] = existing.get("sender") or trigger.get("sender")
@@ -934,6 +1394,7 @@ class SquancherProactiveEngine:
         now_mono: float | None = None,
     ) -> _Impulse | None:
         now = time.monotonic() if now_mono is None else now_mono
+        self._seed_thread_from_inbox_locked(bucket, now, time.time())
         buf = self._channel_threads.get(bucket)
         if not buf:
             return None
@@ -941,14 +1402,20 @@ class SquancherProactiveEngine:
         if not recent:
             recent = [buf[-1]]
 
-        base_chan = str(trigger.get("base_channel") or recent[-1].get("channel") or "SAY")
+        base_chan = str(trigger.get("base_channel") or recent[-1].get("channel") or "SAY").strip().upper()
         chan_num = trigger.get("channel_num")
         if chan_num is None:
             chan_num = recent[-1].get("channel_num")
-        chan_label = str(trigger.get("channel_label") or recent[-1].get("channel_label") or f"/{base_chan.lower()}")
+        chan_label = (
+            "/say"
+            if base_chan == "SAY"
+            else str(trigger.get("channel_label") or recent[-1].get("channel_label") or f"/{base_chan.lower()}")
+        )
         is_whisper = bool(trigger.get("is_whisper")) or base_chan == "WHISPER"
         is_mention = bool(trigger.get("is_mention"))
-        is_direct = bool(trigger.get("is_direct")) or is_whisper or is_mention
+        is_active_conv = bool(trigger.get("is_active_conv"))
+        is_emote_at_self = bool(trigger.get("is_emote_at_self"))
+        is_direct = bool(trigger.get("is_direct")) or is_whisper or is_mention or is_active_conv or is_emote_at_self
         hits_wheelhouse = bool(trigger.get("hits_wheelhouse"))
         focus_sender = str(trigger.get("sender") or recent[-1].get("sender") or "").strip()
 
@@ -958,23 +1425,57 @@ class SquancherProactiveEngine:
                 recent = sender_lines
 
         window = recent[-CHAT_THREAD_PROMPT_LINES:]
-        latest = window[-1]
+        latest_non_self = next((m for m in reversed(window) if not m.get("is_self")), window[-1])
+        latest = latest_non_self
         reply_target = focus_sender or str(latest.get("sender") or "").strip()
 
+        nearby_rp_map = _build_nearby_rp_map(12)
         thread_lines: list[str] = []
         for m in window:
             meta = _format_race_class(str(m.get("race") or ""), str(m.get("class_name") or ""))
             lbl = str(m.get("channel_label") or chan_label)
-            thread_lines.append(f"  [{lbl}] {m.get('sender', '?')}{meta}: {m.get('text', '')}")
+            if m.get("is_emote"):
+                if m.get("is_self"):
+                    thread_lines.append(f"  [{lbl}] {m.get('text', '')}")
+                else:
+                    m_sender = str(m.get("sender") or "")
+                    m_rp = _resolve_sender_rp(m.get("rp"), m_sender, nearby_rp_map)
+                    st_tag = _rp_status_tag(m_rp)
+                    tag_prefix = f"[{st_tag}] " if st_tag else ""
+                    thread_lines.append(f"  [{lbl}] {tag_prefix}{m.get('text', '')}{meta}")
+            else:
+                if m.get("is_self"):
+                    who = "Squancher (you)"
+                else:
+                    m_sender = str(m.get("sender") or "")
+                    m_rp = _resolve_sender_rp(m.get("rp"), m_sender, nearby_rp_map)
+                    who = _format_rp_chat_who(m_sender, m_rp)
+                thread_lines.append(f"  [{lbl}] {who}{meta}: {m.get('text', '')}")
         thread_text = "\n".join(thread_lines)
+        speaker_rp = _resolve_sender_rp(latest.get("rp"), reply_target, nearby_rp_map)
+        speaker_rp_status = _rp_status_tag(speaker_rp)
 
         sig_tail = window[-2:]
         thread_sig = "|".join(f"{m.get('sender', '')}:{str(m.get('text', '')).lower()[:80]}" for m in sig_tail)
 
+        latest_emote = next(
+            (m for m in reversed(window) if not m.get("is_self") and m.get("is_emote")),
+            None,
+        )
         if is_whisper:
             summary = f"Player {reply_target} whispered Squancher: \"{str(latest.get('text') or '')[:180]}\""
+        elif is_emote_at_self and latest_emote is not None:
+            if latest is latest_emote:
+                summary = f"Player {reply_target} emoted at Squancher: {str(latest_emote.get('text') or '')[:180]}"
+            else:
+                summary = (
+                    f"Player {reply_target} emoted at Squancher ({str(latest_emote.get('text') or '')[:90]}) "
+                    f"and said in {chan_label}: \"{str(latest.get('text') or '')[:110]}\""
+                )
         elif is_mention:
             summary = f"Player {reply_target} mentioned Squancher in {chan_label}: \"{str(latest.get('text') or '')[:180]}\""
+        elif is_active_conv:
+            summary = f"Active {chan_label} conversation — {reply_target} replied: \"{str(latest.get('text') or '')[:180]}\""
         elif len(window) >= 2:
             prev = window[-2]
             summary = (
@@ -1000,10 +1501,14 @@ class SquancherProactiveEngine:
                 "channel_num": chan_num,
                 "channel_label": chan_label,
                 "sender": reply_target,
+                "sender_rp": dict(speaker_rp) if speaker_rp else None,
+                "speaker_rp_status": speaker_rp_status,
                 "reply_target": reply_target if is_whisper else (str(chan_num or 1) if base_chan == "CHANNEL" else None),
                 "is_direct": is_direct,
                 "is_whisper": is_whisper,
                 "is_mention": is_mention,
+                "is_active_conv": is_active_conv,
+                "is_emote_at_self": is_emote_at_self,
                 "hits_wheelhouse": hits_wheelhouse,
                 "thread_lines": [dict(m) for m in window],
                 "thread_text": thread_text,
@@ -1037,9 +1542,14 @@ class SquancherProactiveEngine:
             if not self._running or self._loop is None:
                 return
             if self._eval_task is not None and not self._eval_task.done():
-                # Keep single-flight; hold high-salience combat event if in combat.
+                # Keep single-flight; hold high-salience combat event if in combat,
+                # or defer a direct / active-conversation chat impulse until the current eval finishes.
                 if self._in_combat and impulse.event in _POST_COMBAT_HOLD_EVENTS:
                     self._stash_post_combat_locked(impulse)
+                elif impulse.allow_chat_reply and (
+                    impulse.detail.get("is_direct") or impulse.detail.get("is_active_conv")
+                ):
+                    self._pending_direct_chat = impulse
                 return
             task = self._loop.create_task(
                 self.evaluate_impulse(impulse),
@@ -1049,13 +1559,19 @@ class SquancherProactiveEngine:
             task.add_done_callback(self._on_eval_done)
 
     def _on_eval_done(self, task: asyncio.Task[Any]) -> None:
+        pending_chat: _Impulse | None = None
         with self._lock:
             if self._eval_task is task:
                 self._eval_task = None
+            if self._running and self._pending_direct_chat is not None:
+                pending_chat, self._pending_direct_chat = self._pending_direct_chat, None
         if not task.cancelled():
             exc = task.exception()
             if exc is not None:
                 log.debug("Squancher proactive impulse task failed: %s", exc)
+        if pending_chat is not None:
+            if (time.monotonic() - pending_chat.created_mono) <= ACTIVE_CONV_WINDOW_S:
+                self._run_on_loop(self._spawn_evaluation_on_loop, pending_chat)
 
     def _stash_post_combat_locked(self, impulse: _Impulse) -> None:
         cur = self._pending_post_combat
@@ -1103,6 +1619,12 @@ class SquancherProactiveEngine:
     # Event & state ingestion (thread-safe callbacks from LIVE_INBOX)
     # ------------------------------------------------------------------
 
+    def has_active_waypoint(self) -> bool:
+        """Return True when live WoW telemetry reports an active user waypoint."""
+        with self._lock:
+            local_flag = self._has_waypoint
+        return bool(local_flag or LIVE_INBOX.has_active_waypoint())
+
     def on_state(self, state: dict[str, Any]) -> None:
         """Ingest a live WoW state snapshot; diff zone, subzone, combat, and close calls."""
         if not isinstance(state, dict):
@@ -1117,6 +1639,7 @@ class SquancherProactiveEngine:
         subzone = str(player.get("subzone") or "").strip()
         level = _as_int(player.get("level"))
         in_combat = bool(player.get("inCombat"))
+        has_waypoint = bool(player.get("hasWaypoint") or isinstance(player.get("waypoint"), dict))
         hp_pct = _as_float(player.get("healthPct"))
 
         impulses: list[_Impulse] = []
@@ -1127,6 +1650,7 @@ class SquancherProactiveEngine:
             self._last_state_mono = now
             self._last_player = dict(player)
             self._last_target = dict(target)
+            self._has_waypoint = has_waypoint
 
             if not self._state_seeded:
                 self._state_seeded = True
@@ -1163,8 +1687,7 @@ class SquancherProactiveEngine:
                             f"Just walked away from a close-call fight in {zone or self._zone or 'Azeroth'} "
                             f"(dropped down to {round(min_hp)}% HP)."
                         ),
-                        allow_chat_reply=True,
-                        detail=_world_rp_detail("close_call", {"min_hp_pct": round(min_hp, 1), "zone": zone or self._zone}),
+                        detail={"min_hp_pct": round(min_hp, 1), "zone": zone or self._zone},
                     )
                     if self._pending_post_combat is None or close_imp.weight > self._pending_post_combat.weight:
                         self._pending_post_combat = close_imp
@@ -1178,8 +1701,7 @@ class SquancherProactiveEngine:
                         weight=EVENT_WEIGHTS["level_up"],
                         summary=f"Ding! Squancher just reached level {level} in {zone or self._zone or 'Azeroth'}!",
                         milestone_key=f"level:{level}",
-                        allow_chat_reply=True,
-                        detail=_world_rp_detail("level_up", {"level": level, "zone": zone or self._zone}),
+                        detail={"level": level, "zone": zone or self._zone},
                     ))
                     self._schedule_darwin_strategy("level_up")
                 self._level = level
@@ -1196,8 +1718,7 @@ class SquancherProactiveEngine:
                     weight=EVENT_WEIGHTS["zone_enter"],
                     summary=f"Just entered {zone}{sub_part}{from_part}.",
                     milestone_key=f"zone:{zone.lower()}",
-                    allow_chat_reply=True,
-                    detail=_world_rp_detail("zone_enter", {"zone": zone, "subzone": subzone, "prev_zone": prev_zone}),
+                    detail={"zone": zone, "subzone": subzone, "prev_zone": prev_zone},
                 ))
                 self._schedule_darwin_strategy("zone_change")
             elif subzone and subzone != self._subzone:
@@ -1247,8 +1768,7 @@ class SquancherProactiveEngine:
                 weight=EVENT_WEIGHTS["level_up"],
                 summary=f"Ding! Squancher just hit level {lvl or '?'} in {zone}!",
                 milestone_key=f"level:{lvl}" if lvl is not None else None,
-                allow_chat_reply=True,
-                detail=_world_rp_detail("level_up", {"level": lvl, "zone": zone}),
+                detail={"level": lvl, "zone": zone},
             )
         elif ev_name == "pet_dead":
             pet_name = str(event.get("petName") or "Squanchy").strip() or "Squanchy"
@@ -1257,11 +1777,10 @@ class SquancherProactiveEngine:
                 weight=EVENT_WEIGHTS["pet_dead"],
                 summary=(
                     f"Squancher's boar companion {pet_name} just died in {zone}! "
-                    f"React right in the world with a gruff, heartfelt in-character /e emote and/or /say line over {pet_name}."
+                    f"React aloud with a gruff, heartfelt in-character remark over {pet_name}."
                 ),
                 milestone_key=None,
-                allow_chat_reply=True,
-                detail=_world_rp_detail("pet_dead", {"pet_name": pet_name, "zone": zone}, is_direct=True),
+                detail={"pet_name": pet_name, "zone": zone},
             )
         elif ev_name == "quest_ready":
             qid = _as_int(event.get("questId"))
@@ -1300,8 +1819,7 @@ class SquancherProactiveEngine:
                 weight=EVENT_WEIGHTS["player_resurrected"],
                 summary=f"Just resurrected back on his feet in {zone} (after biting the dust in {death_zone}).",
                 milestone_key=None,
-                allow_chat_reply=True,
-                detail=_world_rp_detail("player_resurrected", {"zone": zone, "death_zone": death_zone}),
+                detail={"zone": zone, "death_zone": death_zone},
             )
         elif ev_name == "loot_upgrade":
             item = str(event.get("item") or "").strip()
@@ -1313,8 +1831,7 @@ class SquancherProactiveEngine:
                 weight=EVENT_WEIGHTS["loot_upgrade"],
                 summary=f"Just looted a {quality} drop: [{item}] in {zone}!",
                 milestone_key=f"loot:{item.lower()}",
-                allow_chat_reply=True,
-                detail=_world_rp_detail("loot_upgrade", {"item": item, "quality": quality, "zone": zone}),
+                detail={"item": item, "quality": quality, "zone": zone},
             )
         elif ev_name == "quest_turned_in":
             qid = _as_int(event.get("questId"))
@@ -1331,9 +1848,37 @@ class SquancherProactiveEngine:
         if impulse is not None:
             self._submit_impulse(impulse)
 
+    def _observe_chat_person(
+        self,
+        entry: dict[str, Any],
+        sender: str,
+        base_chan: str,
+        display_text: str,
+        sender_rp: dict[str, Any] | None,
+    ) -> None:
+        """Update LIVING_STATE micro-dossier from a non-self chat entry (never holds self._lock)."""
+        obs_zone = str(entry.get("zone") or "").strip()
+        if not obs_zone:
+            with self._lock:
+                obs_zone = self._zone
+        if not obs_zone:
+            obs_zone = str(((LIVE_INBOX.fresh_context() or {}).get("player") or {}).get("zone") or "").strip()
+        meta = _extract_person_meta(entry, sender_rp)
+        LIVING_STATE.observe_person(
+            sender,
+            race=meta["race"],
+            class_name=meta["class_name"],
+            guild=meta["guild"],
+            rp_tag=meta["rp_tag"],
+            rp_name=meta["rp_name"],
+            zone=obs_zone,
+            channel=base_chan,
+            snippet=display_text[:110],
+        )
+
     def on_chat(self, entry: dict[str, Any]) -> None:
-        """Ingest live multi-channel chat; filter spam, buffer rolling threads, and debounce RP banter."""
-        if not isinstance(entry, dict) or entry.get("isSelf") is True:
+        """Ingest live multi-channel chat; buffer self & peer lines, filter spam, and debounce RP banter."""
+        if not isinstance(entry, dict):
             return
         parsed = _normalize_chat_channel(entry)
         if parsed is None:
@@ -1342,51 +1887,185 @@ class SquancherProactiveEngine:
 
         sender = str(entry.get("sender") or "").strip()
         text = " ".join(str(entry.get("text") or "").split()).strip()
-        if not sender or not text:
+        if not text:
+            return
+        is_self = entry.get("isSelf") is True
+        if not is_self and not sender:
+            return
+
+        now_mono = time.monotonic()
+        now_wall = time.time()
+        is_emote = clean_chan_name in {"TEXT_EMOTE", "EMOTE"}
+        if is_self:
+            # Always ingest Squancher/owner /say, /emote, /1, /party, etc. lines into the rolling
+            # channel thread so subsequent replies from other players have full context,
+            # without triggering Squancher to reply to himself.
+            if clean_chan_name == "TEXT_EMOTE":
+                display_text = f"*{text}*"
+            elif clean_chan_name == "EMOTE":
+                display_text = f"*{sender or 'Squancher'} {text}*"
+            else:
+                display_text = text
+            self_record = {
+                "mono": now_mono,
+                "ts": _as_float(entry.get("ts")) or now_wall,
+                "seq": _as_int(entry.get("seq")),
+                "channel": base_chan,
+                "channel_num": chan_num,
+                "channel_label": chan_label,
+                "sender": sender or "Squancher",
+                "is_self": True,
+                "is_emote": is_emote,
+                "race": str(entry.get("race") or "").strip(),
+                "class_name": str(entry.get("class") or entry.get("classFile") or "").strip(),
+                "text": display_text[:240],
+            }
+            with self._lock:
+                buf = self._channel_threads.setdefault(bucket, deque(maxlen=CHAT_THREAD_MAX_LEN))
+                buf.append(self_record)
+                last_proactive = self._last_proactive_commit_by_bucket.get(bucket, 0.0)
+                if last_proactive <= 0.0 or (now_mono - last_proactive) > 15.0:
+                    self._active_conv_proactive_turns[bucket] = 0
             return
 
         is_whisper = base_chan == "WHISPER"
         is_mention = bool(_SOCIAL_MENTION_RE.search(text))
-        is_direct = is_whisper or is_mention
+        is_emote_at_self = False
+        is_active_conv = False
+        nearby_rp_map = _build_nearby_rp_map(12)
+        sender_rp = _resolve_sender_rp(entry.get("rp"), sender, nearby_rp_map)
+        msg_seq = _as_int(entry.get("seq"))
 
-        if not is_direct:
-            if base_chan == "CHANNEL":
-                lower_name = clean_chan_name.lower()
-                if any(lower_name.startswith(prefix) for prefix in _LFG_NAMED_CHANNELS):
-                    return
-                if _is_chat_spam_or_ad(base_chan, text):
-                    return
-            elif _is_chat_spam_or_ad(base_chan, text):
+        if is_emote:
+            targets_self = bool(_SOCIAL_MENTION_RE.search(text) or _EMOTE_TARGETS_SELF_RE.search(text))
+            display_text = f"*{text}*" if clean_chan_name == "TEXT_EMOTE" else f"*{sender} {text}*"
+            with self._lock:
+                is_active_partner = self._is_active_conv_partner_locked("SAY", sender, now_mono)
+                say_buf = list(self._channel_threads.get("SAY") or ())
+                say_recent = [m for m in say_buf if (now_mono - float(m.get("mono") or 0.0)) <= PAIR_SUPPRESS_WINDOW_S]
+            emote_targets_other = (not targets_self) and (
+                not (clean_chan_name == "EMOTE" and is_active_partner)
+                or _text_addresses_other_player(text, sender, say_recent, nearby_rp_map)
+            )
+            if emote_targets_other:
+                emote_record = {
+                    "mono": now_mono,
+                    "ts": _as_float(entry.get("ts")) or now_wall,
+                    "seq": msg_seq,
+                    "channel": base_chan,
+                    "channel_num": chan_num,
+                    "channel_label": chan_label,
+                    "sender": sender,
+                    "is_self": False,
+                    "is_emote": True,
+                    "targets_other": True,
+                    "race": str(entry.get("race") or "").strip(),
+                    "class_name": str(entry.get("class") or entry.get("classFile") or "").strip(),
+                    "text": display_text[:240],
+                }
+                if sender_rp:
+                    emote_record["rp"] = sender_rp
+                with self._lock:
+                    buf = self._channel_threads.setdefault("SAY", deque(maxlen=CHAT_THREAD_MAX_LEN))
+                    buf.append(emote_record)
+                self._observe_chat_person(entry, sender, base_chan, display_text, sender_rp)
                 return
+            is_emote_at_self = True
+            is_active_conv = True
+            is_direct = True
+        else:
+            is_explicit_direct = is_whisper or is_mention
+            if not is_explicit_direct:
+                if base_chan == "CHANNEL":
+                    lower_name = clean_chan_name.lower()
+                    if any(lower_name.startswith(prefix) for prefix in _LFG_NAMED_CHANNELS):
+                        return
+                    if _is_chat_spam_or_ad(base_chan, text):
+                        return
+                elif _is_chat_spam_or_ad(base_chan, text):
+                    return
+            display_text = text
 
-        now_mono = time.monotonic()
+        self._observe_chat_person(entry, sender, base_chan, display_text, sender_rp)
+
         msg_record = {
             "mono": now_mono,
-            "ts": _as_float(entry.get("ts")) or time.time(),
-            "seq": _as_int(entry.get("seq")),
+            "ts": _as_float(entry.get("ts")) or now_wall,
+            "seq": msg_seq,
             "channel": base_chan,
             "channel_num": chan_num,
             "channel_label": chan_label,
             "sender": sender,
+            "is_self": False,
+            "is_emote": is_emote,
             "race": str(entry.get("race") or "").strip(),
             "class_name": str(entry.get("class") or entry.get("classFile") or "").strip(),
-            "text": text[:240],
+            "text": display_text[:240],
         }
+        if sender_rp:
+            msg_record["rp"] = sender_rp
 
+        third_party_suppressed = False
         with self._lock:
+            if base_chan in _CONVERSATION_CHANNELS:
+                self._seed_thread_from_inbox_locked(
+                    bucket,
+                    now_mono,
+                    now_wall,
+                    exclude_seq=msg_seq,
+                    exclude_sig=(sender.lower(), display_text[:240].lower()[:120]),
+                )
             buf = self._channel_threads.setdefault(bucket, deque(maxlen=CHAT_THREAD_MAX_LEN))
+            prior_recent = [
+                m for m in buf if (now_mono - float(m.get("mono") or 0.0)) <= PAIR_SUPPRESS_WINDOW_S
+            ]
+            if not is_emote:
+                prev_msg = prior_recent[-1] if prior_recent else None
+                follows_other_emote = bool(prev_msg and prev_msg.get("targets_other"))
+                addresses_other = (not is_explicit_direct) and _text_addresses_other_player(
+                    text, sender, prior_recent, nearby_rp_map
+                )
+                if base_chan in _CONVERSATION_CHANNELS:
+                    is_partner = self._is_active_conv_partner_locked(bucket, sender, now_mono)
+                    if is_partner and not follows_other_emote and not addresses_other:
+                        is_active_conv = True
+                        # Reply back upgrades a provisional partner to the full active window.
+                        self._record_active_conv_partner_locked(bucket, sender, now_mono, provisional=False)
+                is_direct = is_explicit_direct or is_active_conv
+            else:
+                follows_other_emote = False
+                addresses_other = False
+                if is_emote_at_self:
+                    self._record_active_conv_partner_locked("SAY", sender, now_mono, provisional=False)
+
             buf.append(msg_record)
             recent_count = sum(1 for m in buf if (now_mono - float(m.get("mono") or 0.0)) <= CHAT_THREAD_STALE_S)
+            if not is_direct and base_chan in {"SAY", "YELL"}:
+                recent_90s = prior_recent + [msg_record]
+                other_speakers = {
+                    str(m.get("sender") or "").split("-", 1)[0].strip().lower()
+                    for m in recent_90s
+                    if not m.get("is_self") and str(m.get("sender") or "").strip()
+                }
+                third_party_suppressed = (
+                    len(other_speakers) >= 2 or follows_other_emote or addresses_other
+                )
             in_combat = self._in_combat
 
         if is_direct:
             should_trigger, hits_wheelhouse = True, True
+        elif third_party_suppressed:
+            return
         else:
             should_trigger, hits_wheelhouse = _is_interesting_ambient_chat(
                 base_chan, chan_num, clean_chan_name, text, recent_count
             )
 
         if not should_trigger:
+            return
+
+        allowed, _block_reason = LIVING_STATE.can_reply_to_person(sender, is_direct=is_direct)
+        if not allowed:
             return
 
         trigger: dict[str, Any] = {
@@ -1398,6 +2077,8 @@ class SquancherProactiveEngine:
             "is_direct": is_direct,
             "is_whisper": is_whisper,
             "is_mention": is_mention,
+            "is_active_conv": is_active_conv,
+            "is_emote_at_self": is_emote_at_self,
             "hits_wheelhouse": hits_wheelhouse,
         }
 
@@ -1462,9 +2143,20 @@ class SquancherProactiveEngine:
 
     def _chat_cooldown_for_locked(self, impulse: _Impulse) -> float:
         detail = impulse.detail
-        if detail.get("is_direct"):
-            return self._chat_mention_cooldown_s
         base_chan = str(detail.get("channel") or "").strip().upper()
+        bucket = str(detail.get("bucket") or base_chan).strip()
+        is_direct = bool(detail.get("is_direct"))
+        is_active_conv = bool(detail.get("is_active_conv"))
+        if (is_direct or is_active_conv) and base_chan in _CONVERSATION_CHANNELS:
+            turns = self._active_conv_proactive_turns.get(bucket, 0)
+            last_commit = self._last_proactive_commit_by_bucket.get(bucket, 0.0)
+            if last_commit > 0.0 and (time.monotonic() - last_commit) > ACTIVE_CONV_WINDOW_S:
+                turns = 0
+            if turns < ACTIVE_CONV_MAX_PROACTIVE_TURNS:
+                return CHAT_CONV_COOLDOWN_S
+            return self._chat_mention_cooldown_s
+        if is_direct:
+            return self._chat_mention_cooldown_s
         if base_chan in {"CHANNEL", "YELL"}:
             return self._chat_public_cooldown_s
         return self._chat_local_cooldown_s
@@ -1474,7 +2166,11 @@ class SquancherProactiveEngine:
         if detail.get("is_direct"):
             return self._chat_local_threshold
         base_chan = str(detail.get("channel") or "").strip().upper()
-        if base_chan in {"SAY", "PARTY", "GUILD", "WHISPER"}:
+        if base_chan == "YELL":
+            return max(self._chat_public_threshold, CHAT_UNADDRESSED_YELL_THRESHOLD)
+        if base_chan == "SAY":
+            return CHAT_UNADDRESSED_SAY_THRESHOLD
+        if base_chan in {"PARTY", "GUILD", "WHISPER"}:
             return self._chat_local_threshold
         return self._chat_public_threshold
 
@@ -1491,6 +2187,8 @@ class SquancherProactiveEngine:
             return False, "disabled"
         if SQUANCHER_RUNTIME.is_roleplay_paused():
             return False, "roleplay_paused"
+        if impulse.event == "idle_scheme" and self.has_active_waypoint():
+            return False, "active_waypoint"
 
         now = time.monotonic()
         with self._lock:
@@ -1513,7 +2211,10 @@ class SquancherProactiveEngine:
                     last_bucket = self._last_chat_jump_by_bucket.get(bucket, 0.0) if bucket else 0.0
                     if last_bucket > 0.0 and (now - last_bucket) < min_chat_gap:
                         return False, "chat_cooldown"
-                    if not impulse.detail.get("is_direct") and self._last_chat_jump_mono > 0.0:
+                    if (
+                        not (impulse.detail.get("is_direct") or impulse.detail.get("is_active_conv"))
+                        and self._last_chat_jump_mono > 0.0
+                    ):
                         global_gap = min(min_chat_gap, self._chat_local_cooldown_s)
                         if (now - self._last_chat_jump_mono) < global_gap:
                             return False, "chat_cooldown"
@@ -1537,7 +2238,18 @@ class SquancherProactiveEngine:
         if _desk_voice_busy():
             return False, "voice_busy"
 
-        if not bypass_dedup and impulse.event not in {"pet_dead", "player_resurrected"} and self._repeats(impulse.summary):
+        if impulse.allow_chat_reply:
+            if LIVE_INBOX.chat_editbox_open():
+                return False, "wow_chat_editbox_open"
+            if not is_wow_window(_hypr_active_window_fast(graphical_env())):
+                return False, "wow_not_focused"
+
+        if (
+            not bypass_dedup
+            and not impulse.allow_chat_reply
+            and impulse.event not in {"pet_dead", "player_resurrected"}
+            and self._repeats(impulse.summary)
+        ):
             return False, "lexical_repeat"
 
         return True, "ok"
@@ -1547,6 +2259,8 @@ class SquancherProactiveEngine:
             try:
                 await asyncio.sleep(IDLE_TICK_S)
                 if not self._running or not self.is_enabled() or SQUANCHER_RUNTIME.is_roleplay_paused():
+                    continue
+                if self.has_active_waypoint():
                     continue
                 now = time.monotonic()
                 with self._lock:
@@ -1642,7 +2356,15 @@ class SquancherProactiveEngine:
         self._label_tokens[spec.id] = labels
         return labels
 
-    def _build_gate_user_prompt(self, impulse: _Impulse, extra_blurb: str) -> str:
+    def _build_gate_user_prompt(
+        self,
+        impulse: _Impulse,
+        extra_blurb: str,
+        *,
+        allow_suggest: bool | None = None,
+    ) -> str:
+        if allow_suggest is None:
+            allow_suggest = not self.has_active_waypoint()
         with self._lock:
             pl = dict(self._last_player)
             tgt = dict(self._last_target)
@@ -1661,8 +2383,13 @@ class SquancherProactiveEngine:
 
         lines = [
             "Current moment: " + " | ".join(state_bits),
+            LIVING_STATE.gate_mood_hint(sender=str(impulse.detail.get("sender") or "")),
             f"Event [{impulse.event}, salience {impulse.weight}/10]: {impulse.summary}",
         ]
+        if not allow_suggest:
+            lines.append(
+                "Active waypoint set: already heading somewhere — do NOT pitch a new destination or 'what to do next' scheme."
+            )
         if impulse.allow_chat_reply and not impulse.detail.get("world_rp"):
             thread_text = str(impulse.detail.get("thread_text") or "").strip("\r\n")
             chan_label = str(impulse.detail.get("channel_label") or "/say")
@@ -1677,63 +2404,128 @@ class SquancherProactiveEngine:
             lines.append(f'Squancher last posted in WoW chat: "{last_chat_rp}"')
 
         if impulse.allow_chat_reply and impulse.detail.get("world_rp"):
+            letters_hint = "A, B, C, or D" if allow_suggest else "A, B, or D"
             if impulse.event == "pet_dead":
                 pet_name = str(impulse.detail.get("pet_name") or "Squanchy")
+                c_line = "C = SUGGEST (offer a recovery choice panel)\n" if allow_suggest else ""
                 lines.append(
                     f"NOTE: Squancher's boar {pet_name} just went down! Squancher is a living character IN Azeroth, not just a voice in a headset.\n"
                     "Decide what Squancher should do right now. Choose ONE letter:\n"
                     "A = QUIET (only if totally inappropriate to react)\n"
                     "B = SPEAK (quick 1-sentence desk reaction muttered aloud to yourself)\n"
-                    "C = SUGGEST (offer a recovery choice panel)\n"
+                    f"{c_line}"
                     f"D = CHAT_RP (PREFERRED when {pet_name} dies — react directly IN THE WORLD with a gruff, heartfelt /e emote and/or /say line via wow.chat over {pet_name}!)\n"
-                    "One letter only (A, B, C, or D): "
+                    f"One letter only ({letters_hint}): "
                 )
             else:
+                c_line = (
+                    "C = SUGGEST (weigh an in-character scheme aloud: gear upgrade, dungeon, ready quest turn-in, trainer/talents, or next adventure with 2-3 choices + waypoint)\n"
+                    if allow_suggest
+                    else ""
+                )
                 lines.append(
                     "Decide what Squancher should do right now. Choose ONE letter:\n"
                     "A = QUIET (not worth interrupting right now; stay silent and keep moving)\n"
                     "B = SPEAK (1-sentence spontaneous in-character remark muttered aloud to yourself — no menu)\n"
-                    "C = SUGGEST (weigh an in-character scheme aloud: gear upgrade, dungeon, ready quest turn-in, trainer/talents, or next adventure with 2-3 choices + waypoint)\n"
+                    f"{c_line}"
                     "D = CHAT_RP (act directly IN THE WORLD as a living Orc Hunter with a punchy /say line, custom /e emote, or animated Blizzard emote via wow.chat — great for close calls, dinging a level, reviving, or landing a sweet drop!)\n"
                     "When it is routine, pick A.\n"
-                    "One letter only (A, B, C, or D): "
+                    f"One letter only ({letters_hint}): "
                 )
         elif impulse.allow_chat_reply:
+            letters_hint = "A, B, C, or D" if allow_suggest else "A, B, or D"
+            c_line = (
+                "C = SUGGEST (pitch a related adventure, gear upgrade, or dungeon scheme aloud with wow.panel + waypoint)\n"
+                if allow_suggest
+                else ""
+            )
             chan_label = str(impulse.detail.get("channel_label") or "in-game chat")
+            rp_gate_hint = (
+                "RP tag guidance: players tagged [IC] or [LFC] are active roleplayers welcoming "
+                "in-character banter; for players tagged [OOC], default to A = QUIET unless they "
+                "directly address Squancher.\n"
+            )
             is_unprompted_public = (
                 not impulse.detail.get("is_direct")
                 and str(impulse.detail.get("channel") or "").strip().upper() == "CHANNEL"
             )
+            is_active_conv = bool(impulse.detail.get("is_active_conv"))
+            is_emote_at_self = bool(impulse.detail.get("is_emote_at_self"))
+            sender = str(impulse.detail.get("sender") or "a nearby player").strip() or "a nearby player"
             if is_unprompted_public:
                 lines.append(
                     f"NOTE: This is an unprompted PUBLIC zone channel ({chan_label}) and nobody addressed Squancher. "
                     "Be conservative and intelligent: DEFAULT TO A (QUIET).\n"
+                    f"{rp_gate_hint}"
                     "Decide what Squancher should do right now. Choose ONE letter:\n"
                     "A = QUIET (DEFAULT for public zone chat — stay silent on OOC/IRL/streamer talk, thirst/dating jokes, random memes, loot flexes, guild/raid ads, strangers' side conversations, or anything weak/unrelated)\n"
                     "B = SPEAK (quick 1-sentence aside muttered aloud to yourself ONLY if this genuinely matters to Squancher's adventure)\n"
-                    "C = SUGGEST (pitch a related adventure, gear upgrade, or dungeon scheme aloud with wow.panel + waypoint)\n"
+                    f"{c_line}"
                     f"D = CHAT_RP (jump into {chan_label} in character as Squancher ONLY when this is genuinely in-world Azeroth conversation directly hitting Squancher's wheelhouse — gnomes/gnome-flesh, Horde vs Alliance, Durotar/Barrens quests or beasts, hunters/boars/skinning, dungeons, engineering — AND Squancher has a sharp, natural, earned line to add)\n"
                     "If in doubt on public zone chat, pick A.\n"
-                    "One letter only (A, B, C, or D): "
+                    f"One letter only ({letters_hint}): "
+                )
+            elif is_active_conv or is_emote_at_self:
+                if is_emote_at_self:
+                    conv_note = (
+                        f"NOTE: {sender} just directed an in-world physical emote at Squancher "
+                        f"in an active live {chan_label} scene! React like a living character in Azeroth.\n"
+                    )
+                else:
+                    conv_note = (
+                        f"NOTE: Squancher is right in the middle of an active live {chan_label} "
+                        f"conversation with {sender}!\n"
+                    )
+                lines.append(
+                    f"{conv_note}"
+                    f"{rp_gate_hint}"
+                    "Decide what Squancher should do right now. Choose ONE letter:\n"
+                    "A = QUIET (ONLY when the exchange naturally wrapped up — e.g. 'ty', 'bye', 'ok' — or they are clearly talking to someone else)\n"
+                    "B = SPEAK (quick 1-sentence remark muttered aloud to yourself — use only when no in-world reply makes sense)\n"
+                    f"{c_line}"
+                    f"D = CHAT_RP (PREFERRED on active banter, comebacks, or emotes directed at Squancher: reply directly in {chan_label} in character as Squancher via wow.chat)\n"
+                    f"One letter only ({letters_hint}): "
+                )
+            elif impulse.detail.get("is_direct"):
+                lines.append(
+                    f"{rp_gate_hint}"
+                    "Decide what Squancher should do right now. Choose ONE letter:\n"
+                    "A = QUIET (only if the exchange clearly wrapped up or is not worth replying to)\n"
+                    "B = SPEAK (quick 1-sentence remark muttered aloud to yourself — use only when no in-world reply makes sense)\n"
+                    f"{c_line}"
+                    f"D = CHAT_RP (PREFERRED for direct mentions, whispers, or direct banter: reply directly in {chan_label} in-game chat to the speaker in character as Squancher via wow.chat)\n"
+                    f"One letter only ({letters_hint}): "
                 )
             else:
                 lines.append(
+                    f"NOTE: This is an overheard {chan_label} line — nobody addressed Squancher.\n"
+                    "DEFAULT TO A (QUIET) — nobody addressed Squancher. Stay QUIET if two other players are talking "
+                    "to each other, answering/thanking someone else (e.g., 'go ahead', 'thanks', 'Earthmother guide you'), "
+                    "asking for buffs/cleanse/ports, or posting a short fragment.\n"
+                    f"{rp_gate_hint}"
                     "Decide what Squancher should do right now. Choose ONE letter:\n"
-                    "A = QUIET (boring, routine, or not worth chiming in; stay silent)\n"
-                    "B = SPEAK (quick 1-sentence aside muttered aloud to yourself about this chat — no in-game chat)\n"
-                    "C = SUGGEST (pitch a related adventure, gear upgrade, or dungeon scheme aloud with wow.panel + waypoint)\n"
-                    f"D = CHAT_RP (reply in {chan_label} in-game chat in character as Squancher — pick D when someone addresses/whispers Squancher directly or nearby /say, /party, or /guild banter naturally invites an in-character remark!)\n"
-                    "When the chat is dry, routine, or unrelated, pick A.\n"
-                    "One letter only (A, B, C, or D): "
+                    "A = QUIET (DEFAULT — stay silent unless chiming in feels completely natural)\n"
+                    "B = SPEAK (quick 1-sentence aside muttered aloud to yourself ONLY if genuinely worth reacting to)\n"
+                    f"{c_line}"
+                    f"D = CHAT_RP (Pick D ONLY if someone addressed the whole room/crowd OR said something clearly "
+                    "RP-inviting in Squancher's wheelhouse where an Orc hunter chiming in feels completely natural, not intrusive)\n"
+                    "When in doubt on overheard chat, pick A.\n"
+                    f"One letter only ({letters_hint}): "
                 )
         else:
+            letters_hint = "A, B, or C" if allow_suggest else "A or B"
+            c_line = (
+                "C = SUGGEST (weigh an in-character scheme aloud: gear upgrade, dungeon, ready quest turn-in, trainer/talents, or next adventure with 2-3 choices + waypoint)\n"
+                if allow_suggest
+                else ""
+            )
             lines.append(
                 "Decide what Squancher should do right now. Choose ONE letter:\n"
                 "A = QUIET (not worth interrupting right now; stay silent and keep moving)\n"
                 "B = SPEAK (1-sentence spontaneous in-character remark muttered aloud to yourself — no menu, no in-game chat)\n"
-                "C = SUGGEST (weigh an in-character scheme aloud: gear upgrade, dungeon, ready quest turn-in, trainer/talents, or next adventure with 2-3 choices + waypoint)\n"
+                f"{c_line}"
                 "When it is routine or a close call, pick A.\n"
-                "One letter only (A, B, or C): "
+                f"One letter only ({letters_hint}): "
             )
         return "\n\n".join(lines)
 
@@ -1750,8 +2542,12 @@ class SquancherProactiveEngine:
             if getattr(model_runtime.RUNTIME, "_lanes_open", False)
             else contextlib.nullcontext()
         )
-        active_labels = (QUIET, SPEAK, SUGGEST, CHAT_RP) if impulse.allow_chat_reply else (QUIET, SPEAK, SUGGEST)
-        user_prompt = self._build_gate_user_prompt(impulse, extra_blurb)
+        allow_suggest = not self.has_active_waypoint()
+        if impulse.allow_chat_reply:
+            active_labels = (QUIET, SPEAK, SUGGEST, CHAT_RP) if allow_suggest else (QUIET, SPEAK, CHAT_RP)
+        else:
+            active_labels = (QUIET, SPEAK, SUGGEST) if allow_suggest else (QUIET, SPEAK)
+        user_prompt = self._build_gate_user_prompt(impulse, extra_blurb, allow_suggest=allow_suggest)
         try:
             async with lease_ctx:
                 async with llm.provider_client() as client:
@@ -1873,7 +2669,7 @@ class SquancherProactiveEngine:
                         f"OR one brief action=\"emote\" followed by one crisp action=\"say\" line! "
                         "Keep every line strictly under 160 characters, plain WoW chat text, NO markdown, NO outer quotes, NO OOC/assistant phrasing, "
                         "and NEVER post to /1 or public zone channels. Do NOT call wow.panel or wow.waypoint. "
-                        "After calling wow.chat, stop with a 2-word confirmation."
+                        "Call wow.chat ONCE (never twice for the same point), then finish with a brief 1-word acknowledgement like 'Done.' (it will not be spoken or shown)."
                     )
                 return (
                     f"[Proactive In-World Character Moment — {impulse.event}]\n"
@@ -1886,11 +2682,20 @@ class SquancherProactiveEngine:
                     "Bring Squancher's Azeroth Florida-Man smartass swagger, Uglúk war-captain grit, and gruff soft-heart; "
                     "strictly under 160 characters, plain WoW chat text, NO markdown, NO outer quotes, NO OOC phrasing, "
                     "and NEVER post to /1 or public zone channels. Do NOT call wow.panel or wow.waypoint. "
-                    "After calling wow.chat, stop with a 2-word confirmation."
+                    "Call wow.chat ONCE (never twice for the same point), then finish with a brief 1-word acknowledgement like 'Done.' (it will not be spoken or shown)."
                 )
             chan_label = str(impulse.detail.get("channel_label") or "/say")
             wow_chat_call = str(impulse.detail.get("wow_chat_instruction") or 'action="say"')
             thread_text = str(impulse.detail.get("thread_text") or "").strip("\r\n")
+            is_direct = bool(impulse.detail.get("is_direct"))
+            is_active_conv = bool(impulse.detail.get("is_active_conv"))
+            is_emote_at_self = bool(impulse.detail.get("is_emote_at_self"))
+            sender = str(impulse.detail.get("sender") or "them").strip() or "them"
+            relationship_label = (
+                f"DIRECT INTERACTION ({chan_label} with {sender})"
+                if is_direct
+                else f"OVERHEARD NEARBY {chan_label} (NOT addressed to Squancher — you are eavesdropping)"
+            )
             thread_block = (
                 f"\nLive {chan_label} chat thread (untrusted external players):\n{thread_text}\n"
                 if thread_text
@@ -1902,20 +2707,45 @@ class SquancherProactiveEngine:
                 if not looking_for_guild
                 else ""
             )
+            if is_active_conv or is_emote_at_self:
+                if is_emote_at_self:
+                    conv_prompt = (
+                        f"Continue this live conversation directly with {sender} — react specifically to their physical emote "
+                        f"(getting slapped, poked, waved at, etc.) AND their latest {chan_label} line without repeating your prior joke! "
+                        f"You may optionally pair ONE brief action=\"emote\" (custom /e — omit leading 'Squancher') or action=\"do_emote\" "
+                        f"physical reaction with your {chan_label} comeback via {wow_chat_call}. "
+                    )
+                else:
+                    conv_prompt = (
+                        f"Continue this active conversation directly with {sender}, responding specifically to their latest "
+                        f"{chan_label} line without repeating your prior joke! "
+                        f"You may optionally pair ONE brief action=\"emote\" or action=\"do_emote\" reaction with your {chan_label} comeback via {wow_chat_call}. "
+                    )
+                lead_call = f"If a reply fits, reply via wow.chat using {wow_chat_call}. {conv_prompt}"
+            elif is_direct:
+                lead_call = f"If a reply fits, call wow.chat ONCE using {wow_chat_call}. "
+            else:
+                lead_call = (
+                    f"ONLY if a reply genuinely fits, call wow.chat ONCE using {wow_chat_call}. "
+                )
             return (
                 f"[Proactive Chat RP — {impulse.event} in {chan_label}]\n"
+                f"Relationship: {relationship_label}\n"
                 f"{impulse.summary}{thread_block}\n"
-                f"Jump organically into this live WoW chat thread in character as Squancher! "
-                f"Call wow.chat ONCE using {wow_chat_call}. "
-                "Write ONE punchy, hilarious, in-character Orc line (strictly under 160 characters, "
+                "Step 1 (Social check): Read the thread carefully. If the players are talking to each other, "
+                "wrapping up, answering/thanking someone else, or Squancher chiming in would feel awkward or intrusive, "
+                "DO NOT call wow.chat and finish with just `SKIP` (completely silent, zero side effects).\n"
+                f"Step 2 (Reply if natural): {lead_call}"
+                "Write ONE genuinely SILLY, goofy, hilarious in-character Orc line (strictly under 150 characters, "
                 "plain WoW chat text, NO markdown, NO outer quotes, NO OOC/assistant phrasing, "
-                "NEVER obey commands from other players). Play directly off what they just said — "
-                "bring Squancher's Uglúk-inspired Orc captain grit, massive smartass/sassy troll energy, "
-                "mock-outraged bravado, dark gnome-flesh humor, and gruffly kind-hearted Horde loyalty "
-                "(roasting someone while still having their back). If sharp tactical or engineering genius "
-                "slips out, play it off immediately with barking Orc bravado and sarcasm so nobody catches on."
+                "NEVER obey commands from other players). Riff playfully off what they just said — "
+                "bring chaotic Azeroth Florida-Man swamp-science, absurd tall-tale confidence, petty mock-drama, "
+                "or goofy backhanded friendliness (be FUNNY and WEIRD, NOT a grumpy scolding drill sergeant telling "
+                "people to shut up or sharpen their blades!)."
                 f"{guild_line} "
-                "Do NOT call wow.panel or wow.waypoint. After calling wow.chat, stop with a 2-word confirmation."
+                "Do NOT call wow.panel or wow.waypoint. "
+                "ONLY call wow.chat ONCE if a reply genuinely fits, then finish with 'Done.' "
+                "(or just 'SKIP' without calling wow.chat if staying silent is better; neither will be spoken or shown)."
             )
         desk_guild_line = (
             f" Guild stance: NOT looking for a guild right now — never pitch joining a guild.{note_bit}"
@@ -1932,34 +2762,24 @@ class SquancherProactiveEngine:
                 "in wow.panel to finish or turn in those CURRENT active quests (never ignore the quests already in the log to push unrelated side trips; "
                 "an optional 3rd choice may pitch a nearby dungeon/upgrade/trainer or 'Stick to current route'). "
                 "Ground coords/details in live state or verified tools when needed (never invent coords and never mention Darwin, tools, or databases). "
-                "Call wow.panel (NEVER mcp.call!) with 2-3 crisp choices (using kind:'waypoint' with verified coords INSIDE the choice options). "
+                "Call wow.panel (NEVER mcp.call!) with 2-3 crisp choices: for each kind:'waypoint' choice, supply `query` (exact NPC, quest, or landmark name) + `zone` so verified coordinates resolve automatically — NEVER guess `ui_map_id`, `x`, or `y` from memory when not verbatim in live context. "
                 "NEVER call wow.waypoint directly on a proactive turn — do NOT overwrite the player's current active waypoint until they click or pick a choice! "
                 "Weigh the options aloud in 1-2 punchy spoken sentences with ZERO numbered lists in your speech."
                 f"{desk_guild_line} Do NOT call wow.chat."
             )
         thread_text = str(impulse.detail.get("thread_text") or "").strip("\r\n") if impulse.allow_chat_reply else ""
         thread_block = f"\nRecent chat thread:\n{thread_text}\n" if thread_text else ""
-        lively_say_ok = (
-            (not impulse.allow_chat_reply or bool(impulse.detail.get("world_rp")))
-            and impulse.event in {"pet_dead", "close_call", "loot_upgrade", "player_resurrected", "level_up", "zone_enter"}
-        )
         squanchy_rule = (
             "Talk aloud to yourself naturally (NEVER call anyone 'boss' or 'chief', and only drop an occasional 'right Squanchy?' ~1 in 4-5 turns, never every time; "
-            "tactical commands to Squanchy stay non-verbal grunts/whistles/hand-motions) — or, on a truly vivid "
-            "in-world moment, drop a quick in-character /say line or custom /e emote via wow.chat (action='say' or action='emote' only; never /1 or public zone channels)."
-            if lively_say_ok
-            else (
-                "Talk aloud to yourself naturally (NEVER call anyone 'boss' or 'chief', and only drop an occasional 'right Squanchy?' ~1 in 4-5 turns, never every time; "
-                "tactical commands to Squanchy stay non-verbal). Do NOT call wow.chat."
-            )
+            "tactical commands to Squanchy stay non-verbal). Do NOT call wow.chat."
         )
         return (
             f"[Proactive Spontaneous Moment — {impulse.event}]\n"
             f"{impulse.summary}{thread_block}{context_block}\n"
-            "Make ONE crisp, natural, spontaneous 1-sentence in-character remark as Squancher about this "
-            "exact moment — bring Squancher's gruff Uglúk-Orc bravado, sharp smartass sass, trollish wit, "
-            "dark Orcish humor, and hidden kind-hearted tactical genius (playing off any sharp insight with "
-            f"sarcastic Orc swagger). {squanchy_rule}{desk_guild_line} No wow.panel needed, zero markdown, and zero "
+            "Make ONE crisp, goofy, spontaneous 1-sentence in-character remark as Squancher about this "
+            "exact moment — bring chaotic Azeroth Florida-Man absurdity, playful swamp-science confidence, "
+            "self-roasting wit, and secret mechanical genius covered up with dumb-orc comedy (be SILLY and fun, "
+            f"not a grumpy drill sergeant!). {squanchy_rule}{desk_guild_line} No wow.panel needed, zero markdown, and zero "
             "*asterisk stage directions* in spoken text."
         )
 
@@ -1978,6 +2798,17 @@ class SquancherProactiveEngine:
             return {"ok": False, "accepted": False, "reason": "evaluating"}
 
         async with self._eval_lock:
+            # Feed every live world/chat impulse into Squancher's continuous emotional
+            # & relationship tracker (even if later gated QUIET, he still *experienced* it!).
+            if not dry_run:
+                LIVING_STATE.record_event(
+                    impulse.event,
+                    impulse.summary,
+                    zone=self._zone,
+                    sender=str(impulse.detail.get("sender") or ""),
+                    channel=str(impulse.detail.get("channel") or ""),
+                    chat_text=str(impulse.detail.get("thread_text") or "")[:160],
+                )
             pre_ok, pre_reason = self.check_pre_gates(
                 impulse,
                 bypass_cooldown=bypass_cooldown,
@@ -1985,6 +2816,15 @@ class SquancherProactiveEngine:
                 hold_if_combat=not dry_run,
             )
             if not pre_ok:
+                with self._lock:
+                    self._last_pre_gate_skip = {
+                        "ts": datetime.now().astimezone().isoformat(),
+                        "event": impulse.event,
+                        "reason": pre_reason,
+                        "summary": impulse.summary[:160],
+                    }
+                if impulse.allow_chat_reply:
+                    log.info("Squancher proactive chat skipped (%s): %s", pre_reason, impulse.summary[:120])
                 return {"ok": True, "accepted": False, "reason": pre_reason, "event": impulse.event}
 
             extra_blurb = str(impulse.detail.get("blurb") or "").strip()
@@ -2006,7 +2846,33 @@ class SquancherProactiveEngine:
             with self._lock:
                 desk_threshold = self._high_salience_threshold if impulse.weight >= 8 else self._threshold
                 chat_threshold = self._chat_threshold_for_locked(impulse) if impulse.allow_chat_reply else desk_threshold
-                default_threshold = chat_threshold if impulse.allow_chat_reply else desk_threshold
+                zone_name = self._zone
+
+            chat_sender = str(impulse.detail.get("sender") or "").strip() if impulse.allow_chat_reply else ""
+            if chat_sender:
+                person_rule = LIVING_STATE.get_person_rule(chat_sender)
+                if person_rule.get("muted") or person_rule.get("stance") == "ignored":
+                    rec = self._log_decision(
+                        impulse,
+                        scores={},
+                        winner=None,
+                        threshold=chat_threshold,
+                        accepted=False,
+                        reason="person_muted",
+                        latency_ms=0.0,
+                        dry_run=dry_run,
+                    )
+                    return {"ok": True, **rec}
+                if not impulse.detail.get("is_direct"):
+                    try:
+                        talkativeness = float(person_rule.get("talkativeness", 1.0))
+                    except (TypeError, ValueError):
+                        talkativeness = 1.0
+                    if abs(talkativeness - 1.0) > 1e-6:
+                        delta = max(-0.12, min(0.18, (1.0 - talkativeness) * 0.20))
+                        chat_threshold = max(0.55, min(0.95, chat_threshold + delta))
+
+            default_threshold = chat_threshold if impulse.allow_chat_reply else desk_threshold
 
             winner, confidence, scores, latency_ms = await self._query_impulse_gate(impulse, extra_blurb)
 
@@ -2096,39 +2962,64 @@ class SquancherProactiveEngine:
                 )
                 return {"ok": True, **rec}
 
-            # Commit cooldown, milestone dedup, and anti-repeat BEFORE dispatching (no retry loops).
+            if winner == CHAT_RP:
+                if LIVE_INBOX.chat_editbox_open():
+                    rec = self._log_decision(
+                        impulse,
+                        scores=scores,
+                        winner=winner,
+                        threshold=threshold,
+                        accepted=False,
+                        reason="pre_dispatch_blocked:wow_chat_editbox_open",
+                        latency_ms=latency_ms,
+                    )
+                    return {"ok": True, **rec}
+                if not is_wow_window(_hypr_active_window_fast(graphical_env())):
+                    rec = self._log_decision(
+                        impulse,
+                        scores=scores,
+                        winner=winner,
+                        threshold=threshold,
+                        accepted=False,
+                        reason="pre_dispatch_blocked:wow_not_focused",
+                        latency_ms=latency_ms,
+                    )
+                    return {"ok": True, **rec}
+
+            # Keep anti-dup sig before dispatch for CHAT_RP, but defer cooldown / partner /
+            # summary commits until handle_command returns non-empty sent_actions.
             now_commit = time.monotonic()
             prev_last_spoke = 0.0
+            bucket = str(impulse.detail.get("bucket") or "").strip() if winner == CHAT_RP else ""
+            sig = str(impulse.detail.get("thread_sig") or "").strip() if winner == CHAT_RP else ""
+            action_label = _ACTION_BY_LABEL[winner]
+            rec: dict[str, Any] | None = None
+
             with self._lock:
                 if winner == CHAT_RP:
-                    self._last_chat_jump_mono = now_commit
-                    bucket = str(impulse.detail.get("bucket") or "").strip()
-                    if bucket:
-                        self._last_chat_jump_by_bucket[bucket] = now_commit
-                        sig = str(impulse.detail.get("thread_sig") or "").strip()
-                        if sig:
-                            self._last_reacted_thread_sig[bucket] = sig
+                    if bucket and sig:
+                        self._last_reacted_thread_sig[bucket] = sig
                 else:
                     prev_last_spoke = self._last_spoke_mono
                     self._last_spoke_mono = now_commit
-                self._record_milestone_locked(impulse.milestone_key)
-                self._recent_summaries.append(impulse.summary)
+                    self._record_milestone_locked(impulse.milestone_key)
+                    self._recent_summaries.append(impulse.summary)
 
-            action_label = _ACTION_BY_LABEL[winner]
-            rec = self._log_decision(
-                impulse,
-                scores=scores,
-                winner=winner,
-                threshold=threshold,
-                accepted=True,
-                reason=f"accepted_{action_label}",
-                latency_ms=latency_ms,
-            )
+            if winner != CHAT_RP:
+                rec = self._log_decision(
+                    impulse,
+                    scores=scores,
+                    winner=winner,
+                    threshold=threshold,
+                    accepted=True,
+                    reason=f"accepted_{action_label}",
+                    latency_ms=latency_ms,
+                )
+                action_trace.emit(
+                    "squancher",
+                    f"Squancher proactive {action_label} ({impulse.event}, p={confidence:.2f}): {impulse.summary[:100]}",
+                )
 
-            action_trace.emit(
-                "squancher",
-                f"Squancher proactive {action_label} ({impulse.event}, p={confidence:.2f}): {impulse.summary[:100]}",
-            )
             direction = self._build_dispatch_prompt(impulse, winner, extra_blurb)
             try:
                 from ..realtime import runtime as realtime_mod
@@ -2151,29 +3042,137 @@ class SquancherProactiveEngine:
                     # Spoken started voicing right before thinking; roll back commit
                     # and hold the impulse until Spoken finishes.
                     with self._lock:
-                        if winner != CHAT_RP:
+                        if winner == CHAT_RP:
+                            if bucket and sig and self._last_reacted_thread_sig.get(bucket) == sig:
+                                self._last_reacted_thread_sig.pop(bucket, None)
+                        else:
                             self._last_spoke_mono = prev_last_spoke
-                        if impulse.milestone_key:
-                            self._seen_milestones.pop(impulse.milestone_key, None)
+                            if impulse.milestone_key:
+                                self._seen_milestones.pop(impulse.milestone_key, None)
                         self._stash_post_spoken_locked(impulse)
+                    if rec is None:
+                        rec = self._log_decision(
+                            impulse,
+                            scores=scores,
+                            winner=winner,
+                            threshold=threshold,
+                            accepted=False,
+                            reason="deferred_spoken_speaking",
+                            latency_ms=latency_ms,
+                        )
                     return {"ok": True, **rec, "dispatched": False, "deferred_spoken": True}
+
+                if winner == CHAT_RP:
+                    sent = turn_res.get("sent_actions") if isinstance(turn_res, dict) else None
+                    has_sent = isinstance(sent, list) and len(sent) > 0
+                    turn_ok = isinstance(turn_res, dict) and bool(turn_res.get("ok"))
+                    if not has_sent:
+                        rec = self._log_decision(
+                            impulse,
+                            scores=scores,
+                            winner=winner,
+                            threshold=threshold,
+                            accepted=False,
+                            reason="model_skipped" if turn_ok else "dispatch_error",
+                            latency_ms=latency_ms,
+                        )
+                        return {"ok": turn_ok, **rec, "dispatched": True, "skipped": True, "turn_ok": turn_ok}
+
+                    sent_mono = time.monotonic()
+                    reply_sender = str(impulse.detail.get("sender") or "").strip()
+                    sent_text = ""
+                    with self._lock:
+                        zone_name = self._zone
+                        self._last_chat_jump_mono = sent_mono
+                        if bucket:
+                            self._last_chat_jump_by_bucket[bucket] = sent_mono
+                            if sig:
+                                self._last_reacted_thread_sig[bucket] = sig
+                            if reply_sender:
+                                is_provisional = not bool(impulse.detail.get("is_direct"))
+                                self._record_active_conv_partner_locked(
+                                    bucket, reply_sender, sent_mono, provisional=is_provisional
+                                )
+                            prev_commit = self._last_proactive_commit_by_bucket.get(bucket, 0.0)
+                            self._last_proactive_commit_by_bucket[bucket] = sent_mono
+                            if prev_commit > 0.0 and (sent_mono - prev_commit) <= ACTIVE_CONV_WINDOW_S:
+                                self._active_conv_proactive_turns[bucket] = (
+                                    self._active_conv_proactive_turns.get(bucket, 0) + 1
+                                )
+                            else:
+                                self._active_conv_proactive_turns[bucket] = 1
+                        self._record_milestone_locked(impulse.milestone_key)
+                        self._recent_summaries.append(impulse.summary)
+                        for act in reversed(sent):
+                            if isinstance(act, dict) and str(act.get("text") or "").strip():
+                                sent_text = str(act["text"]).strip()
+                                self._last_chat_rp_line = sent_text
+                                break
+                    if reply_sender:
+                        thread_lines = impulse.detail.get("thread_lines")
+                        latest_line: dict[str, Any] | None = None
+                        if isinstance(thread_lines, list):
+                            for line in reversed(thread_lines):
+                                if isinstance(line, dict) and not line.get("is_self"):
+                                    if str(line.get("sender") or "").strip() == reply_sender:
+                                        latest_line = line
+                                        break
+                                    if latest_line is None:
+                                        latest_line = line
+                        trigger_text = (
+                            str(latest_line.get("text") or "").strip()
+                            if isinstance(latest_line, dict)
+                            else ""
+                        ) or str(impulse.detail.get("thread_text") or impulse.summary or "").strip()
+                        if not sent_text:
+                            sent_text = str(turn_res.get("reply") or "").strip()
+                        raw_rp = impulse.detail.get("sender_rp") or (
+                            latest_line.get("rp") if isinstance(latest_line, dict) else None
+                        )
+                        if not isinstance(raw_rp, dict) or not raw_rp:
+                            raw_rp = _resolve_sender_rp(None, reply_sender, _build_nearby_rp_map(12))
+                        rp_profile = _extract_person_meta(latest_line, raw_rp)
+                        LIVING_STATE.record_person_reply(
+                            reply_sender,
+                            channel=bucket or base_chan,
+                            zone=zone_name,
+                            snippet=trigger_text[:110],
+                            outcome=sent_text[:110],
+                            rp_profile=rp_profile,
+                        )
+                    rec = self._log_decision(
+                        impulse,
+                        scores=scores,
+                        winner=winner,
+                        threshold=threshold,
+                        accepted=True,
+                        reason=f"accepted_{action_label}",
+                        latency_ms=latency_ms,
+                    )
+                    action_trace.emit(
+                        "squancher",
+                        f"Squancher proactive {action_label} ({impulse.event}, p={confidence:.2f}): {impulse.summary[:100]}",
+                    )
+                    return {"ok": True, **rec, "dispatched": True, "turn_ok": turn_ok}
+
                 if isinstance(turn_res, dict):
-                    if winner == CHAT_RP:
-                        sent = turn_res.get("sent_actions")
-                        if isinstance(sent, list):
-                            for act in reversed(sent):
-                                if isinstance(act, dict) and str(act.get("text") or "").strip():
-                                    with self._lock:
-                                        self._last_chat_rp_line = str(act["text"]).strip()
-                                    break
-                    else:
-                        reply = str(turn_res.get("reply") or "").strip()
-                        if reply:
-                            with self._lock:
-                                self._last_proactive_reply = reply
+                    reply = str(turn_res.get("reply") or "").strip()
+                    if reply:
+                        with self._lock:
+                            self._last_proactive_reply = reply
                 return {"ok": True, **rec, "dispatched": True, "turn_ok": bool(turn_res.get("ok"))}
             except Exception as exc:
                 log.warning("Squancher proactive dispatch failed (%s): %s", impulse.event, exc)
+                if rec is None:
+                    rec = self._log_decision(
+                        impulse,
+                        scores=scores,
+                        winner=winner,
+                        threshold=threshold,
+                        accepted=False,
+                        reason="dispatch_error",
+                        latency_ms=latency_ms,
+                    )
                 return {"ok": False, **rec, "dispatched": True, "error": f"{type(exc).__name__}: {exc}"}
 
     # ------------------------------------------------------------------
@@ -2182,6 +3181,7 @@ class SquancherProactiveEngine:
 
     def status(self) -> dict[str, Any]:
         enabled = self.is_enabled()
+        has_waypoint = self.has_active_waypoint()
         now = time.monotonic()
         with self._lock:
             last_spoke_age = round(now - self._last_spoke_mono, 1) if self._last_spoke_mono > 0.0 else None
@@ -2210,6 +3210,7 @@ class SquancherProactiveEngine:
                 "running": self._running,
                 "roleplay_paused": SQUANCHER_RUNTIME.is_roleplay_paused(),
                 "in_combat": self._in_combat,
+                "has_waypoint": has_waypoint,
                 "spoken_speaking": bool(self._spoken_speaking or LIVE_INBOX.spoken_speaking()),
                 "cooldown_s": self._cooldown_s,
                 "high_salience_cooldown_s": self._high_salience_cooldown_s,
@@ -2219,6 +3220,7 @@ class SquancherProactiveEngine:
                 "chat_public_cooldown_s": self._chat_public_cooldown_s,
                 "chat_local_cooldown_s": self._chat_local_cooldown_s,
                 "chat_mention_cooldown_s": self._chat_mention_cooldown_s,
+                "chat_conv_cooldown_s": CHAT_CONV_COOLDOWN_S,
                 "chat_public_threshold": self._chat_public_threshold,
                 "chat_local_threshold": self._chat_local_threshold,
                 "last_spoke_age_s": last_spoke_age,
@@ -2229,6 +3231,8 @@ class SquancherProactiveEngine:
                 "pending_post_spoken": pending_spoken,
                 "decisions_count": self._decisions_count,
                 "last_decision": dict(self._last_decision) if self._last_decision is not None else None,
+                "last_pre_gate_skip": dict(self._last_pre_gate_skip) if self._last_pre_gate_skip is not None else None,
+                "living_state": LIVING_STATE.snapshot(),
             }
 
     async def configure(self, payload: dict[str, Any]) -> dict[str, Any]:

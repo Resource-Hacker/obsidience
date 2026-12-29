@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import math
 import os
 import re
@@ -24,13 +25,15 @@ from ..execution import activity, trace
 from ..models import runtime as model_runtime
 from . import devices as media_runtime
 
+log = logging.getLogger(__name__)
+
 RealtimePhase = Literal["off", "starting", "wake", "command", "proactive", "suspended", "stopping", "error"]
 READY_PHASES = {"wake", "command", "proactive"}
 
-PROJECT_ROOT = Path("/home/wissenschafter/Projects/obsidience")
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
 REALTIME_PYTHON = Path("/var/lib/ai/venvs/obsidience-speech/bin/python")
 RUNTIME_ROOT = Path(f"/run/user/{os.getuid()}/obsidience-realtime")
-POCKET_ROOT = Path("/var/lib/ai/models/obsidience-realtime/pocket-tts")
+POCKET_ROOT = media_runtime.POCKET_ROOT
 NEMOTRON_MODEL = Path(
     "/var/lib/ai/models/obsidience-nemotron-speech-streaming-en-0.6b/"
     "nemotron-speech-streaming-en-0.6b.nemo"
@@ -38,11 +41,15 @@ NEMOTRON_MODEL = Path(
 MAX_EVENT_TEXT = 512
 # Root-owned copy of obsidience/scripts/uma8-power-cycle (installation fact).
 UMA8_POWER_CYCLE = "/usr/local/libexec/obsidience-uma8-power-cycle"
+# Only hubs verified to cleanly re-enumerate on USB port power cycling (0bda:5411 dropped UMA-8 on 2026-12-29).
+UMA8_APPROVED_POWER_HUBS = frozenset({("2109", "2822")})
 UMA8_POWER_CYCLE_SECS = 600.0
+AUDIO_RECOVERY_BACKOFF_SECS = (5.0, 15.0, 30.0, 60.0)
 MAX_EVENTS = 80
 MAX_WORKER_EVENT_BYTES = 16_384
 RUNTIME_LEASE_OWNER = "obsidience-realtime"
 REALTIME_CONFIRMATION = "Realtime active."
+DESKTOP_VOICE_LOAD_SECS = 3.0
 STDERR_TAIL_LINES = 40
 # One automatic recovery per crash window; a repeat within it stays in error.
 CRASH_RESTART_DELAY_SECS = 2.0
@@ -52,6 +59,25 @@ PULSE_SOCKET = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"
 
 
 _input_speech_timing = trace.input_speech_timing
+
+# Nemotron Streaming ASR regularly transcribes spoken "start WoW" as "start while"
+# or "start wall". Normalize only unambiguous whole-utterance game commands so
+# ordinary phrases like "wait a while" or "paint the wall" are never altered.
+_SPOKEN_WOW_HOMOPHONE = re.compile(
+    r"^(?P<prefix>(?:(?:hey|ok(?:ay)?)[,\s]+)?(?:computer[,\s]+)?"
+    r"(?:(?:can|could|would)\s+you\s+|please\s+|let['’]?s\s+)*"
+    r"(?:go\s+ahead\s+and\s+)?(?:start|launch|open|play|update|patch|close|quit|kill|exit|restart)\s+)"
+    r"(?:while|wall)"
+    r"(?P<suffix>(?:\s+(?:forever|classic|retail|beta|ptr))?(?:\s+please)?[.!?]*)$",
+    re.I,
+)
+
+
+def _normalize_spoken_command(text: str) -> str:
+    match = _SPOKEN_WOW_HOMOPHONE.match(text)
+    if match is None:
+        return text
+    return f"{match.group('prefix')}WoW{match.group('suffix')}"
 
 _MD_FENCE = re.compile(r"^[ \t]*(?:```|~~~)[^\n]*(?:\n|$)", re.MULTILINE)
 _MD_HEADING = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]+(.*?)[ \t#]*$", re.MULTILINE)
@@ -246,6 +272,8 @@ class RealtimeSessionManager:
         self._audio_monitor: asyncio.Task[None] | None = None
         self._audio_reconnect_pending = False
         self._audio_reconnect_attempt: tuple | None = None
+        self._audio_recovery_task: asyncio.Task[None] | None = None
+        self._audio_recovery_attempts = 0
         self._stall_task: asyncio.Task | None = None
         self._uma8_power_cycled_at = -UMA8_POWER_CYCLE_SECS
         self._transport_ready = False
@@ -254,6 +282,11 @@ class RealtimeSessionManager:
         self._desired_mode = "off"
         self._mode_revision = 0
         self._wake_open = False
+        self._wake_accepted_cued = False
+        self._wake_target = "executive"
+        self._desk_agents: list[str] = []
+        self._squancher_tasks: set[asyncio.Task] = set()
+        self._follow_up_window: tuple[int, int] | None = None
         # The worker's keyword spotter heard the name; ASR text has not opened the window yet.
         self._wake_spotted = False
         self._wake_word = "Computer"
@@ -282,9 +315,17 @@ class RealtimeSessionManager:
         self._semantic_state = "idle"
         self._semantic_seen: tuple[int, int, int] = (0, 0, 0)
         self._live_transcript: dict[str, Any] | None = None
+        self._squancher_live_turn_id: str = ""
+        self._squancher_last_partial_text: str = ""
+        self._squancher_last_partial_push_at: float = 0.0
+        self._squancher_follow_up_active: bool = False
+        self._squancher_wake_onset_ns: int = 0
         self._aec_active = False
-        self._tts_voice = media_runtime.DEFAULT_TTS_VOICE
+        self._tts_voice = media_runtime.settings()["tts_voice"]
+        self._voice_lock = asyncio.Lock()
+        self._voice_ack: tuple[str, str, asyncio.Future[bool]] | None = None
         self._cue_names: list[str] = []
+        self._wake_spotter_loaded = False
         self._wake_rejected = {"mid_sentence": 0, "possessive": 0}
         self._events: deque[dict[str, Any]] = deque(maxlen=MAX_EVENTS)
         self._recent_log: deque[str] = deque(maxlen=8)
@@ -302,11 +343,15 @@ class RealtimeSessionManager:
         self.conversation = conversation or conversation_runtime.RUNTIME
 
 
+    def _awaiting_follow_up(self) -> bool:
+        return (self._phase in READY_PHASES and self._mode == "wake"
+                and self._follow_up_window is not None
+                and self._follow_up_window[0] == self.conversation._generation)
+
     def scheduler_paused(self) -> bool:
-        # Accepted wake/recognized speech is foreground demand. Passive room
-        # VAD and idle listening do not pause background work. Keep the final
-        # dispatch bridge until its existing conversation task owns admission.
-        return (self._phase in {"starting", "stopping"} or self._wake_open
+        # Reserve the floor for an invited answer or a confirmed command.
+        # Passive room VAD and idle listening do not pause background work.
+        return (self._phase in {"starting", "stopping"} or self._wake_open or self._awaiting_follow_up()
                 or self._user_speaking or self._semantic_binding is not None
                 or (self._speech_handoff_task is not None
                                           and not self._speech_handoff_task.done()))
@@ -335,7 +380,9 @@ class RealtimeSessionManager:
             "phase": self._phase,
             "mode": self._desired_mode,
             "wake_word": self._wake_word,
-            "command_open": self._desired_mode != "off" and (self._wake_open or self._mode == "realtime"),
+            "command_open": self._desired_mode != "off" and (
+                self._wake_open or self._awaiting_follow_up() or self._mode == "realtime"),
+            "awaiting_follow_up": self._awaiting_follow_up(),
             "executive": self.conversation.readiness(),
             "enabled": self._phase not in {"off", "error"},
             "ready": self._phase in READY_PHASES,
@@ -367,7 +414,9 @@ class RealtimeSessionManager:
                 "tts_device": "CPU",
                 "voice": self._tts_voice,
                 "cues": list(self._cue_names),
+                "wake_spotter": self._wake_spotter_loaded and self._phase in READY_PHASES,
                 "wake_rejected": dict(self._wake_rejected),
+                "desk_agents": list(self._desk_agents),
                 "semantic_turns": self._semantic_enabled,
                 "turn_admission": self._semantic_state,
             },
@@ -461,17 +510,80 @@ class RealtimeSessionManager:
         try:
             await self._start_admitted(mode=mode, audio_reconnect_operation=operation)
         except (OSError, RuntimeError, ValueError) as exc:
-            # One attempt per available endpoint generation. A permanent bad
-            # graph stays explicit rather than repeatedly loading the worker.
-            self._last_error = f"Audio reconnection failed: {exc}"[:MAX_EVENT_TEXT]
-            await self._publish("state", reason="audio_reconnect_failed")
+            async with self._lock:
+                self._last_error = f"Audio reconnection failed: {exc}"[:MAX_EVENT_TEXT]
+                if self._audio_reconnect_pending:
+                    self._schedule_audio_recovery_retry_locked()
+                await self._publish("state", reason="audio_reconnect_failed")
+
+    def _cancel_audio_recovery_locked(self) -> None:
+        task, self._audio_recovery_task = self._audio_recovery_task, None
+        self._audio_recovery_attempts = 0
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    def _schedule_audio_recovery_retry_locked(self) -> None:
+        if self._closed or self._desired_mode == "off" or not self._audio_reconnect_pending:
+            return
+        if self._audio_recovery_task is not None and not self._audio_recovery_task.done():
+            return
+        self._audio_recovery_task = asyncio.create_task(
+            self._audio_recovery_loop(),
+            name="obsidience-audio-recovery",
+        )
+
+    async def _audio_recovery_loop(self) -> None:
+        try:
+            while True:
+                async with self._lock:
+                    if self._closed or self._desired_mode == "off" or not self._audio_reconnect_pending:
+                        return
+                    if self._process is not None and self._process.returncode is None:
+                        return
+                    attempt = self._audio_recovery_attempts
+                    delay = AUDIO_RECOVERY_BACKOFF_SECS[min(attempt, len(AUDIO_RECOVERY_BACKOFF_SECS) - 1)]
+                    self._audio_recovery_attempts += 1
+                await asyncio.sleep(delay)
+                async with self._lock:
+                    if self._closed or self._desired_mode == "off" or not self._audio_reconnect_pending:
+                        return
+                    if self._process is not None and self._process.returncode is None:
+                        return
+                    if self._audio_source != media_runtime.UMA8_SOURCE:
+                        return
+                    intact, generation = await asyncio.to_thread(
+                        media_runtime.uma8_reference_state, self._audio_sink,
+                    )
+                    if not intact or generation is None:
+                        continue
+                    if self._desired_mode == "wake" and model_runtime.RUNTIME.work_requested:
+                        self._paused_for_work = True
+                        self._audio_reconnect_pending = False
+                        self._phase = "suspended"
+                        self._standby_event.set()
+                        return
+                    self._audio_reconnect_attempt = generation
+                    mode, operation = self._desired_mode, self._operation
+                reset_details = await asyncio.to_thread(media_runtime.reset_uma8_pipewire_streams)
+                trace.emit("event", "UMA-8 PipeWire stream recovery reset", reset_details)
+                try:
+                    await self._start_admitted(mode=mode, audio_reconnect_operation=operation)
+                    return
+                except (OSError, RuntimeError, ValueError) as exc:
+                    async with self._lock:
+                        if self._audio_reconnect_pending:
+                            self._phase = "error"
+                            self._last_error = f"Audio recovery retry failed (attempt {attempt + 1}): {exc}"[:MAX_EVENT_TEXT]
+                            trace.emit("error", "Audio recovery retry failed", [self._last_error])
+                            await self._publish("state", reason="audio_reconnect_failed")
+        except asyncio.CancelledError:
+            return
+        finally:
+            if self._audio_recovery_task is asyncio.current_task():
+                self._audio_recovery_task = None
 
     async def _capture_stalled(self, seconds: Any) -> None:
-        """The worker's capture delivered no frames: end it explicitly, like a lost device.
-
-        Callback absence does not establish a USB fault. Preserve clock evidence
-        before teardown; a power-cycle helper may act only on approved hardware.
-        """
+        """The worker's capture delivered no frames: recover PipeWire streams first."""
         async with self._lock:
             if self._closed or self._desired_mode == "off":
                 return
@@ -487,7 +599,7 @@ class RealtimeSessionManager:
             self._transport_ready = False
             self._last_error = (
                 f"The microphone stopped delivering audio ({seconds} s without frames)"
-                + ("; the UMA-8 capture path stopped." if uma8 else ".")
+                + ("; resetting UMA-8 capture stream." if uma8 else ".")
             )[:MAX_EVENT_TEXT]
             details = [self._last_error]
             if uma8:
@@ -497,14 +609,29 @@ class RealtimeSessionManager:
         await self.stop(preserve_requested=True, audio_lost=True)
         if not uma8:
             return
-        # The helper may power-cycle an approved switching hub port. On other
-        # ports it must leave USB connected: a logical reset has previously
-        # converted an unproven capture stall into persistent USB absence.
-        # The reconnect owner admits a changed endpoint generation; repeats
-        # within UMA8_POWER_CYCLE_SECS remain explicit faults.
+        # Soft-reset PipeWire ALSA handles before any USB-level hub cycle:
+        # zero-headroom XRUNs wedge the PCM state while USB stays healthy.
+        reset_details = await asyncio.to_thread(media_runtime.reset_uma8_pipewire_streams)
+        trace.emit("event", "UMA-8 PipeWire stream soft reset", reset_details)
+        soft_operation = None
+        async with self._lock:
+            if not self._closed and self._desired_mode != "off" and self._audio_reconnect_pending:
+                intact, generation = await asyncio.to_thread(
+                    media_runtime.uma8_reference_state, self._audio_sink,
+                )
+                if intact and generation is not None:
+                    self._audio_reconnect_attempt = generation
+                    soft_mode, soft_operation = self._desired_mode, self._operation
+        if soft_operation is not None:
+            try:
+                await self._start_admitted(mode=soft_mode, audio_reconnect_operation=soft_operation)
+                return
+            except (OSError, RuntimeError, ValueError) as exc:
+                trace.emit("error", "UMA-8 soft reset restart failed", [str(exc)[:200]])
+        hub = await asyncio.to_thread(media_runtime.uma8_hub_vid_pid)
         now = time.monotonic()
         recent = now - self._uma8_power_cycled_at < UMA8_POWER_CYCLE_SECS
-        if not recent:
+        if hub in UMA8_APPROVED_POWER_HUBS and not recent:
             self._uma8_power_cycled_at = now
             result = await asyncio.to_thread(
                 subprocess.run, ("/usr/bin/sudo", "-n", UMA8_POWER_CYCLE),
@@ -517,10 +644,15 @@ class RealtimeSessionManager:
         async with self._lock:
             if self._audio_reconnect_pending:
                 self._last_error = (
-                    "The UMA-8 capture path stopped again shortly after a recovery attempt; automatic cycling is paused."
-                    if recent else
-                    "The UMA-8 capture path stopped and automatic recovery was unavailable or failed; USB failure is unconfirmed."
+                    "The UMA-8 capture path stopped; automatic PipeWire recovery retries are scheduled."
+                    if hub not in UMA8_APPROVED_POWER_HUBS
+                    else (
+                        "The UMA-8 capture path stopped again shortly after a power-cycle attempt; automatic recovery retries are scheduled."
+                        if recent else
+                        "The UMA-8 capture path stopped and power-cycling failed; automatic recovery retries are scheduled."
+                    )
                 )
+                self._schedule_audio_recovery_retry_locked()
                 await self._publish("state", reason="audio_stalled")
 
     def _ensure_audio_monitor(self) -> None:
@@ -652,6 +784,249 @@ class RealtimeSessionManager:
         if self._phase in READY_PHASES:
             await self._send_worker(payload)
 
+    async def speak_text(
+        self,
+        text: str,
+        *,
+        outcome: str = "completed",
+        voice: str | None = None,
+        target: str = "executive",
+        open_follow_up: bool = False,
+    ) -> bool:
+        cleaned = " ".join((text or "").split()).strip()
+        if not cleaned or not speakable_text(cleaned):
+            return False
+        can_defer = self._paused_for_work and self._desired_mode == "wake" and self._phase not in READY_PHASES
+        can_send = (
+            self._phase in READY_PHASES
+            and self._process is not None
+            and self._process.returncode is None
+            and self._process.stdin is not None
+        )
+        if not (can_send or can_defer):
+            return False
+        payload: dict[str, Any] = {
+            "type": "speak",
+            "text": cleaned,
+            "generation": self.conversation._generation,
+            "outcome": outcome,
+        }
+        voice_id = voice.strip() if isinstance(voice, str) else ""
+        if voice_id:
+            payload["tts_voice"] = voice_id
+        target_id = target.strip().lower() if isinstance(target, str) and target.strip() else "executive"
+        if target_id != "executive":
+            payload["target"] = target_id
+        if open_follow_up:
+            payload["open_follow_up"] = True
+        await self.speak(payload)
+        return True
+
+    async def open_silent_follow_up(self, *, target: str = "squancher", wait_secs: float | None = None) -> bool:
+        """Open a silent wake follow-up window after external (in-WoW) speech."""
+        if self._phase not in READY_PHASES or self._mode != "wake" or self._wake_open:
+            return False
+        process = self._process
+        if process is None or process.returncode is not None or process.stdin is None:
+            return False
+        target_id = str(target or "squancher").strip().lower() or "squancher"
+        payload: dict[str, Any] = {
+            "type": "open_follow_up",
+            "target": target_id,
+            "generation": self.conversation._generation,
+        }
+        if wait_secs is not None and wait_secs > 0:
+            payload["wait_secs"] = float(wait_secs)
+        try:
+            await self._send_worker(payload)
+        except (OSError, RuntimeError):
+            return False
+        return True
+
+    async def close_listening(self, *, target: str = "squancher", reason: str = "combat") -> bool:
+        """Immediately close any open wake or follow-up listening window for a target."""
+        if self._phase not in READY_PHASES or self._mode != "wake":
+            return False
+        process = self._process
+        if process is None or process.returncode is not None or process.stdin is None:
+            return False
+        target_id = str(target or "squancher").strip().lower() or "squancher"
+        payload: dict[str, Any] = {
+            "type": "close_listening",
+            "target": target_id,
+            "reason": str(reason or "cancelled").strip().lower() or "cancelled",
+        }
+        try:
+            await self._send_worker(payload)
+        except (OSError, RuntimeError):
+            return False
+        return True
+
+    @staticmethod
+    def _desk_agents_config() -> list[dict[str, Any]]:
+        wow_cfg = CONFIG.extras.get("wow")
+        sq_cfg = wow_cfg.get("squancher") if isinstance(wow_cfg, dict) else None
+        if not isinstance(sq_cfg, dict) or sq_cfg.get("enabled", True) is False:
+            return []
+        wake_word = str(sq_cfg.get("wake_word") or "Squancher").strip() or "Squancher"
+        aliases = [str(a).strip() for a in (sq_cfg.get("wake_aliases") or ()) if str(a).strip()]
+        explicit = [str(a).strip() for a in (sq_cfg.get("wake_explicit_aliases") or ()) if str(a).strip()]
+        return [{
+            "name": "squancher",
+            "wake_word": wake_word,
+            "wake_aliases": aliases,
+            "wake_explicit_aliases": explicit,
+        }]
+
+    def _strip_desk_agent_prefix(self, text: str) -> tuple[str, str] | None:
+        """In realtime (always-on) mode, route utterances addressed to a desk sub-agent."""
+        cleaned = " ".join((text or "").split()).strip()
+        if not cleaned:
+            return None
+        for agent in self._desk_agents_config():
+            names = [agent["wake_word"], *agent.get("wake_aliases", ()), *agent.get("wake_explicit_aliases", ())]
+            forms = [r"[\W_]*".join(map(re.escape, n.split())) for n in names if n]
+            if not forms:
+                continue
+            pat = re.compile(
+                rf"^(?:(?:hey|hay|yo|ok(?:ay)?)[,\s]+)?(?:{'|'.join(forms)})(?![\w'’])[\s,:;.!?-]+(.+)$",
+                re.IGNORECASE,
+            )
+            m = pat.match(cleaned)
+            if m and m.group(1).strip():
+                return agent["name"], m.group(1).strip()
+        return None
+
+    def _notify_wow_squancher_state(self, state: str, *, force: bool = False) -> None:
+        """Light up or clear SquanchOn's center yellow reticle compass off-loop."""
+        async def _send() -> None:
+            try:
+                from ..wow.bridge import notify_companion_voice_state
+                res = await asyncio.to_thread(
+                    notify_companion_voice_state,
+                    state,
+                    active_only=True,
+                    allow_if_visible=True,
+                    force=force,
+                )
+                if isinstance(res, dict) and not res.get("ok"):
+                    log.debug(
+                        "WoW Squancher reticle state=%s skipped/failed: %s",
+                        state,
+                        res.get("reason") or res,
+                    )
+            except Exception as exc:
+                log.debug("WoW Squancher reticle state=%s error: %s", state, exc)
+
+        task = asyncio.create_task(_send(), name=f"obsidience-wow-reticle-{state}")
+        self._squancher_tasks.add(task)
+        task.add_done_callback(self._squancher_tasks.discard)
+
+    def _reset_squancher_live_heard(self, *, new_turn: bool = False, follow_up: bool | None = None) -> None:
+        if new_turn:
+            self._squancher_live_turn_id = f"listen-{uuid.uuid4().hex[:8]}"
+            self._squancher_last_partial_text = ""
+            self._squancher_last_partial_push_at = 0.0
+            if self._squancher_wake_onset_ns <= 0:
+                self._squancher_wake_onset_ns = time.monotonic_ns()
+        else:
+            self._squancher_live_turn_id = ""
+            self._squancher_last_partial_text = ""
+            self._squancher_last_partial_push_at = 0.0
+            self._squancher_wake_onset_ns = 0
+        if follow_up is not None:
+            self._squancher_follow_up_active = follow_up
+
+    def _push_wow_squancher_live_heard(self, text: str) -> None:
+        """Stream live partial heard words to SquanchOn's Action Trace as soon as words populate."""
+        cleaned = " ".join(str(text or "").split()).strip()
+        if not cleaned:
+            return
+        prefixed = self._strip_desk_agent_prefix(cleaned)
+        if prefixed is not None:
+            _, cleaned = prefixed
+            cleaned = cleaned.strip()
+        if not cleaned or cleaned.lower() in {"squancher", "squanch"}:
+            return
+        if cleaned == self._squancher_last_partial_text:
+            return
+        now = time.monotonic()
+        is_first = not self._squancher_last_partial_text
+        if not is_first and (now - self._squancher_last_partial_push_at) < 0.28:
+            return
+        if not self._squancher_live_turn_id:
+            self._squancher_live_turn_id = f"listen-{uuid.uuid4().hex[:8]}"
+        self._squancher_last_partial_text = cleaned
+        self._squancher_last_partial_push_at = now
+        turn_id = self._squancher_live_turn_id
+
+        async def _send() -> None:
+            try:
+                from ..wow.squancher import _push_companion_activity
+                await asyncio.to_thread(
+                    _push_companion_activity,
+                    {
+                        "status": "listening",
+                        "phase": "listening",
+                        "turnId": turn_id,
+                        "source": "voice",
+                        "prompt": cleaned[:200],
+                        "partial": True,
+                        "steps": [],
+                    },
+                    active_only=True,
+                    allow_if_visible=False,
+                )
+            except Exception:
+                pass
+
+        task = asyncio.create_task(_send(), name="obsidience-wow-live-heard")
+        self._squancher_tasks.add(task)
+        task.add_done_callback(self._squancher_tasks.discard)
+
+    def _dispatch_squancher_voice(
+        self,
+        command: str,
+        *,
+        speech_timing: dict[str, Any] | None = None,
+    ) -> None:
+        onset_ns: int | None = None
+        if isinstance(speech_timing, dict):
+            stages = speech_timing.get("stages") if isinstance(speech_timing.get("stages"), dict) else speech_timing
+            raw_onset = stages.get("speech_onset") or stages.get("first_partial")
+            if isinstance(raw_onset, int) and raw_onset > 0:
+                onset_ns = raw_onset
+        if onset_ns is None and self._squancher_wake_onset_ns > 0:
+            onset_ns = self._squancher_wake_onset_ns
+        self._reset_squancher_live_heard(new_turn=False, follow_up=False)
+        self._notify_wow_squancher_state("thinking", force=True)
+
+        async def _run() -> None:
+            receipt: Any = None
+            try:
+                from ..wow.squancher import SQUANCHER_RUNTIME
+                receipt = await SQUANCHER_RUNTIME.handle_command(
+                    command,
+                    source="voice",
+                    realtime_runtime=self,
+                    speech_onset_ns=onset_ns,
+                )
+            except Exception as exc:
+                trace.emit("error", f"Squancher voice turn failed: {type(exc).__name__}", [str(exc)[:300]])
+                self._notify_wow_squancher_state("idle", force=True)
+                return
+            if isinstance(receipt, dict):
+                if receipt.get("spoke_in_game") or receipt.get("want_follow_up"):
+                    return
+                if receipt.get("ok") and not receipt.get("suppressed"):
+                    self._notify_wow_squancher_state("answered", force=True)
+                    return
+            self._notify_wow_squancher_state("idle", force=True)
+
+        task = asyncio.create_task(_run(), name="obsidience-squancher-voice")
+        self._squancher_tasks.add(task)
+        task.add_done_callback(self._squancher_tasks.discard)
+
     async def cue(self, name: str) -> None:
         """Nonverbal feedback uses the same generation-bound speech transport."""
         reply = self._provisional
@@ -772,6 +1147,7 @@ class RealtimeSessionManager:
 
     def _prepare_playback(self, payload: dict) -> dict:
         """Publish queued speech at acceptance, including a deferred worker handoff."""
+        self._follow_up_window = None
         self._playback_id = uuid.uuid4().hex
         self._playback_run_id = str(payload.get("run_id") or "")[:128]
         activity.emit_playback("pending", run_id=self._playback_run_id,
@@ -818,7 +1194,45 @@ class RealtimeSessionManager:
             "--startup-confirmation",
             REALTIME_CONFIRMATION if self._mode == "realtime" else "",
         )
+        for agent in self._desk_agents_config():
+            command += ("--desk-agent", json.dumps(agent, ensure_ascii=False))
         return command
+
+    async def set_voice(self, requested: object) -> dict[str, Any]:
+        """Select the desktop voice for the live worker or its next activation."""
+        async with self._voice_lock:
+            voice = media_runtime.resolve_voice(requested)
+            applied = self._phase in READY_PHASES and self._transport_ready
+            if not applied and self._desired_mode != "off":
+                raise RuntimeError("Desktop speech is enabled but its worker is not ready")
+            if self._closed:
+                raise RuntimeError("Desktop speech is shutting down")
+            if applied:
+                process, operation = self._process, self._operation
+                if process is None or process.returncode is not None or process.stdin is None:
+                    raise RuntimeError("Desktop speech worker is unavailable")
+                request_id = uuid.uuid4().hex
+                ack = asyncio.get_running_loop().create_future()
+                self._voice_ack = (request_id, voice, ack)
+                try:
+                    async with asyncio.timeout(DESKTOP_VOICE_LOAD_SECS):
+                        await self._send_worker({"type": "desktop_voice_load", "voice": voice,
+                                                 "request_id": request_id})
+                        loaded = await ack
+                except TimeoutError as exc:
+                    raise RuntimeError("Desktop speech worker did not confirm the voice load") from exc
+                finally:
+                    self._voice_ack = None
+                if not loaded:
+                    raise RuntimeError("Desktop speech worker rejected the installed voice")
+                if (self._process is not process or self._operation != operation
+                        or process.returncode is not None or self._phase not in READY_PHASES):
+                    raise RuntimeError("Desktop speech worker changed during the voice load")
+
+            media_runtime.set_voice(voice)
+            self._tts_voice = voice
+            await self._publish("runtime", reason="desktop_voice_selected", applied=applied)
+            return {**media_runtime.speech_runtime(), "applied": applied}
 
 
     async def _send_worker(self, payload: dict[str, Any], *, provisional: bool = False) -> None:
@@ -829,12 +1243,17 @@ class RealtimeSessionManager:
             if not provisional:
                 if payload.get("type") == "stop" or payload.get("stop_playback", True):
                     self._wake_open = self._capture_active = self._user_speaking = False
+                    self._wake_accepted_cued = False
+                    self._wake_target = "executive"
                 self._provisional = None
             self._deferred_reply = None
             self._clear_playback()
         process = self._process
         if process is None or process.returncode is not None or process.stdin is None:
             return
+        kind = payload.get("type")
+        if kind == "speak":
+            payload = {**payload, "tts_voice": payload.get("tts_voice") or self._tts_voice}
         # An appended chunk (speak_append) keeps the open reply's playback and
         # timing, except the timed first words after a spoken acknowledgement.
         timed_append = payload.get("type") == "speak_append" and "turn_id" in payload
@@ -857,13 +1276,17 @@ class RealtimeSessionManager:
             process.stdin.write((json.dumps(payload) + "\n").encode())
             await process.stdin.drain()
         except Exception:
-            self._clear_playback()
+            if kind != "desktop_voice_load":
+                self._clear_playback()
             raise
         # The worker voices a chunk only when its normalized text is nonempty.
+        # Keep progress/acknowledgement chunks out of _spoken so heard_chunks aligns
+        # strictly with real reply chunks (and never leaks progress cues on barge-in).
         text = " ".join(str(payload.get("text", "")).split())
+        is_progress = bool(payload.get("acknowledgement"))
         if payload.get("type") == "speak":
-            self._spoken = (str(payload.get("playback_id") or ""), [text] if text else [])
-        elif (payload.get("type") == "speak_append" and text and self._spoken is not None
+            self._spoken = (str(payload.get("playback_id") or ""), [] if is_progress else ([text] if text else []))
+        elif (payload.get("type") == "speak_append" and text and not is_progress and self._spoken is not None
               and self._spoken[0] == payload.get("playback_id")):
             self._spoken[1].append(text)
 
@@ -881,6 +1304,39 @@ class RealtimeSessionManager:
             task.cancel()
         if owned:
             await asyncio.gather(*owned, return_exceptions=True)
+
+    async def _stop_conversation_speech(self, event: dict[str, Any], *,
+                                        interrupted_binding: tuple[int, int, int] | None = None) -> bool:
+        """A worker-confirmed stop ends the reply without admitting another turn."""
+        sequence = event.get("speech_sequence")
+        async with self._lock:
+            generation = event.get("generation")
+            current = self.conversation._generation
+            interrupted = (interrupted_binding is not None
+                           and (sequence, generation, current) == interrupted_binding)
+            if (self._phase not in READY_PHASES or self._mode not in {"wake", "realtime"}
+                    or event.get("action") != "stop"
+                    or event.get("mode_revision") != self._mode_revision
+                    or type(generation) is not int
+                    or (generation != current and not interrupted)
+                    or type(sequence) is not int or not 0 < sequence < 2**31
+                    or sequence < self._speech_sequence):
+                return False
+            self._speech_sequence = sequence
+            heard, binding = self._heard_reply(event), self._playback_timing_binding
+            if heard is not None and binding is not None:
+                await self.conversation.note_speech_interruption(
+                    self._playback_run_id, heard, turn_id=binding[2], generation=binding[0])
+                if self.conversation._generation != current:
+                    return False
+            await self.conversation.cancel(reason="speech.stop")
+            self._wake_spotted = False
+            self._live_transcript, self._input_level = None, 0.0
+            trace.emit("speech", "Executive speech stopped by the owner", [json.dumps({
+                "event": "speech.stop", "speech_sequence": sequence,
+            }, sort_keys=True)])
+            await self._publish("runtime", reason="speech_stop")
+            return True
 
     def _candidate_current(self, binding: tuple) -> bool:
         return (binding == self._semantic_binding and binding[:2] == (
@@ -904,9 +1360,14 @@ class RealtimeSessionManager:
     async def _speech_candidate_notice(self, message: str, cue: str) -> None:
         self._semantic_binding, self._semantic_state = None, "idle"
         self._wake_open = self._capture_active = self._user_speaking = False
+        self._wake_accepted_cued = False
         self._live_transcript, self._input_level = None, 0.0
         self.conversation._conversation.publish({"type": "error", "text": message})
-        await self.cue(cue)
+        if self._phase in READY_PHASES and self._transport_ready:
+            await self._send_worker({"type": "speak", "text": "I'm here. Could you say that again?",
+                                     "generation": self.conversation._generation, "outcome": "completed"})
+        else:
+            await self.cue(cue)
         await self._publish("runtime", reason="speech_admission_closed", line=message)
 
     async def _expire_speech_candidate(self, binding: tuple) -> None:
@@ -930,7 +1391,8 @@ class RealtimeSessionManager:
             if self._semantic_expiry is asyncio.current_task():
                 self._semantic_expiry = None
 
-    async def _prepare_speech_candidate(self, binding: tuple, text: str, timing: dict | None) -> None:
+    async def _prepare_speech_candidate(self, binding: tuple, text: str, timing: dict | None,
+                                        *, readdressed: bool = False) -> None:
         started = time.monotonic()
         try:
             from ..execution.commands import recognize_command
@@ -948,6 +1410,11 @@ class RealtimeSessionManager:
                 "duration_ms": round((time.monotonic() - started) * 1000, 3),
             }, sort_keys=True)])
             if decision not in {"complete", "command"}:
+                if readdressed and await self._candidate_verdict(binding, "discard"):
+                    await self._speech_candidate_notice("I couldn't make out the repeated request.", "error")
+                    return
+                if not self._candidate_current(binding):
+                    return
                 self._semantic_state = "waiting"
                 self._semantic_expiry = asyncio.create_task(
                     self._expire_speech_candidate(binding), name="obsidience-speech-expiry")
@@ -974,6 +1441,7 @@ class RealtimeSessionManager:
                 self._live_transcript = {"text": text, "final": True}
                 if self._mode == "wake":
                     self._wake_open = self._capture_active = False
+                    self._wake_accepted_cued = False
                     self._input_level = 0.0
                 await self._publish("runtime", reason="speech_admitted")
         except asyncio.CancelledError:
@@ -1034,27 +1502,65 @@ class RealtimeSessionManager:
         if (not isinstance(raw, str) or any(type(value) is not int or value <= 0
                                            for value in binding[2:])):
             return
-        text = " ".join(raw.split())
+        raw_text = " ".join(raw.split())
+        target = str(event.get("target") or self._wake_target or "executive").strip().lower() or "executive"
+        if target == "executive" and self._mode == "realtime":
+            prefixed = self._strip_desk_agent_prefix(raw_text)
+            if prefixed is not None:
+                target, raw_text = prefixed
+        text = _normalize_spoken_command(raw_text)
         seen = (operation, self._mode_revision, binding[3])
         if not 0 < len(text) <= 2000 or seen <= self._semantic_seen:
             return
         self._semantic_seen = seen
         await self._cancel_speech_candidate()
+        if target == "squancher":
+            self._speech_sequence = binding[2]
+            await self._send_worker({
+                "type": "speech_admission",
+                "action": "accept",
+                "speech_sequence": binding[2],
+                "candidate_revision": binding[3],
+                "mode_revision": self._mode_revision,
+            })
+            trace.emit("speech", f"Squancher command: {raw_text[:180]}", [json.dumps({
+                "event": "speech.squancher_command",
+                "text": raw_text,
+                "speech_sequence": binding[2],
+                "candidate_revision": binding[3],
+            }, sort_keys=True)])
+            self._live_transcript = {"text": f"[Squancher] {raw_text}", "final": True}
+            if self._mode == "wake":
+                self._wake_open = False
+                self._capture_active = False
+                self._input_level = 0.0
+            self._wake_target = "executive"
+            sq_timing = _input_speech_timing(event.get("speech_timing"))
+            self._dispatch_squancher_voice(raw_text, speech_timing=sq_timing)
+            await self._publish("runtime", reason="squancher_admitted")
+            return
         self._semantic_binding, self._semantic_state = binding, "considering"
         self._speech_sequence = binding[2]
         self._live_transcript = {"text": text, "final": False}
         timing = _input_speech_timing(event.get("speech_timing"))
-        trace.emit("speech", "Speech candidate ready for Executive admission", [json.dumps({
-            "event": "speech.candidate", "speech_sequence": binding[2],
+        heard_line = f"Heard: {text[:180]}" + (f" (raw: {raw_text[:100]})" if text != raw_text else "")
+        trace.emit("speech", heard_line, [json.dumps({
+            "event": "speech.candidate", "text": text,
+            **({"raw_text": raw_text} if text != raw_text else {}),
+            "speech_sequence": binding[2],
             "candidate_revision": binding[3], "refreshed": event.get("refreshed") is True,
+            "readdressed": event.get("readdressed") is True,
             "stages": timing["stages"] if timing else [],
         }, sort_keys=True)])
         self._semantic_task = asyncio.create_task(
-            self._prepare_speech_candidate(binding, text, timing), name="obsidience-speech-admission")
+            self._prepare_speech_candidate(binding, text, timing, readdressed=event.get("readdressed") is True),
+            name="obsidience-speech-admission")
         # Owner choice (2026-10-19): acknowledge at end of turn, as before semantic
         # admission. The verdict decides in the background; an unfinished request
         # keeps listening without another cue.
-        await self.cue("accepted")
+        if event.get("refreshed") is not True and not self._wake_accepted_cued:
+            self._wake_accepted_cued = True
+            await self.cue("accepted")
         await self._publish("runtime", reason="speech_candidate")
 
     def _heard_reply(self, event: dict[str, Any]) -> list[str] | None:
@@ -1077,6 +1583,7 @@ class RealtimeSessionManager:
         return spoken[1][:heard]
 
     def _clear_playback(self) -> None:
+        self._follow_up_window = None
         self._playback_id = None
         self._playback_run_id = ""
         self._spoken = None
@@ -1212,8 +1719,10 @@ class RealtimeSessionManager:
             self._operation += 1
             self._mode = self._desired_mode = mode
             self._wake_open = False
+            self._wake_accepted_cued = False
             operation = self._operation
             self._phase = "starting"
+            self._wake_spotter_loaded = False
             self._transport_ready = False
             self._requested_proactive = False
             self._started_ns = time.monotonic_ns()
@@ -1292,6 +1801,8 @@ class RealtimeSessionManager:
                 # Reconnecting speech preserves the one selected conversation.
                 # Only the explicit Conversation control creates a new identity.
                 self._audio_reconnect_pending = False
+                if audio_reconnect_operation is None:
+                    self._cancel_audio_recovery_locked()
             except BaseException as exc:
                 process, self._process = self._process, None
                 if process is not None and process.returncode is None:
@@ -1347,6 +1858,8 @@ class RealtimeSessionManager:
             self._mode = self._desired_mode = mode
             self._mode_revision += 1
             self._wake_open = False
+            self._wake_accepted_cued = False
+            self._wake_target = "executive"
             self._requested_proactive = False
             self._live_transcript = None
             self._capture_active = self._user_speaking = False
@@ -1391,7 +1904,9 @@ class RealtimeSessionManager:
                 self._paused_for_work = False
                 self._audio_reconnect_pending = False
                 self._audio_reconnect_attempt = None
+                self._cancel_audio_recovery_locked()
             self._wake_open = False
+            self._wake_target = "executive"
             if not preserve_requested and self._requested_state_path is not None:
                 try:
                     media_runtime._atomic_json(self._requested_state_path, {"mode": "off"})
@@ -1500,6 +2015,8 @@ class RealtimeSessionManager:
         assert process.stdout is not None
         pending_partial: tuple[int, str] | None = None
         prepared_sequence = 0
+        stopped_sequence = 0
+        interrupted_binding: tuple[int, int, int] | None = None
         stderr_tail: deque[str] = deque(maxlen=STDERR_TAIL_LINES)
         stderr = getattr(process, "stderr", None)
         if stderr is not None:
@@ -1542,6 +2059,25 @@ class RealtimeSessionManager:
                     # Upstream diagnostic text may include raw ASR tokens.
                     # Ambient recognition is never a retained public log.
                     continue
+                if event_type == "desktop_voice_loaded":
+                    pending = self._voice_ack
+                    if (pending is not None and not pending[2].done()
+                            and (worker_event.get("request_id"), worker_event.get("voice")) == pending[:2]):
+                        pending[2].set_result(worker_event.get("loaded") is True)
+                    continue
+                if event_type == "conversation_interrupt":
+                    if await self._stop_conversation_speech(
+                            worker_event, interrupted_binding=interrupted_binding):
+                        stopped_sequence = worker_event["speech_sequence"]
+                        pending_partial = None
+                        prepared_sequence = 0
+                        interrupted_binding = None
+                    continue
+                if event_type in {"speech_candidate", "speech_detected", "speech_ended", "interruption",
+                                  "transcript_partial", "transcript_pause", "transcript_final"}:
+                    sequence = worker_event.get("speech_sequence")
+                    if type(sequence) is int and 0 < sequence <= stopped_sequence:
+                        continue
                 if event_type in {"speech_candidate", "speech_candidate_invalidated",
                                   "speech_candidate_failed", "speech_admission"}:
                     await self._speech_candidate_event(worker_event, operation)
@@ -1557,14 +2093,89 @@ class RealtimeSessionManager:
                                           and self._phase in READY_PHASES
                                           and worker_event.get("mode_revision", 0) == self._mode_revision)
                     continue
+                if event_type in {"follow_up_open", "follow_up_closed"}:
+                    generation, epoch = worker_event.get("generation"), worker_event.get("epoch")
+                    if (self._mode != "wake" or self._phase not in READY_PHASES
+                            or worker_event.get("mode_revision") != self._mode_revision
+                            or type(generation) is not int or generation != self.conversation._generation
+                            or type(epoch) is not int or epoch < 0):
+                        continue
+                    if event_type == "follow_up_open":
+                        external_target = (
+                            worker_event.get("target") not in {None, "", "executive"}
+                            and worker_event.get("playback_id") is None
+                        )
+                        if (self._wake_open or (not external_target and (
+                                not self._playback_id
+                                or worker_event.get("playback_id") != self._playback_id))):
+                            continue
+                        self._follow_up_window = (generation, epoch)
+                        self._live_transcript = None
+                        if worker_event.get("target") == "squancher":
+                            trace.emit("speech", "Squancher follow-up open (no wake word needed)", [json.dumps({
+                                "event": "speech.follow_up_open",
+                                "target": "squancher",
+                                "generation": generation,
+                                "epoch": epoch,
+                            }, sort_keys=True)])
+                            self._reset_squancher_live_heard(new_turn=True, follow_up=True)
+                            self._notify_wow_squancher_state("listening")
+                    elif self._follow_up_window == (generation, epoch):
+                        if worker_event.get("reason") == "answered":
+                            continue
+                        self._follow_up_window = None
+                        if worker_event.get("target") == "squancher":
+                            self._reset_squancher_live_heard(new_turn=False, follow_up=False)
+                            if worker_event.get("reason") != "combat":
+                                self._notify_wow_squancher_state("idle")
+                        elif (worker_event.get("reason") == "expired"
+                                and not self._wake_open):
+                            await self.cue("cancel")
+                        self._standby_event.set()
+                        from ..execution.scheduler import wake_scheduler
+                        wake_scheduler()
+                    else:
+                        continue
+                    await self._publish("runtime", reason=event_type)
+                    continue
+                if event_type == "wake_pending":
+                    if (self._mode == "wake" and self._phase in READY_PHASES
+                            and worker_event.get("mode_revision", 0) == self._mode_revision
+                            and worker_event.get("target") == "squancher"):
+                        if worker_event.get("source") == "spotter":
+                            trace.emit("speech", f"Squancher wake spotter hit (score={worker_event.get('score')})", [
+                                json.dumps({
+                                    "event": "speech.squancher_wake_spotted",
+                                    "score": worker_event.get("score"),
+                                }, sort_keys=True),
+                            ])
+                        self._reset_squancher_live_heard(new_turn=True)
+                        self._notify_wow_squancher_state("listening", force=True)
+                    continue
+                if event_type == "wake_pending_cancelled":
+                    if (worker_event.get("mode_revision", 0) == self._mode_revision
+                            and worker_event.get("target") == "squancher"
+                            and not self._wake_open
+                            and worker_event.get("reason") != "combat"):
+                        self._reset_squancher_live_heard(new_turn=False, follow_up=False)
+                        self._notify_wow_squancher_state("idle", force=True)
+                    continue
                 if event_type == "wake_detected":
                     self._wake_spotted = False
                     if (self._mode != "wake" or self._phase not in READY_PHASES
                             or worker_event.get("mode_revision", 0) != self._mode_revision):
                         continue
                     self._wake_open = True
+                    self._wake_accepted_cued = False
+                    target = str(worker_event.get("target") or "executive").strip().lower() or "executive"
+                    self._wake_target = target
+                    self._follow_up_window = None
                     self._capture_active = True
                     self._live_transcript = None
+                    if target == "squancher":
+                        if not self._squancher_live_turn_id:
+                            self._reset_squancher_live_heard(new_turn=True)
+                        self._notify_wow_squancher_state("listening")
                     await self._prioritize_speech_capture()
                     await self._publish("runtime", reason="wake_detected")
                     continue
@@ -1583,13 +2194,21 @@ class RealtimeSessionManager:
                     self._wake_spotted = False
                     if worker_event.get("mode_revision", 0) == self._mode_revision:
                         await self._cancel_speech_candidate()
-                        if self._wake_open:
+                        if self._wake_open and self._wake_target == "squancher":
+                            if worker_event.get("reason") != "combat":
+                                self._notify_wow_squancher_state("idle", force=True)
+                        elif self._wake_open and self._wake_target != "squancher":
                             await self.cue("cancel")
                         self._wake_open = False
+                        self._wake_accepted_cued = False
+                        self._wake_target = "executive"
                         self._capture_active = False
                         self._user_speaking = False
+                        self._live_transcript = None
                         self._input_level = 0.0
                         self._standby_event.set()
+                        from ..execution.scheduler import wake_scheduler
+                        wake_scheduler()
                         await self._publish("runtime", reason="wake_idle")
                     continue
                 if event_type in {"cue_started", "cue_finished"}:
@@ -1694,6 +2313,7 @@ class RealtimeSessionManager:
                                 and self._live_transcript.get("final") is True):
                             self._live_transcript = None
                         if (not active and self._semantic_enabled and self._user_speaking
+                                and self._wake_target == "executive"
                                 and pending_partial and pending_partial[0] == prepared_sequence
                                 and self._phase in READY_PHASES):
                             # A VAD pause (0.2 s of silence) is a pause edge: the
@@ -1731,14 +2351,28 @@ class RealtimeSessionManager:
                 elif event_type == "speech_ended":
                     self._user_speaking = False
                 elif event_type in {"transcript_partial", "transcript_pause", "transcript_final"}:
-                    transcript_text = " ".join(
+                    raw_transcript = " ".join(
                         str(worker_event.get("text", "")).split()
                     )[:2000 if self._semantic_enabled else MAX_EVENT_TEXT]
+                    transcript_text = (
+                        _normalize_spoken_command(raw_transcript)
+                        if event_type in {"transcript_pause", "transcript_final"} and raw_transcript
+                        else raw_transcript
+                    )
                     if transcript_text:
                         self._live_transcript = {
                             "text": transcript_text,
                             "final": event_type == "transcript_final",
                         }
+                        if event_type in {"transcript_partial", "transcript_pause"}:
+                            ev_tgt = str(worker_event.get("target") or "").strip().lower()
+                            if (
+                                ev_tgt == "squancher"
+                                or self._wake_target == "squancher"
+                                or self._squancher_follow_up_active
+                                or (self._mode == "realtime" and self._strip_desk_agent_prefix(transcript_text) is not None)
+                            ):
+                                self._push_wow_squancher_live_heard(transcript_text)
                 if event_type in {"speech_detected", "speech_ended"}:
                     self._trace_speech_boundary(event_type)
                 display_line = line
@@ -1772,16 +2406,19 @@ class RealtimeSessionManager:
                     if event_type == "runtime_ready":
                         if worker_event.get("semantic_turns", False) is not self._semantic_enabled:
                             raise RuntimeError("Speech worker semantic-admission configuration does not match")
-                        # Cue assets belong to this worker, not its startup
-                        # mode revision; a mode change before ready keeps them.
+                        self._wake_spotter_loaded = worker_event.get("wake_spotter") is True
+                        _known_cues = {"ready", "follow_up", "accepted", "complete", "cancel", "error"}
                         self._cue_names = [name for name in worker_event.get("cues", [])
-                                           if name in {"ready", "follow_up", "accepted", "complete", "cancel", "error"}]
+                                           if name in _known_cues]
+                        self._desk_agents = [str(name) for name in worker_event.get("desk_agents", [])
+                                             if isinstance(name, str) and name]
                     if self._phase != "starting":
                         continue
                     if worker_event.get("mode_revision", 0) != self._mode_revision:
                         continue
                     self._phase = "wake" if self._mode == "wake" else "command"
                     self._paused_for_work = False
+                    self._audio_recovery_attempts = 0
                     reply, self._deferred_reply = self._deferred_reply, None
                     if reply and reply.get("generation") == self.conversation._generation:
                         await self._send_worker(reply)
@@ -1793,6 +2430,28 @@ class RealtimeSessionManager:
                     async with self._lock:
                         if (operation != self._operation or self._process is not process
                                 or self._phase not in READY_PHASES):
+                            continue
+                        target = str(worker_event.get("target") or self._wake_target or "executive").strip().lower() or "executive"
+                        final_raw = raw_transcript
+                        if target == "executive" and self._mode == "realtime":
+                            prefixed = self._strip_desk_agent_prefix(final_raw)
+                            if prefixed is not None:
+                                target, final_raw = prefixed
+                        if target == "squancher":
+                            trace.emit("speech", f"Squancher command: {final_raw[:180]}", [json.dumps({
+                                "event": "speech.squancher_command",
+                                "text": final_raw,
+                                "speech_sequence": self._speech_sequence,
+                            }, sort_keys=True)])
+                            self._live_transcript = {"text": f"[Squancher] {final_raw}", "final": True}
+                            if self._mode == "wake":
+                                self._wake_open = False
+                                self._capture_active = False
+                                self._input_level = 0.0
+                            self._wake_target = "executive"
+                            sq_timing = _input_speech_timing(worker_event.get("speech_timing"))
+                            self._dispatch_squancher_voice(final_raw, speech_timing=sq_timing)
+                            await self._publish("runtime", line=f"[squancher] {final_raw}")
                             continue
                         timing = _input_speech_timing(worker_event.get("speech_timing"))
                         if timing is not None:
@@ -1812,11 +2471,12 @@ class RealtimeSessionManager:
                             self._wake_open = False
                             self._capture_active = False
                             self._input_level = 0.0
+                        self._wake_target = "executive"
                     await self._publish("runtime", line=display_line)
                 elif event_type in {"transcript_partial", "transcript_pause"}:
                     # transcript_pause: the ASR worker's early final, its words
                     # flushed at a VAD pause; a pause edge for speculation.
-                    if exact_sequence:
+                    if exact_sequence and self._wake_target == "executive":
                         pending_partial = (sequence, transcript_text)
                         if (sequence == prepared_sequence and self._user_speaking
                                 and self._phase in READY_PHASES):
@@ -1841,15 +2501,19 @@ class RealtimeSessionManager:
                         if heard is not None and binding is not None:
                             keep_interruption = await self.conversation.note_speech_interruption(
                                 run_id, heard, turn_id=binding[2], generation=binding[0])
+                        interrupted_generation = self.conversation._generation
                         await self.conversation.cancel(
                             reason="speech.interruption", stop_playback=False,
                             keep_interruption=keep_interruption,
                         )
+                        interrupted_binding = (self._speech_sequence, interrupted_generation,
+                                               interrupted_generation + 1) if exact_sequence else None
                         # Pipecat queues the interruption frames independently
                         # of partial text. Admit the exact pending prefix only
                         # after its own interruption has drained previous work.
                         prepared_sequence = self._speech_sequence
-                        if pending_partial and pending_partial[0] == prepared_sequence:
+                        if (self._wake_target == "executive"
+                                and pending_partial and pending_partial[0] == prepared_sequence):
                             self.conversation.prepare_speech_prefix(pending_partial[1], prepared_sequence)
                     await self._publish("runtime", line=display_line)
                 elif event_type == "fatal":
@@ -1875,6 +2539,7 @@ class RealtimeSessionManager:
                     return
                 self._phase = "stopping"
                 self._wake_open = self._capture_active = self._user_speaking = False
+                self._wake_target = "executive"
                 await self.conversation.cancel()
                 if self._aec_active:
                     await asyncio.to_thread(media_runtime.stop_realtime_aec)

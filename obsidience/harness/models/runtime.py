@@ -383,12 +383,19 @@ def _write_launch(spec: ModelSpec, devices: tuple[str, ...], profile: dict) -> N
 # The Executive conversation and background Tasks keep independent leased prompt caches.
 # When voice_staged_reasoning is enabled, executive_think keeps its own warm slot for Phase 2
 # (enable_thinking=True) so Phase 2 never cold-prefills on or evicts TASK_LANE.
+# When [wow.squancher] enabled = true, Squancher keeps a standing warm persona slot (~840 MiB/card).
 EXECUTIVE_LANE, EXECUTIVE_THINK_LANE, TASK_LANE = "executive", "executive_think", "task"
-BASE_LANES = (
-    (EXECUTIVE_LANE, EXECUTIVE_THINK_LANE, TASK_LANE)
+SQUANCHER_AGENT_REF = "Agents/Squancher/Squancher"
+SLOT_RELAUNCH_WAIT_SECS = 60.0
+_WOW_SQ_CFG = (CONFIG.extras.get("wow") or {}).get("squancher") if isinstance(CONFIG.extras.get("wow"), dict) else None
+_BASE_LANES_LIST = (
+    [EXECUTIVE_LANE, EXECUTIVE_THINK_LANE, TASK_LANE]
     if CONFIG.extras.get("voice_staged_reasoning", False)
-    else (EXECUTIVE_LANE, TASK_LANE)
+    else [EXECUTIVE_LANE, TASK_LANE]
 )
+if isinstance(_WOW_SQ_CFG, dict) and _WOW_SQ_CFG.get("enabled", False) is True:
+    _BASE_LANES_LIST.append("persona:" + SQUANCHER_AGENT_REF)
+BASE_LANES = tuple(_BASE_LANES_LIST)
 MODEL_SLOT_LEASES = MODEL_SLOT_DIR / "leases.json"
 # Without --kv-unified every slot gets the full context: 65536 tokens cost 840 MiB per slot on
 # each RTX 4000 under tensor split (5 full-attention layers x 2 KV heads x 1024 dims x f16 =
@@ -398,12 +405,16 @@ MODEL_SLOT_LEASES = MODEL_SLOT_DIR / "leases.json"
 MAX_SLOTS = 9
 
 
+def persona_lane(agent_ref: str) -> str:
+    return "persona:" + agent_ref
+
+
 def _saved_lane(lane: str) -> bool:
     """Lanes whose prompt cache is saved with the engine and restored into a fresh one.
 
-    The Executive conversation lanes are saved; background Task caches are disposable.
+    The Executive conversation lanes and persona lanes are saved; background Task caches are disposable.
     """
-    return lane in (EXECUTIVE_LANE, EXECUTIVE_THINK_LANE)
+    return lane in (EXECUTIVE_LANE, EXECUTIVE_THINK_LANE) or lane.startswith("persona:")
 
 
 def _served_slots(spec: ModelSpec) -> int:
@@ -497,6 +508,11 @@ class _SlotLeases:
 
 
 LEASES = _SlotLeases(MODEL_SLOT_LEASES)
+
+
+def is_remote_inference() -> bool:
+    """True only on satellite installations delegating inference to a remote host."""
+    return False
 
 
 def slot_fields(spec: ModelSpec, lane: str) -> dict:
@@ -1963,7 +1979,12 @@ class _HardwareModelRuntime:
                     raise RuntimeError(f"Model slot reconciliation failed ({self._lanes_error})")
                 raise ModelSlotsResizing(spec, min(len(self._lanes), MAX_SLOTS))
         if self.resizing is not None and spec.id == EXECUTIVE_MODEL:
-            raise ModelSlotsResizing(spec, self.resizing)
+            task = self._lane_task
+            if task is not None and not task.done():
+                with contextlib.suppress(TimeoutError, Exception):
+                    await asyncio.wait_for(asyncio.shield(task), SLOT_RELAUNCH_WAIT_SECS)
+            if self.resizing is not None:
+                raise ModelSlotsResizing(spec, self.resizing)
         # Steady state: the reconciled default model already serves this lease.
         # One cached off-loop health probe replaces memory admission, device selection
         # and the per-model service scan; settled resident turns take a shared reader
@@ -2101,14 +2122,15 @@ class _HardwareModelRuntime:
         self._schedule_lanes()
 
     def set_lanes(self, prefix: str, lanes: list[str]) -> None:
-        """Replace every running lane that starts with ``prefix`` by ``lanes``, keeping order."""
-        current = [lane for lane in self._lanes if lane.startswith(prefix)]
-        if current == list(lanes):
+        """Replace every non-base running lane that starts with ``prefix`` by ``lanes``, keeping order."""
+        current = [lane for lane in self._lanes if lane.startswith(prefix) and lane not in BASE_LANES]
+        desired = [lane for lane in lanes if lane not in BASE_LANES]
+        if current == desired:
             return
         for lane in current:
-            if lane not in lanes:
+            if lane not in desired:
                 del self._lanes[lane]
-        for lane in lanes:
+        for lane in desired:
             self._lanes.setdefault(lane, None)
         self._schedule_lanes()
 
@@ -2583,6 +2605,11 @@ def paused_for_relaunch(caller: str) -> bool:
 
 def want_lane(lane: str, handoff: str | None = None) -> None:
     RUNTIME.want_lane(lane, handoff)
+
+
+def lane_running(lane: str) -> bool:
+    """True while ``lane`` holds (or is being given) a slot."""
+    return lane in RUNTIME._lanes
 
 
 def drop_lane(lane: str) -> None:

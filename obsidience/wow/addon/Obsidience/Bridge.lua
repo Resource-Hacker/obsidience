@@ -351,6 +351,14 @@ function addon:SetWaypoint(mapOrZone, x, y, label)
 
   local point = pointApi.CreateFromCoordinates(mapID, nx, ny)
   local ok, err = pcall(function()
+    if _G.C_SuperTrack then
+      if type(_G.C_SuperTrack.ClearAllSuperTracked) == "function" then
+        pcall(_G.C_SuperTrack.ClearAllSuperTracked)
+      end
+      if type(_G.C_SuperTrack.SetSuperTrackedQuestID) == "function" then
+        pcall(_G.C_SuperTrack.SetSuperTrackedQuestID, 0)
+      end
+    end
     mapApi.SetUserWaypoint(point)
     if _G.C_SuperTrack and _G.C_SuperTrack.SetSuperTrackedUserWaypoint then
       _G.C_SuperTrack.SetSuperTrackedUserWaypoint(true)
@@ -359,6 +367,19 @@ function addon:SetWaypoint(mapOrZone, x, y, label)
   if not ok then
     self:ChatNotice("Failed to set waypoint: " .. tostring(err))
     return false
+  end
+
+  if _G.C_Timer and type(_G.C_Timer.After) == "function"
+      and _G.C_SuperTrack and type(_G.C_SuperTrack.SetSuperTrackedUserWaypoint) == "function" then
+    _G.C_Timer.After(0, function()
+      if _G.C_Map and type(_G.C_Map.HasUserWaypoint) == "function" then
+        local hasOk, hasWp = pcall(_G.C_Map.HasUserWaypoint)
+        if hasOk and hasWp == false then
+          return
+        end
+      end
+      pcall(_G.C_SuperTrack.SetSuperTrackedUserWaypoint, true)
+    end)
   end
 
   if sq and type(sq.NotifyUserWaypointChanged) == "function" then
@@ -698,6 +719,67 @@ function addon:ConsumePayload(raw, isHardwareEvent)
     return true
   end
 
+  local rpCu = matchPrefixed(unescaped, "CMD[|~]RP[|~]CU[|~](.*)")
+  if rpCu ~= nil then
+    local cuText = trim(rpCu:gsub("[|~]END%s*$", ""))
+    diag.pastes = diag.pastes + 1
+    closePasteBox()
+    if not squanchOnRegistered then registerWithSquanchOn() end
+    local sq = _G.SquanchOn
+    if sq and type(sq.SetRoleplayCurrently) == "function" then
+      local ok, res = pcall(sq.SetRoleplayCurrently, sq, cuText)
+      if not ok then
+        diag.lastResult = "cmd:rp:cu:err:" .. string.sub(tostring(res), 1, 80)
+      else
+        diag.lastResult = "cmd:rp:cu:ok"
+      end
+    elseif type(_G.msp) == "table" and type(_G.msp.my) == "table" then
+      _G.msp.my.CU = cuText
+      if type(_G.msp.Update) == "function" then
+        pcall(_G.msp.Update, _G.msp)
+      end
+      diag.lastResult = "cmd:rp:cu:msp"
+    else
+      diag.lastResult = "rp_cu_unavailable"
+    end
+    if type(self.ScheduleTelemetryState) == "function" then
+      pcall(self.ScheduleTelemetryState, self, 0.1)
+    end
+    persistDiag()
+    return true
+  end
+
+  local rpStatus = matchPrefixed(unescaped, "CMD[|~]RP[|~]STATUS[|~]([A-Za-z]+)")
+  if rpStatus ~= nil then
+    local st = string.lower(trim(rpStatus))
+    diag.pastes = diag.pastes + 1
+    closePasteBox()
+    if not squanchOnRegistered then registerWithSquanchOn() end
+    local sq = _G.SquanchOn
+    if sq and type(sq.SetRoleplayStatus) == "function" then
+      local ok, res = pcall(sq.SetRoleplayStatus, sq, st)
+      if not ok then
+        diag.lastResult = "cmd:rp:status:err:" .. string.sub(tostring(res), 1, 80)
+      else
+        diag.lastResult = "cmd:rp:status:" .. tostring(res or st)
+      end
+    elseif type(_G.msp) == "table" and type(_G.msp.my) == "table" then
+      local fcMap = { ooc = "1", ic = "2", lfc = "3", storyteller = "4", st = "4" }
+      _G.msp.my.FC = fcMap[st] or "2"
+      if type(_G.msp.Update) == "function" then
+        pcall(_G.msp.Update, _G.msp)
+      end
+      diag.lastResult = "cmd:rp:status:msp:" .. st
+    else
+      diag.lastResult = "rp_status_unavailable"
+    end
+    if type(self.ScheduleTelemetryState) == "function" then
+      pcall(self.ScheduleTelemetryState, self, 0.1)
+    end
+    persistDiag()
+    return true
+  end
+
   if hasPrefixed(body, "CMD|READER|TOGGLE") then
     diag.pastes = diag.pastes + 1
     closePasteBox()
@@ -979,7 +1061,7 @@ function addon:ApplyVoiceStateBindings(ownerFrame)
       end)
       voiceStateButtons[spec.state] = btn
     end
-    safeCall(_G.SetOverrideBindingClick, ownerFrame, false, spec.key, btnName, "LeftButton")
+    safeCall(_G.SetOverrideBindingClick, ownerFrame, true, spec.key, btnName, "LeftButton")
   end
 end
 
@@ -1205,6 +1287,100 @@ end
 SLASH_OBSIDIENCEBRIDGE1 = "/obsbridge"
 SlashCmdList["OBSIDIENCEBRIDGE"] = handleSlash
 
+local hookedChatSanitizers = {}
+local sanitizingChatBoxes = {}
+local chatActivateHooked = false
+
+local PROTOCOL_PREFIXES = {
+  "OBSCMD~", "OBSCMD|", "OBSWAY~", "OBSWAY|",
+  "SQCMD~",  "SQCMD|",  "SQWAY~",  "SQWAY|",
+}
+
+local function stripProtocolPayloads(rawText)
+  if type(rawText) ~= "string" or rawText == "" then return nil end
+  if _G.issecretvalue and _G.issecretvalue(rawText) then return nil end
+  local norm = rawText:gsub("||", "|")
+  local changed = false
+  for _ = 1, 4 do
+    local earliestStart = nil
+    for _, pfx in ipairs(PROTOCOL_PREFIXES) do
+      local s = string.find(norm, pfx, 1, true)
+      if s and (not earliestStart or s < earliestStart) then
+        earliestStart = s
+      end
+    end
+    if not earliestStart then
+      break
+    end
+    changed = true
+    local prefix = string.sub(norm, 1, earliestStart - 1)
+    local rest = string.sub(norm, earliestStart)
+    local _, endStop = string.find(rest, "[|~]END")
+    local suffix = endStop and string.sub(rest, endStop + 1) or ""
+    norm = prefix .. suffix
+  end
+  if not changed then
+    return nil
+  end
+  return (norm:gsub("|", "||"))
+end
+
+local function isBridgeBox(editBox)
+  if not editBox then return true end
+  if editBox == pasteBox or editBox == _G.ObsidienceBridgePasteBox or editBox == _G.ObsidienceBridgeCopyBox then
+    return true
+  end
+  if type(editBox.GetName) == "function" then
+    local ok, name = pcall(editBox.GetName, editBox)
+    if ok and (name == "ObsidienceBridgePasteBox" or name == "ObsidienceBridgeCopyBox") then
+      return true
+    end
+  end
+  return false
+end
+
+local function hookOneChatEditBoxSanitizer(editBox)
+  if type(editBox) ~= "table" or hookedChatSanitizers[editBox] or isBridgeBox(editBox) then
+    return
+  end
+  if type(editBox.HookScript) ~= "function" then
+    return
+  end
+  local ok = pcall(editBox.HookScript, editBox, "OnTextChanged", function(self)
+    if sanitizingChatBoxes[self] then return end
+    local okText, text = pcall(self.GetText, self)
+    if not okText or type(text) ~= "string" or text == "" then return end
+    local cleaned = stripProtocolPayloads(text)
+    if cleaned ~= nil and cleaned ~= text then
+      sanitizingChatBoxes[self] = true
+      pcall(self.SetText, self, cleaned)
+      sanitizingChatBoxes[self] = nil
+      diag.lastResult = "chat_editbox_sanitized"
+    end
+  end)
+  if ok then
+    hookedChatSanitizers[editBox] = true
+  end
+end
+
+local function hookChatEditBoxes()
+  for i = 1, 10 do
+    hookOneChatEditBoxSanitizer(_G["ChatFrame" .. i .. "EditBox"])
+  end
+  local defFrame = _G.DEFAULT_CHAT_FRAME
+  if type(defFrame) == "table" and defFrame.editBox then
+    hookOneChatEditBoxSanitizer(defFrame.editBox)
+  end
+  if not chatActivateHooked and type(_G.hooksecurefunc) == "function" and type(_G.ChatEdit_ActivateChat) == "function" then
+    local ok = pcall(_G.hooksecurefunc, "ChatEdit_ActivateChat", function(editBox)
+      hookOneChatEditBoxSanitizer(editBox)
+    end)
+    if ok then
+      chatActivateHooked = true
+    end
+  end
+end
+
 local eventFrame = CreateFrame("Frame", "ObsidienceBridgeEventFrame")
 eventFrame:RegisterEvent("ADDON_LOADED")
 eventFrame:RegisterEvent("PLAYER_LOGIN")
@@ -1219,6 +1395,7 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1)
     end
   elseif event == "PLAYER_LOGIN" or event == "PLAYER_ENTERING_WORLD" then
     addon:ApplyBindings()
+    hookChatEditBoxes()
     pcall(applyKitharaAudioProfileOnce)
     if event == "PLAYER_LOGIN" or not squanchOnRegistered then
       registerWithSquanchOn()

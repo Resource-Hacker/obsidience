@@ -86,6 +86,33 @@ def _text(value: str) -> dict:
     return {'content': [{'type': 'text', 'text': value}]}
 
 
+def _with_frames(rows: list[dict], frames: list[tuple[str, str]]) -> list[dict]:
+    """Attach labelled pictures before the current request (last user row) without polluting session history."""
+    if not frames:
+        return rows
+    index = next((i for i in range(len(rows) - 1, -1, -1) if rows[i]['role'] == 'user'), None)
+    if index is None:
+        return rows
+    content = rows[index]['content']
+    parts = [{'type': 'text', 'text': content}] if isinstance(content, str) else list(content)
+    prefix: list[dict] = []
+    for label, url in frames:
+        if not url:
+            continue
+        if label:
+            prefix.append({'type': 'text', 'text': f'[{label}]'})
+        prefix.append({'type': 'image_url', 'image_url': {'url': url}})
+    if not prefix:
+        return rows
+    return [*rows[:index], {**rows[index], 'content': [*prefix, *parts]}, *rows[index + 1:]]
+
+
+def _with_frame(rows: list[dict], frame_url: str | None) -> list[dict]:
+    if not frame_url:
+        return rows
+    return _with_frames(rows, [('', frame_url)])
+
+
 def _materialize_image_urls(messages: list[dict]) -> None:
     """Encode raw (mime, bytes) image entries into data URLs only when JSON preflight needs them."""
     for row in messages:
@@ -165,8 +192,12 @@ class AgentPlugin(BasePlugin):
         self.task_mode = task.kind != 'agent'
         self.spec, self.effort, self.system, self.agent_name = spec, effort, system, agent_name
         self.evaluation = evaluation
-        # Tasks and the Executive keep independent leased prompt caches.
+        # Tasks, bound persona conversations, and the Executive keep independent leased prompt caches.
+        bound = sessions.CONVERSATION_BINDING.get()
+        identity_ref = getattr(bound, 'identity_ref', '') if bound is not None else ''
         self.model_lane = (model_runtime.TASK_LANE if self.task_mode or evaluation is not None
+                           else model_runtime.persona_lane(identity_ref) if identity_ref
+                           else model_runtime.TASK_LANE if bound is not None
                            else model_runtime.EXECUTIVE_LANE)
         self.prepared_speech = prepared_speech
         self.max_steps = step_budget(evaluation)
@@ -204,6 +235,18 @@ class AgentPlugin(BasePlugin):
         self.step_calls = 0
         self._last_call: tuple | None = None
         self._acknowledgement: asyncio.Task | None = None
+        _bound_grounding = (getattr(bound, 'grounding', None) or {}) if bound is not None else {}
+        self.stream_frame = _bound_grounding.get('frame')
+        raw_frames = _bound_grounding.get('frames')
+        self.stream_frames: list[tuple[str, str]] = [
+            (str(lbl or ''), str(url))
+            for lbl, url in (raw_frames if isinstance(raw_frames, list) else [])
+            if isinstance(url, str) and url
+        ]
+        raw_sampling = _bound_grounding.get('sampling')
+        self.sampling_override: dict | None = dict(raw_sampling) if isinstance(raw_sampling, dict) else None
+        raw_phi = _bound_grounding.get('post_history')
+        self.post_history: str = str(raw_phi).strip() if isinstance(raw_phi, str) and raw_phi.strip() else ''
         # A sanitized replacement response, when a native step is rejected.
         self._replacement: LlmResponse | None = None
         self._evidence: progressive.EvidenceSequence | None = None
@@ -406,7 +449,11 @@ class AgentPlugin(BasePlugin):
             # supply read candidates. Old or failed search prose is never parsed.
             queries = ([args.get('query')] if 'query' in args else args.get('queries', [])) if name == 'vault.search' else []
             previous = {query: self.ctx.get('_vault_searches', {}).get(query) for query in queries}
-            blocked = self._repeat_blocked(name, args) if self.task_mode and name != 'task.complete' else None
+            blocked = (
+                self._repeat_blocked(name, args)
+                if (self.task_mode and name != 'task.complete') or name == 'mcp.call'
+                else None
+            )
             continuation, self._evidence_dispatch = self._evidence_dispatch, None
             if continuation is not None:
                 if (not self._evidence_current() or name != continuation.tool
@@ -779,6 +826,22 @@ class AgentPlugin(BasePlugin):
                    *sessions.native_messages(llm_request.contents)]
         wire = native.wire_messages(history, self.images, self.ctx['objective'],
                                     anchor=native.window_anchor(conversation_id), private_text=self.private_text)
+        if self.model_steps == 1:
+            if self.stream_frames:
+                wire = _with_frames(wire, self.stream_frames)
+                self.ex.visual_context_seen = True
+            elif self.stream_frame:
+                wire = _with_frame(wire, self.stream_frame)
+                self.ex.visual_context_seen = True
+        if self.post_history:
+            for idx in range(len(wire) - 1, -1, -1):
+                if wire[idx].get('role') == 'user':
+                    content = wire[idx].get('content')
+                    if isinstance(content, list):
+                        wire[idx] = {**wire[idx], 'content': [*content, {'type': 'text', 'text': '\n\n' + self.post_history}]}
+                    elif isinstance(content, str):
+                        wire[idx] = {**wire[idx], 'content': content + '\n\n' + self.post_history}
+                    break
         if self.task_mode:
             # Advertise only this step's Tools, shaped by its active contract.
             names, modes = self._decision_tools()
@@ -866,6 +929,7 @@ class AgentPlugin(BasePlugin):
         # Foreground demand that arrived during preparation wins over a new request.
         foreground_checkpoint(self.interruption_event, self.ctx)
         model_route.ADMISSION.set(metrics)
+        model_route.SAMPLING_OVERRIDE.set(self.sampling_override)
         self._step['dispatched'] = time.monotonic()
         self.generating.set()
         return None
@@ -901,6 +965,7 @@ class AgentPlugin(BasePlugin):
 
     async def _finish_step(self, response: LlmResponse, *, from_choice: bool = False) -> None:
         self.generating.clear()
+        model_route.SAMPLING_OVERRIDE.set(None)
         step, self._step = self._step, None
         metrics = step['metrics']
         parts = response.content.parts if response.content and response.content.parts else []

@@ -853,8 +853,13 @@ def _safe_linked_source(value: str) -> Path:
 
 
 def _media_type(path: Path) -> str:
-    if path.suffix.lower() == ".qml":
+    suffix = path.suffix.lower()
+    if suffix == ".qml":
         return "text/x-qml"
+    if suffix == ".lua":
+        return "text/x-lua"
+    if suffix == ".toc":
+        return "text/plain"
     return mimetypes.guess_type(path.name)[0] or "application/octet-stream"
 
 
@@ -1124,7 +1129,7 @@ def get_source_file(key: str) -> dict:
     material = complete[:MAX_SOURCE_PREVIEW_BYTES]
     media_type = str(record["media_type"])
     textual = media_type.startswith("text/") or media_type == "application/json" or Path(str(record["name"])).suffix.lower() in {
-        ".py", ".pyi", ".md", ".json", ".toml", ".yaml", ".yml", ".csv", ".ts", ".tsx", ".js", ".jsx", ".css", ".html", ".sh", ".svg",
+        ".py", ".pyi", ".md", ".json", ".toml", ".yaml", ".yml", ".csv", ".ts", ".tsx", ".js", ".jsx", ".css", ".html", ".sh", ".svg", ".lua", ".toc",
     }
     content = material.decode("utf-8", errors="replace") if textual else None
     digest = "sha256:" + hashlib.sha256(complete).hexdigest() if size <= 32 * 1024 * 1024 else None

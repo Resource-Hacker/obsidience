@@ -38,8 +38,10 @@ MAX_RESPONSE_BYTES = 2_000_000
 MAX_FETCH_CHARS = 240_000
 MAX_REDIRECTS = 5
 _ALLOWED_CONTENT_TYPES = {
+    "application/atom+xml",
     "application/json",
     "application/ld+json",
+    "application/rss+xml",
     "application/xhtml+xml",
     "application/xml",
     "text/html",
@@ -118,9 +120,20 @@ def _article_markdown(text: str, page_url: str) -> str | None:
     unmarked documents retain the existing structure-preserving Markdown path.
     """
     try:
-        tree = lxml_html.fromstring(text, parser=lxml_html.HTMLParser(no_network=True))
+        tree = lxml_html.fromstring(
+            text,
+            parser=lxml_html.HTMLParser(no_network=True, remove_comments=True),
+        )
     except (ValueError, lxml_html.etree.ParserError):
         return None
+    # Strip any remaining XML comments or processing instructions before handing
+    # the tree to Trafilatura (under lxml 6+, assigning .tag on _Comment raises TypeError).
+    lxml_html.etree.strip_elements(
+        tree,
+        lxml_html.etree.Comment,
+        lxml_html.etree.ProcessingInstruction,
+        with_tail=False,
+    )
     marked = tree.tag == "article" or bool(tree.xpath(
         './/article | .//meta[@property="og:type" and @content="article"]'
         ' | .//*[@itemtype="https://schema.org/NewsArticle"]'
@@ -137,11 +150,14 @@ def _article_markdown(text: str, page_url: str) -> str | None:
             anchor.drop_tag()
         else:
             anchor.set("href", href)
-    extracted = extract_article(
-        tree, url=page_url, output_format="markdown", include_comments=False,
-        include_links=True, include_formatting=True, with_metadata=True,
-        favor_precision=True,
-    )
+    try:
+        extracted = extract_article(
+            tree, url=page_url, output_format="markdown", include_comments=False,
+            include_links=True, include_formatting=True, with_metadata=True,
+            favor_precision=True,
+        )
+    except (TypeError, AttributeError, ValueError):
+        return None
     if not extracted:
         return None
     # Metadata alone does not establish a useful article extraction. Short

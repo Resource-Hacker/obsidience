@@ -99,6 +99,7 @@ TOOLS = [
             "properties": {
                 "query": {"type": "string", "description": "Entity name or search phrase (e.g. 'Rawrk', 'First Aid Trainer', 'Thunderfury')."},
                 "category": {"type": "string", "enum": ["all", "npcs", "quests", "items", "spells", "objects"], "description": "Optional entity category filter."},
+                "zone": {"type": "string", "description": "Optional zone name hint (e.g. 'Orgrimmar', 'Durotar', 'The Barrens') to prioritize matching spawns."},
                 "edition": {"type": "string", "enum": list(VALID_EDITIONS), "description": "WoW edition (default 'forever')."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 15, "description": "Max results (default 6)."},
             },
@@ -107,15 +108,16 @@ TOOLS = [
     },
     {
         "name": "wowhead_tooltip",
-        "description": "Fetch live Wowhead JSON tooltip and map spawn coordinates for a known NPC, item, spell, quest, object, or zone ID from nether.wowhead.com.",
+        "description": "Fetch live Wowhead JSON tooltip and map spawn coordinates for a known NPC, item, spell, quest, object, or zone ID (or resolve by query name if ID is unknown) from nether.wowhead.com.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "entity_type": {"type": "string", "enum": list(VALID_ENTITY_TYPES)},
                 "entity_id": {"type": "integer", "minimum": 1},
+                "query": {"type": "string", "description": "Optional entity name fallback when entity_type/entity_id are not known yet."},
+                "zone": {"type": "string", "description": "Optional zone hint when resolving by query."},
                 "edition": {"type": "string", "enum": list(VALID_EDITIONS), "description": "WoW edition (default 'forever')."},
             },
-            "required": ["entity_type", "entity_id"],
         },
     },
     {
@@ -299,6 +301,17 @@ _LORE_SOURCE_RE = re.compile(
     r"(?:drops?\s+(?:off\s+)?from|dropped\s+by|found\s+in|looted\s+from|inside)\s+"
     r"(?:the\s+)?([A-Z][A-Za-z' -]{2,36}?)(?=[.,;:\n]|\s+(?:in|along|around|near|a|an|on|of|which|that)\b)",
 )
+_QUEST_NPC_RE = re.compile(
+    r"(?:[Rr]eturn\s+to|[Ss]peak\s+(?:with|to)|[Tt]alk\s+to|[Rr]eport\s+to|[Dd]eliver\b[^.\n]{0,48}?\bto|"
+    r"[Bb]ring\b[^.\n]{0,48}?\bto|[Tt]ake\b[^.\n]{0,48}?\bto|[Oo]btained\s+for|[Rr]equest\s+of)\s+"
+    r"([A-Z][A-Za-z'-]+(?:\s+[A-Z][A-Za-z'-]+){0,2})(?=[.,;:\n]|\s+(?:in|at|near|and|or|inside|outside|who)\b)",
+)
+_QUEST_NPC_STOPWORDS = frozenset({
+    "Orgrimmar", "Durotar", "The Barrens", "Barrens", "Razor Hill", "Crossroads",
+    "Thunder Bluff", "Undercity", "Stormwind", "Ironforge", "Darnassus", "Mulgore",
+    "Horde", "Alliance", "Burning Blade", "Skull Rock", "Ragefire Chasm", "Valley",
+    "Cleft", "Grommash Hold", "Requirements", "Hidden Enemies",
+})
 
 
 def _median_coord(coords: list[list[float]]) -> list[float] | None:
@@ -370,6 +383,7 @@ async def _resolve_everloot_spawn_hits(
     edition: str,
     *,
     max_spawns: int = 3,
+    record_type: str | None = None,
 ) -> list[dict[str, Any]]:
     """Resolve real NPC/Object spawn coordinates via Everloot IDs + Wowhead tooltip maps."""
     direct: list[tuple[str, int, str]] = []  # (entity_type, game_id, name)
@@ -382,7 +396,7 @@ async def _resolve_everloot_spawn_hits(
         return []
 
     first_pass = await asyncio.gather(*(
-        _everloot_search_knowledge(client, q, limit=5) for q in clean_queries[:3]
+        _everloot_search_knowledge(client, q, record_type=record_type, limit=5) for q in clean_queries[:3]
     ))
     lower_queries = {q.lower() for q in clean_queries}
 
@@ -538,9 +552,89 @@ async def _hydrate_azeroth_entry(client: httpx.AsyncClient, item: dict[str, Any]
     return row
 
 
-async def _search_entities(client: httpx.AsyncClient, query: str, category: str = "all", edition: str = "forever", limit: int = 6) -> dict[str, Any]:
+async def _resolve_everloot_quest_hits(
+    client: httpx.AsyncClient,
+    query: str,
+    edition: str,
+    *,
+    max_quests: int = 3,
+) -> list[dict[str, Any]]:
+    """Fallback when azeroth.wiki get_entity fails: resolve real quest IDs, Wowhead tooltips, and turn-in NPC coords via Everloot."""
+    recs = await _everloot_search_knowledge(client, query, limit=6)
+    if not recs:
+        return []
+    quest_ids: list[tuple[int, str]] = []
+    seen_q: set[int] = set()
+    lore_notes: list[str] = []
+    for rec in recs:
+        if rec["rtype"] == "quest" and isinstance(rec["game_id"], int) and rec["game_id"] not in seen_q:
+            seen_q.add(rec["game_id"])
+            quest_ids.append((rec["game_id"], rec["name"]))
+        elif rec["rtype"] == "lore_page" and rec.get("body"):
+            lore_notes.append(rec["body"][:260])
+    if not quest_ids:
+        return []
+
+    async def _fetch_quest(qid: int, qname: str) -> dict[str, Any] | None:
+        tip = None
+        for ed in (edition, "classic") if edition != "classic" else (edition,):
+            try:
+                tip = await _fetch_tooltip(client, "quest", qid, ed)
+                break
+            except Exception:
+                continue
+        if not isinstance(tip, dict):
+            return None
+        tip_text = str(tip.get("tooltip_text") or "")
+        out: dict[str, Any] = {
+            "name": tip.get("name") or qname,
+            "kind": "quest",
+            "id": qid,
+            "questId": qid,
+            "wowhead_url": tip.get("wowhead_url") or "",
+            "wowhead_tooltip": tip_text[:450],
+        }
+        npc_names: list[str] = []
+        seen_n: set[str] = set()
+        for src_text in (tip_text, *lore_notes[:1]):
+            for m in _QUEST_NPC_RE.finditer(src_text):
+                cand = m.group(1).strip()
+                if cand and cand not in _QUEST_NPC_STOPWORDS and cand.lower() not in seen_n:
+                    seen_n.add(cand.lower())
+                    npc_names.append(cand)
+        if npc_names:
+            spawns = await _resolve_everloot_spawn_hits(client, npc_names[:2], edition, max_spawns=2, record_type="npc")
+            if spawns:
+                primary = spawns[0]
+                out["turn_in_npc"] = primary["name"]
+                out["npcId"] = primary.get("npcId") or primary.get("id")
+                out["coordinates"] = primary["coordinates"]
+                if primary.get("uiMapId") is not None:
+                    out["uiMapId"] = primary["uiMapId"]
+                if primary.get("zoneName"):
+                    out["zoneName"] = primary["zoneName"]
+                if len(spawns) > 1:
+                    out["related_npcs"] = [
+                        {k: s.get(k) for k in ("name", "npcId", "uiMapId", "zoneName", "coordinates") if s.get(k) is not None}
+                        for s in spawns
+                    ]
+        return out
+
+    fetched = await asyncio.gather(*(_fetch_quest(qid, qname) for qid, qname in quest_ids[:max_quests]))
+    return [h for h in fetched if h is not None]
+
+
+async def _search_entities(
+    client: httpx.AsyncClient,
+    query: str,
+    category: str = "all",
+    edition: str = "forever",
+    limit: int = 6,
+    zone: str = "",
+) -> dict[str, Any]:
     query = (query or "").strip()
     edition = edition if edition in VALID_EDITIONS else "forever"
+    zone_needle = (zone or "").strip().lower()
     if not query:
         return {"query": "", "edition": edition, "count": 0, "error": "query is required", "results": []}
     limit = max(1, min(15, int(limit)))
@@ -556,18 +650,38 @@ async def _search_entities(client: httpx.AsyncClient, query: str, category: str 
     hydrated = await asyncio.gather(*(_hydrate_azeroth_entry(client, item, edition) for item in selected[:3]))
     hits = [*hydrated, *(dict(item) for item in selected[3:])]
 
-    # When azeroth.wiki has no hits (enemy NPCs like "Fizzle Darkstorm", world objects like "Gnomish Toolbox")
-    # or none of the hits have map coordinates, resolve real NPC/object spawns via Everloot + Wowhead tooltips.
+    # When azeroth.wiki has no hits (enemy NPCs, world objects) or get_entity failed
+    # (leaving quest/item rows without tooltip or coordinates), hydrate via Everloot + Wowhead tooltips!
     has_coords = any(isinstance(h.get("coordinates"), list) or isinstance(h.get("wowhead_map"), dict) for h in hits)
+    has_quest_stubs = any(
+        str(h.get("kind") or "").lower() == "quest" and not h.get("wowhead_tooltip") and not h.get("coordinates")
+        for h in hits
+    )
+    if (has_quest_stubs or category == "quests") and query.strip():
+        quest_hits = await _resolve_everloot_quest_hits(client, query, edition, max_quests=min(3, limit))
+        if quest_hits:
+            seen_keys = {(h.get("kind"), h.get("id")) for h in hits if h.get("id") is not None}
+            extra_q = [q for q in quest_hits if (q.get("kind"), q.get("id")) not in seen_keys]
+            hits = [*extra_q, *hits][:limit]
+            has_coords = any(isinstance(h.get("coordinates"), list) or isinstance(h.get("wowhead_map"), dict) for h in hits)
+
     if (not hits or not has_coords or category in {"npcs", "objects"}) and query.strip():
         spawn_hits = await _resolve_everloot_spawn_hits(client, [query], edition, max_spawns=min(3, limit))
         if spawn_hits:
-            seen_keys = {(h.get("kind"), h.get("id")) for h in hits}
+            seen_keys = {(h.get("kind"), h.get("id")) for h in hits if h.get("id") is not None}
             extra = [s for s in spawn_hits if (s.get("kind"), s.get("id")) not in seen_keys]
             if not has_coords:
                 hits = [*extra, *hits][:limit]
             else:
                 hits = [*hits, *extra][:limit]
+
+    if zone_needle and len(hits) > 1:
+        hits.sort(
+            key=lambda h: (
+                0 if zone_needle in str(h.get("zoneName") or "").lower() else 1,
+                0 if isinstance(h.get("coordinates"), list) else 1,
+            )
+        )
     return {"query": query, "edition": edition, "count": len(hits), "results": hits}
 
 
@@ -1530,14 +1644,29 @@ async def handle_call(client: httpx.AsyncClient, name: str, args: dict[str, Any]
             str(args.get("category") or "all"),
             str(args.get("edition") or "forever"),
             int(args.get("limit") or 6),
+            str(args.get("zone") or ""),
         )
     if name == "wowhead_tooltip":
-        return await _fetch_tooltip(
-            client,
-            str(args.get("entity_type") or ""),
-            int(args.get("entity_id") or 0),
-            str(args.get("edition") or "forever"),
-        )
+        etype = str(args.get("entity_type") or "").strip().lower()
+        eid = int(args.get("entity_id") or 0)
+        edition = str(args.get("edition") or "forever")
+        q_fallback = str(args.get("query") or args.get("name") or "").strip()
+        if (not etype or eid <= 0) and q_fallback:
+            # Forgiving fallback when a caller passes query=<name> without entity_type/entity_id.
+            return await _search_entities(
+                client,
+                q_fallback,
+                "all",
+                edition,
+                4,
+                str(args.get("zone") or ""),
+            )
+        if etype not in VALID_ENTITY_TYPES or eid <= 0:
+            raise ValueError(
+                f"wowhead_tooltip requires entity_type ({', '.join(VALID_ENTITY_TYPES)}) + numeric entity_id, "
+                f"or pass query='<name>' to search (got entity_type={etype!r}, entity_id={eid!r})"
+            )
+        return await _fetch_tooltip(client, etype, eid, edition)
     if name == "wowhead_news":
         return await _fetch_news(client, str(args.get("edition") or "forever"), int(args.get("limit") or 8))
     if name == "wowhead_zone_map":
